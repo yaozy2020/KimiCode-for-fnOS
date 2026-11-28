@@ -10,8 +10,9 @@
 
 - 2026-11-28 在独立测试机 fnOS `1.2.1102`（Linux x86_64）上，当前候选 FPK SHA-256 `1718080c797b5aed24b82d2a842b92ae39a257832bc46b5b90b7a239cba78b3d` 经 `appcenter-cli install-fpk` 完成安装并自动进入 `running`，随后 `stop → stopped → start → running` 通过。
 - supervisor 以独立 `kimicode` 包账号运行，统一网关 UDS 已建立。直接访问 `/app/kimicode/` 无身份头返回 403；注入测试管理员身份头后管理页 200，`/api/status` 返回 Kimi 2.7.3、`workspace_available=true` 和停止状态。该项只覆盖安装、启停和网关基本链路，不替代桌面登录、真实聊天、项目授权和升级验收。
-- 用户随后确认：同一候选 FPK 经 **WebUI 安装成功**，手机 APP 仍提示安装失败。CLI 与 WebUI 成功证明包可以安装，但 QwenPaw 经 APP 同类链路正常，因此不能把失败笼统归为客户端限制，也不能排除包大小、结构或请求参数共同触发的兼容问题。
-- 安装指引暂以已验证的 WebUI 或 `appcenter-cli install-fpk` 为准。APP 端仍在定位：先抓取其 `install/task`、`install/status` 响应体与后端日志，再决定是否修改包；不得把未验证的大小或签名假设写成根因。
+- 用户随后确认：同一候选 FPK 经 **WebUI 安装成功**，手机 APP 此前提示安装失败。后续在独立测试机上，APP 通过“选择 NAS 文件”安装同一 FPK 成功并进入 `running`，因此 CLI、WebUI 和 APP + NAS 三条安装路径均已有成功证据。
+- 测试机的 APP 直接手机上传曾返回 **HTTP 408**，仅留下约 5.3 MiB 临时文件，而完整包约 74 MiB；改选 NAS 完整文件后成功。该证据说明大包直传可能超时，QwenPaw 较小包正常与此一致，但不把它反推为主 NAS 每次失败的唯一根因。
+- 安装指引优先使用 WebUI、`appcenter-cli install-fpk`，或 APP 选择已完整上传到 NAS 的 FPK。若主 NAS 的 APP + NAS 路径仍失败，再抓取该次 `install/status` 响应与后端日志；不修改包来掩盖上传问题。
 
 ## 首版范围
 
