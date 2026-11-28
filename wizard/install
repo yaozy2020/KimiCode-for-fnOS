@@ -1,0 +1,11 @@
+[
+    {
+        "stepTitle": "安装 Kimi Code",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "本包随附 Kimi Code 2.7.3。安装后打开管理页，由一位飞牛管理员确认所有权、登录 Kimi，再为应用授权项目目录。"
+            }
+        ]
+    }
+]

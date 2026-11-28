@@ -1,0 +1,3 @@
+#!/bin/bash
+# fnOS removes target and temporary files between the uninstall hooks.
+exit 0

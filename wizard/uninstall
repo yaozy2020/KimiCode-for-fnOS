@@ -1,0 +1,24 @@
+[
+    {
+        "stepTitle": "卸载 Kimi Code",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "卸载会停止当前任务。选择保留后可在同一存储卷重新安装并继续使用原有数据。选择删除将清理 Kimi 登录、所有者、设置、聊天记录和应用快照。项目文件始终留在原目录。"
+            },
+            {
+                "type": "radio",
+                "field": "wizard_keep_data",
+                "label": "应用数据处理",
+                "initValue": "keep",
+                "options": [
+                    { "label": "保留应用数据", "value": "keep" },
+                    { "label": "删除应用数据", "value": "remove" }
+                ],
+                "rules": [
+                    { "required": true, "message": "请选择数据处理方式" }
+                ]
+            }
+        ]
+    }
+]

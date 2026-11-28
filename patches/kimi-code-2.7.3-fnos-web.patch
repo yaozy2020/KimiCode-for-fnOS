@@ -1,0 +1,148 @@
+diff --git a/apps/desktop/src/renderer/api/config.test.ts b/apps/desktop/src/renderer/api/config.test.ts
+index fc6003f4d..a8d942e6e 100644
+--- a/apps/desktop/src/renderer/api/config.test.ts
++++ b/apps/desktop/src/renderer/api/config.test.ts
+@@ -26,6 +26,17 @@ afterEach(() => {
+   vi.unstubAllEnvs();
+ });
+ 
++describe('fnOS base path', () => {
++  it('pins API requests to the managed entry and ignores injected origins', () => {
++    vi.stubEnv('BASE_URL', '/app/kimicode/web/');
++    vi.stubEnv('VITE_KIMI_SERVER_HTTP_URL', 'http://10.0.0.5:9999');
++    setWindowLocation('?kimi_origin=http%3A%2F%2F127.0.0.1%3A4242', 'https://nas.example');
++
++    expect(readKimiApiConfig().serverHttpUrl).toBe('https://nas.example/app/kimicode/web');
++    expect(serverEndpointLabel()).toBe('nas.example/app/kimicode/web');
++  });
++});
++
+ describe('kimi_origin query injection (desktop app:// renderer)', () => {
+   it('readKimiApiConfig prefers the injected origin over env', () => {
+     vi.stubEnv('VITE_KIMI_SERVER_HTTP_URL', 'http://10.0.0.5:9999');
+diff --git a/apps/desktop/src/renderer/api/config.ts b/apps/desktop/src/renderer/api/config.ts
+index 8def37252..0409392f1 100644
+--- a/apps/desktop/src/renderer/api/config.ts
++++ b/apps/desktop/src/renderer/api/config.ts
+@@ -27,14 +27,19 @@ export function readKimiApiConfig(): KimiApiConfig {
+   };
+ }
+ 
++function webBasePath(): string {
++  return desktopVariant ? '' : import.meta.env.BASE_URL.replace(/\/$/, '');
++}
++
+ function defaultServerOrigin(): string {
+   if (typeof window !== 'undefined' && window.location?.origin) {
+-    return window.location.origin;
++    return `${window.location.origin}${webBasePath()}`;
+   }
+   return 'http://127.0.0.1:58627';
+ }
+ 
+ function resolveServerOrigin(): string {
++  if (webBasePath()) return normalizeServerOrigin(defaultServerOrigin());
+   const injected = injectedServerOrigin();
+   if (injected) {
+     return normalizeServerOrigin(injected);
+@@ -72,6 +77,7 @@ function shortOrigin(origin: string): string {
+ }
+ 
+ export function serverEndpointLabel(): string {
++  if (webBasePath()) return shortOrigin(normalizeServerOrigin(defaultServerOrigin()));
+   const direct = import.meta.env.VITE_KIMI_SERVER_HTTP_URL;
+   if (direct && direct.trim()) return shortOrigin(normalizeServerOrigin(direct));
+ 
+diff --git a/apps/desktop/vite.web.config.ts b/apps/desktop/vite.web.config.ts
+index 0d5eef67f..bc46011ba 100644
+--- a/apps/desktop/vite.web.config.ts
++++ b/apps/desktop/vite.web.config.ts
+@@ -7,6 +7,10 @@ const root = fileURLToPath(new URL('./src/renderer', import.meta.url));
+ const outDir = fileURLToPath(new URL('./web-dist', import.meta.url));
+ const webPort = Number(process.env.WEB_PORT) || 5175;
+ const serverTarget = process.env.KIMI_SERVER_URL || 'http://127.0.0.1:58627';
++const basePath = process.env.KIMI_CODE_BASE_PATH || '/';
++if (!basePath.startsWith('/') || !basePath.endsWith('/') || basePath.includes('..') || basePath.includes('//')) {
++  throw new Error('KIMI_CODE_BASE_PATH must be an absolute URL path with a trailing slash.');
++}
+ 
+ const iconsDir = fileURLToPath(
+   new URL('./src/icons/kimi', import.meta.resolve('@moonshot-ai/app-client/package.json')),
+@@ -80,6 +84,7 @@ const emptyComponentStub = fileURLToPath(
+ 
+ export default defineConfig({
+   ...preset,
++  base: basePath,
+   resolve: {
+     alias: [
+       {
+diff --git a/packages/app-client/src/client/sessionRoute.ts b/packages/app-client/src/client/sessionRoute.ts
+index 6cc27cce0..4d23c55fb 100644
+--- a/packages/app-client/src/client/sessionRoute.ts
++++ b/packages/app-client/src/client/sessionRoute.ts
+@@ -9,8 +9,26 @@ import {
+ } from '@moonshot-ai/app-core/lib';
+ import type { ExtendedState } from './types';
+ 
++declare global {
++  interface ImportMeta {
++    readonly env: { readonly BASE_URL: string };
++  }
++}
++
++function basePath(): string {
++  return import.meta.env.BASE_URL.replace(/\/$/, '');
++}
++
++function withBasePath(path: string): string {
++  return `${basePath()}${path}`;
++}
++
+ export function routeLocation(): Pick<Location, 'pathname'> {
+-  return { pathname: stripRcDevicePrefix(window.location.pathname) };
++  const pathname = stripRcDevicePrefix(window.location.pathname);
++  if (basePath() && pathname.startsWith(`${basePath()}/`)) {
++    return { pathname: pathname.slice(basePath().length) };
++  }
++  return { pathname };
+ }
+ 
+ export interface SessionRouteDeps {
+@@ -27,7 +45,7 @@ export function createSessionRoute(rawState: ExtendedState, deps: SessionRouteDe
+     if (mode === 'none') return;
+     if (typeof window === 'undefined' || !window.history) return;
+     if (routeLocation().pathname === target) return;
+-    const carried = withRcQuery(target, window.location.search);
++    const carried = withRcQuery(withBasePath(target), window.location.search);
+     try {
+       if (mode === 'push') window.history.pushState(null, '', carried);
+       else window.history.replaceState(null, '', carried);
+diff --git a/packages/vite-preset/src/index.ts b/packages/vite-preset/src/index.ts
+index ba3a25bc8..c297b3993 100644
+--- a/packages/vite-preset/src/index.ts
++++ b/packages/vite-preset/src/index.ts
+@@ -45,6 +45,15 @@ function rawIconPlugin(icons: Plugin): Plugin {
+   };
+ }
+ 
++function resolveBuildTime(): string {
++  const epoch = process.env['SOURCE_DATE_EPOCH'];
++  if (epoch === undefined) return new Date().toISOString();
++  if (!/^\d+$/.test(epoch)) throw new Error('SOURCE_DATE_EPOCH must be an integer');
++  const value = new Date(Number(epoch) * 1000);
++  if (Number.isNaN(value.getTime())) throw new Error('SOURCE_DATE_EPOCH is outside the supported date range');
++  return value.toISOString();
++}
++
+ export interface KimiRendererViteOptions {
+   readonly root: string;
+   readonly iconsDir: string;
+@@ -74,7 +83,7 @@ export function kimiRendererViteConfig(opts: KimiRendererViteOptions): UserConfi
+       ...iconPlugins,
+     ],
+     define: {
+-      __KIMI_BUILD_TIME__: JSON.stringify(new Date().toISOString()),
++      __KIMI_BUILD_TIME__: JSON.stringify(resolveBuildTime()),
+       __KIMI_COMMIT_SHA__: JSON.stringify(resolveCommitSha()),
+       __KIMI_BRANCH__: JSON.stringify(resolveBranch()),
+       ...defines,

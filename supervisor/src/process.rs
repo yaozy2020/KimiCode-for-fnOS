@@ -1,0 +1,525 @@
+use std::{
+    collections::HashSet,
+    fs,
+    io::{self, Write},
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{ExitStatus, Stdio},
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    body::{Body, to_bytes},
+    http::{HeaderValue, Request, header},
+};
+use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+use tokio::{
+    io::{AsyncBufRead, AsyncReadExt, BufReader},
+    net::TcpStream,
+    process::{Child, Command},
+    sync::Mutex,
+    time::{Instant, sleep, timeout},
+};
+use tokio_util::sync::CancellationToken;
+use url::{Host, Url};
+
+use crate::config::{Config, parse_origin};
+
+pub struct Group {
+    child: Child,
+    pid: i32,
+    started: u64,
+}
+
+impl Group {
+    pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        let parent = unsafe { libc::getpid() };
+        // Only async-signal-safe syscalls are used between fork and exec.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.as_std_mut().pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
+        let pid = child
+            .id()
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))? as i32;
+        let started = stat(pid)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))?
+            .started;
+        Ok(Self {
+            child,
+            pid,
+            started,
+        })
+    }
+
+    pub fn child(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    pub fn exited(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    pub async fn stop(&mut self) -> bool {
+        self.signal(libc::SIGTERM);
+        if self.wait_tree(Duration::from_secs(3)).await {
+            return true;
+        }
+        self.signal(libc::SIGKILL);
+        self.wait_tree(Duration::from_secs(2)).await
+    }
+
+    fn signal(&self, signal: i32) {
+        if !stat(self.pid).is_some_and(|process| process.started == self.started) {
+            return;
+        }
+        let descendants = descendants(self.pid);
+        unsafe {
+            libc::kill(self.pid, signal);
+        }
+        for pid in descendants {
+            unsafe {
+                libc::kill(pid, signal);
+            }
+        }
+    }
+
+    async fn wait_tree(&mut self, duration: Duration) -> bool {
+        let deadline = Instant::now() + duration;
+        loop {
+            if self.exited().ok().flatten().is_some() && !tree_has_live_member(self.pid) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            sleep(Duration::from_millis(40)).await;
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if self.child.id().is_some() {
+            self.signal(libc::SIGKILL);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProcessStat {
+    state: char,
+    parent: i32,
+    started: u64,
+}
+
+// 以下来源：QwenPaw for fnOS supervisor/src/service.rs；本次用于 Kimi 进程组及上游实例核验。
+fn parse_starttime(stat: &str) -> Option<u64> {
+    let end = stat.rfind(')')?;
+    let fields: Vec<&str> = stat.get(end + 2..)?.split_whitespace().collect();
+    fields.get(19)?.parse().ok()
+}
+
+fn canonical_executable(path: &Path) -> PathBuf {
+    let value = path.to_string_lossy();
+    let value = value.strip_suffix(" (deleted)").unwrap_or(&value);
+    let path = Path::new(value);
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn executable_matches(expected: &Path, actual: &Path) -> bool {
+    let actual = actual.to_string_lossy();
+    let actual = actual.strip_suffix(" (deleted)").unwrap_or(&actual);
+    canonical_executable(expected) == canonical_executable(Path::new(actual))
+}
+
+fn stat(pid: i32) -> Option<ProcessStat> {
+    let file = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields = file.rsplit_once(") ")?.1.split_ascii_whitespace();
+    let state = fields.clone().next()?.chars().next()?;
+    let parent = fields.clone().nth(1)?.parse().ok()?;
+    let started = parse_starttime(&file)?;
+    Some(ProcessStat {
+        state,
+        parent,
+        started,
+    })
+}
+
+fn descendants(root: i32) -> Vec<i32> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let processes: Vec<(i32, i32)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
+            Some((pid, stat(pid)?.parent))
+        })
+        .collect();
+    let mut result = Vec::new();
+    let mut pending = vec![root];
+    while let Some(parent) = pending.pop() {
+        for (pid, actual_parent) in &processes {
+            if *actual_parent == parent && !result.contains(pid) {
+                result.push(*pid);
+                pending.push(*pid);
+            }
+        }
+    }
+    result
+}
+
+fn tree_has_live_member(root: i32) -> bool {
+    std::iter::once(root)
+        .chain(descendants(root))
+        .any(|pid| stat(pid).is_some_and(|process| !matches!(process.state, 'Z' | 'X')))
+}
+
+#[derive(Clone)]
+pub struct Upstream {
+    pub addr: SocketAddr,
+    pub host: String,
+    pub ws_path: String,
+    executable: PathBuf,
+    pub bearer: HeaderValue,
+    pub closed: CancellationToken,
+    pub sessions: Arc<Mutex<HashSet<String>>>,
+    pid: i32,
+    started: u64,
+}
+
+impl Upstream {
+    fn read_boot(line: &str, group: &Group) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Boot {
+            origin: String,
+            ws_url: String,
+            token: String,
+        }
+        let boot: Boot = serde_json::from_str(line).ok()?;
+        let origin = parse_origin(&boot.origin)?;
+        if origin.scheme() != "http" {
+            return None;
+        }
+        let ip = match origin.host()? {
+            Host::Ipv4(ip) if ip == std::net::Ipv4Addr::LOCALHOST => ip.into(),
+            Host::Ipv6(ip) if ip == std::net::Ipv6Addr::LOCALHOST => ip.into(),
+            _ => return None,
+        };
+        let addr = SocketAddr::new(ip, origin.port_or_known_default()?);
+        if addr.port() == 0 {
+            return None;
+        }
+        let ws = Url::parse(&boot.ws_url).ok()?;
+        if ws.scheme() != "ws"
+            || ws.host() != origin.host()
+            || ws.port_or_known_default() != Some(addr.port())
+            || ws.path() != "/api/v1/ws"
+            || ws.query().is_some()
+            || ws.fragment().is_some()
+            || !ws.username().is_empty()
+            || ws.password().is_some()
+        {
+            return None;
+        }
+        if !(16..=256).contains(&boot.token.len())
+            || !boot
+                .token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        {
+            return None;
+        }
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", boot.token)).ok()?;
+        bearer.set_sensitive(true);
+        let executable = fs::read_link(format!("/proc/{}/exe", group.pid)).ok()?;
+        Some(Self {
+            addr,
+            host: addr.to_string(),
+            ws_path: ws.path().into(),
+            executable,
+            bearer,
+            closed: CancellationToken::new(),
+            sessions: Arc::new(Mutex::new(HashSet::new())),
+            pid: group.pid,
+            started: group.started,
+        })
+    }
+
+    pub fn contains_token(&self, bytes: &[u8]) -> bool {
+        let token = &self.bearer.as_bytes()[7..];
+        bytes.windows(token.len()).any(|window| window == token)
+    }
+
+    fn owns_listener(&self) -> bool {
+        if self.closed.is_cancelled()
+            || !stat(self.pid).is_some_and(|process| {
+                !matches!(process.state, 'Z' | 'X') && process.started == self.started
+            })
+            || !fs::read_link(format!("/proc/{}/exe", self.pid))
+                .is_ok_and(|actual| executable_matches(&self.executable, &actual))
+        {
+            return false;
+        }
+        let (table, ip) = if self.addr.is_ipv4() {
+            ("tcp", "0100007F")
+        } else {
+            ("tcp6", "00000000000000000000000001000000")
+        };
+        let address = format!("{ip}:{:04X}", self.addr.port());
+        let Ok(table) = fs::read_to_string(format!("/proc/{}/net/{table}", self.pid)) else {
+            return false;
+        };
+        let listening_inodes: Vec<_> = table
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let mut fields = line.split_ascii_whitespace();
+                (fields.nth(1)? == address && fields.nth(1)? == "0A")
+                    .then(|| fields.nth(5))
+                    .flatten()
+            })
+            .map(|inode| format!("socket:[{inode}]"))
+            .collect();
+        !listening_inodes.is_empty()
+            && fs::read_dir(format!("/proc/{}/fd", self.pid)).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| fs::read_link(entry.path()).ok())
+                    .any(|link| {
+                        listening_inodes
+                            .iter()
+                            .any(|inode| link.as_os_str() == inode.as_str())
+                    })
+            })
+    }
+
+    pub async fn connect(&self) -> Result<TcpStream, ()> {
+        if !self.owns_listener() {
+            return Err(());
+        }
+        let stream = timeout(Duration::from_secs(2), TcpStream::connect(self.addr))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        self.owns_listener().then_some(stream).ok_or(())
+    }
+
+    pub async fn get_json(&self, path: &str) -> Result<serde_json::Value, ()> {
+        timeout(Duration::from_secs(4), async {
+            let stream = self.connect().await?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(|_| ())?;
+            let _connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+            let request = Request::get(path)
+                .header(header::HOST, &self.host)
+                .header(header::AUTHORIZATION, self.bearer.clone())
+                .header(header::CONNECTION, "close")
+                .body(Body::empty())
+                .map_err(|_| ())?;
+            let response = sender.send_request(request).await.map_err(|_| ())?;
+            if !response.status().is_success() {
+                return Err(());
+            }
+            let body = to_bytes(Body::new(response.into_body()), 1024 * 1024)
+                .await
+                .map_err(|_| ())?;
+            serde_json::from_slice(&body).map_err(|_| ())
+        })
+        .await
+        .map_err(|_| ())?
+    }
+
+    pub async fn health(&self, version: Option<&str>) -> bool {
+        async fn get(
+            upstream: &Upstream,
+            path: &str,
+            authorized: bool,
+        ) -> Result<serde_json::Value, ()> {
+            let stream = upstream.connect().await?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(|_| ())?;
+            let _connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+            let mut request = Request::get(path)
+                .header(header::HOST, &upstream.host)
+                .header(header::CONNECTION, "close");
+            if authorized {
+                request = request.header(header::AUTHORIZATION, upstream.bearer.clone());
+            }
+            let response = sender
+                .send_request(request.body(Body::empty()).map_err(|_| ())?)
+                .await
+                .map_err(|_| ())?;
+            if !response.status().is_success() {
+                return Err(());
+            }
+            let body = to_bytes(Body::new(response.into_body()), 64 * 1024)
+                .await
+                .map_err(|_| ())?;
+            serde_json::from_slice(&body).map_err(|_| ())
+        }
+        timeout(Duration::from_secs(3), async {
+            let health = get(self, "/api/v1/healthz", false).await?;
+            if health["ok"] != true && health["data"]["ok"] != true {
+                return Err(());
+            }
+            let meta = get(self, "/api/v1/meta", true).await?;
+            let data = &meta["data"];
+            if meta["code"] != 0
+                || data["dangerous_bypass_auth"] != false
+                || !data["server_version"].as_str().is_some_and(|actual| {
+                    !actual.is_empty() && version.is_none_or(|expected| actual == expected)
+                })
+            {
+                return Err(());
+            }
+            Ok(())
+        })
+        .await
+        .is_ok_and(|result| result.is_ok())
+    }
+}
+
+fn configure_environment(config: &Config, project: &Path) -> io::Result<()> {
+    let (Some(sandbox), Some(executor)) = (&config.sandbox, &config.executor) else {
+        return Ok(());
+    };
+    let sandbox = fs::canonicalize(sandbox)?;
+    let executor = fs::canonicalize(executor)?;
+    let project = project
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "project path is not UTF-8"))?;
+    let sandbox = sandbox
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "sandbox path is not UTF-8"))?;
+    let executor = executor
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "executor path is not UTF-8"))?;
+    let path = config.kimi_home.join("config.toml");
+    let existing = match crate::storage::read_private(&path, 1024 * 1024) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "config is not UTF-8"))?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    let mut document = existing
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Kimi config"))?;
+    let mut args = toml_edit::Array::new();
+    for argument in [project, executor, "exec-server", "--listen", "stdio"] {
+        args.push(argument);
+    }
+    document["environments"]["fnos"]["command"] = toml_edit::value(sandbox);
+    document["environments"]["fnos"]["args"] = toml_edit::value(args);
+    document["environments"]["fnos"]["defaultCwd"] = toml_edit::value(project);
+    let directory = fs::File::open(&config.kimi_home)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&config.kimi_home)?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    temp.write_all(document.to_string().as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    directory.sync_all()
+}
+
+pub async fn spawn_web(
+    config: &Config,
+    cwd: &Path,
+    project: &Path,
+    version: &str,
+) -> Result<(Group, Upstream), (&'static str, Option<Box<Group>>)> {
+    configure_environment(config, project).map_err(|_| ("无法配置项目隔离环境", None))?;
+    let mut group = Group::spawn(
+        config
+            .command()
+            .args(["web", "--port", "0", "--json"])
+            .current_dir(cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .map_err(|_| ("无法启动 Kimi 进程", None))?;
+    let mut stdout = BufReader::new(group.child().stdout.take().expect("piped stdout"));
+    let boot = timeout(Duration::from_secs(10), read_line(&mut stdout, 8192)).await;
+    let upstream = match boot {
+        Ok(Ok(Some(line))) => Upstream::read_boot(&line, &group),
+        _ => None,
+    };
+    let Some(upstream) = upstream else {
+        return Err(("Kimi 未提供有效的本地启动信息", Some(Box::new(group))));
+    };
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+    });
+    if !upstream.health(Some(version)).await {
+        return Err(("Kimi 实例身份、版本或健康检查失败", Some(Box::new(group))));
+    }
+    Ok((group, upstream))
+}
+
+pub async fn version(config: &Config) -> Option<String> {
+    timeout(Duration::from_secs(5), async {
+        let mut group = Group::spawn(
+            config
+                .command()
+                .arg("--version")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .ok()?;
+        let mut stdout = group.child().stdout.take()?.take(128);
+        let mut value = String::new();
+        stdout.read_to_string(&mut value).await.ok()?;
+        let version = value.trim();
+        let numeric = version
+            .split_once('-')
+            .map_or(version, |(number, _)| number);
+        if !group.child().wait().await.ok()?.success()
+            || numeric.split('.').count() != 3
+            || numeric.split('.').any(|part| part.parse::<u32>().is_err())
+            || !version
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte))
+        {
+            return None;
+        }
+        Some(version.into())
+    })
+    .await
+    .ok()?
+}
+
+pub async fn read_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    max: u64,
+) -> io::Result<Option<String>> {
+    use tokio::io::AsyncBufReadExt;
+    let mut line = String::new();
+    let length = reader.take(max + 1).read_line(&mut line).await?;
+    if length == 0 {
+        return Ok(None);
+    }
+    if length as u64 > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "child line too long",
+        ));
+    }
+    Ok(Some(line))
+}

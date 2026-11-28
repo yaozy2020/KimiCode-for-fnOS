@@ -1,0 +1,8 @@
+# https://code.kimi.com/kimi-code/binaries/2.7.3/manifest.json
+KIMI_VERSION=2.7.3
+KIMI_PLATFORM=linux-x64
+KIMI_ARTIFACT_URL=https://code.kimi.com/kimi-code/binaries/2.7.3/kimi-code-linux-x64.zst
+KIMI_ARCHIVE_SHA256=c96f4974a1a16e2908aaab096358ea0e7950c5ff71aa42f4f655b17534cb9d44
+KIMI_BINARY_SHA256=c7e3ea1a021818c57726d522c40e6d8daea5c6334e2664a21ca34fb3f9a35619
+# https://github.com/MoonshotAI/kimi-code/blob/a8f643ad2e7f197d6ec4409b7cdad8a544afad86/LICENSE
+KIMI_LICENSE_SHA256=23cc68e17992e0b512ae2e80afc5787d7d8e0fbfbdb4fff54ec0245508fa400e

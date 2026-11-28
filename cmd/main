@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+
+cmd_dir=$(cd -P -- "${BASH_SOURCE[0]%/*}" && pwd)
+source "$cmd_dir/lifecycle"
+case "${1:-}" in
+    start|stop|status) lifecycle "$1" ;;
+    *) fail '有效的运行操作为 start、stop 和 status。' ;;
+esac

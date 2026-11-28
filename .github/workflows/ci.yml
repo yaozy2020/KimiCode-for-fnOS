@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - name: Verify tracked executable modes
+        run: |
+          fail=0
+          for file in cmd/main cmd/install_init cmd/install_callback cmd/upgrade_init \
+                      cmd/upgrade_callback cmd/uninstall_init cmd/uninstall_callback \
+                      cmd/config_init cmd/config_callback cmd/kimi-code-managed \
+                      cmd/kimi-code-sandbox scripts/build.sh scripts/audit.sh \
+                      tools/resolve-fnpack.py; do
+            mode=$(git ls-files -s "$file" | awk '{print $1}')
+            if [ "$mode" != 100755 ]; then
+              echo "::error::$file must have git mode 100755, found ${mode:-missing}"
+              fail=1
+            fi
+          done
+          exit "$fail"
+      - name: Static source and package audit
+        run: bash scripts/audit.sh --static
+      - name: Upstream monitor regressions
+        run: python3 -B scripts/test-check-upstream.py
+      - name: Official fnpack resolver regressions
+        run: python3 -B tools/test-resolve-fnpack.py
+      - name: Rust checks
+        working-directory: supervisor
+        run: |
+          cargo fmt --check
+          cargo check --locked
+          cargo clippy --locked -- -D warnings
+      - name: Management web build
+        run: |
+          npm ci --prefix web --registry="${NPM_REGISTRY}" --no-audit --no-fund
+          npm run build --prefix web
+        env:
+          NPM_REGISTRY: ${{ vars.NPM_REGISTRY || 'https://registry.npmjs.org' }}
+
+  candidate:
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools zstd
+          rustup target add x86_64-unknown-linux-musl
+          corepack enable
+      - name: Resolve official fnpack
+        run: |
+          mkdir -p "$RUNNER_TEMP/fnpack"
+          python3 tools/resolve-fnpack.py "$RUNNER_TEMP/fnpack"
+      - name: Build twice and audit unsigned candidate FPK
+        run: |
+          export PATH="$RUNNER_TEMP/fnpack:$PATH" FPK_SIGN=0
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          mkdir -p "$RUNNER_TEMP/kimi-first" "$RUNNER_TEMP/kimi-second"
+          FPK_OUT="$RUNNER_TEMP/kimi-first" bash scripts/build.sh
+          FPK_OUT="$RUNNER_TEMP/kimi-second" bash scripts/build.sh
+          version=$(awk -F= '$1 ~ /^version[[:blank:]]*$/ {gsub(/[[:blank:]]/, "", $2); print $2}' app/manifest)
+          package="kimicode-${version}-x86.fpk"
+          cmp "$RUNNER_TEMP/kimi-first/$package" "$RUNNER_TEMP/kimi-second/$package"
+          cp "$RUNNER_TEMP/kimi-first/$package" "scripts/out/$package"
+      - name: Record candidate checksum and tool identity
+        run: |
+          version=$(awk -F= '$1 ~ /^version[[:blank:]]*$/ {gsub(/[[:blank:]]/, "", $2); print $2}' app/manifest)
+          package="scripts/out/kimicode-${version}-x86.fpk"
+          test -s "$package"
+          (cd scripts/out && sha256sum "kimicode-${version}-x86.fpk" > "kimicode-${version}-x86.fpk.sha256")
+          cp "$RUNNER_TEMP/fnpack/fnpack.json" scripts/out/fnpack.json
+      - name: Upload candidate for manual fnOS acceptance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kimicode-candidate-${{ github.sha }}
+          path: |
+            scripts/out/*.fpk
+            scripts/out/*.fpk.sha256
+            scripts/out/fnpack.json
+          if-no-files-found: error
+          retention-days: 14

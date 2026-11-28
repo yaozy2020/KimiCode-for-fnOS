@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+
+cmd_dir=$(cd -P -- "${BASH_SOURCE[0]%/*}" && pwd)
+: "${KIMI_CODE_HOME:?KIMI_CODE_HOME is required}"
+[[ $KIMI_CODE_HOME == /*/private/kimi ]] || exit 1
+cache="${KIMI_CODE_HOME%/private/kimi}/cache"
+[[ -d $cache && ! -L $cache && -d $cache/tmp && ! -L $cache/tmp ]] || exit 1
+export KIMI_CODE_NO_AUTO_UPDATE=1
+export KIMI_CODE_CACHE_DIR="$cache"
+export XDG_CACHE_HOME="$cache" TMPDIR="$cache/tmp"
+exec "$cmd_dir/kimi-code" "$@"

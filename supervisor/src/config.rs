@@ -1,0 +1,176 @@
+use std::{
+    env, fs, io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+
+use tokio::process::Command;
+use url::Url;
+
+pub enum Listen {
+    Gateway(PathBuf),
+    Development(SocketAddr),
+}
+
+pub struct Config {
+    pub listen: Listen,
+    pub data: PathBuf,
+    pub kimi_home: PathBuf,
+    pub binary: PathBuf,
+    pub static_root: Option<PathBuf>,
+    pub workspace_root: Option<PathBuf>,
+    pub sandbox: Option<PathBuf>,
+    pub executor: Option<PathBuf>,
+    pub public_origin: Option<Url>,
+    pub package_root: Option<PathBuf>,
+}
+
+impl Config {
+    pub fn load() -> io::Result<Self> {
+        let listen = match (
+            env::var_os("KIMICODE_GATEWAY_SOCKET"),
+            env::var("KIMICODE_DEV_TCP").ok(),
+        ) {
+            (Some(path), None) => Listen::Gateway(absolute(path.into())?),
+            (None, Some(address)) => {
+                let address: SocketAddr = address
+                    .parse()
+                    .map_err(|_| invalid("invalid KIMICODE_DEV_TCP address"))?;
+                if !address.ip().is_loopback() {
+                    return Err(invalid("KIMICODE_DEV_TCP must bind to loopback"));
+                }
+                Listen::Development(address)
+            }
+            _ => {
+                return Err(invalid(
+                    "set exactly one of KIMICODE_GATEWAY_SOCKET and KIMICODE_DEV_TCP",
+                ));
+            }
+        };
+        let data = env_path(&[
+            "KIMICODE_DATA_DIR",
+            "KIMICODE_STATE_DIR",
+            "TRIM_PKGVAR",
+            "TRIM_APPVAR",
+        ])?
+        .unwrap_or_else(|| "/var/apps/kimicode/var".into());
+        let data = crate::storage::private_dir(&data)?;
+        let kimi_home = env_path(&["KIMI_CODE_HOME"])?.unwrap_or_else(|| data.join("kimi"));
+        let kimi_home = crate::storage::private_dir(&kimi_home)?;
+        if kimi_home == data || data.starts_with(&kimi_home) {
+            return Err(invalid(
+                "KIMI_CODE_HOME must be separate from the supervisor state directory",
+            ));
+        }
+        let binary = env_path(&["KIMI_CODE_BINARY"])?
+            .ok_or_else(|| invalid("KIMI_CODE_BINARY is required"))?;
+        let binary = fs::canonicalize(binary)?;
+        let package_root =
+            env_path(&["TRIM_APPDEST"])?.and_then(|root| fs::canonicalize(root).ok());
+        let static_root = env_path(&["KIMICODE_WEB_ROOT", "KIMICODE_STATIC_DIR"])?
+            .or_else(|| package_root.as_ref().map(|root| root.join("www")));
+        let workspace_root = env_path(&["KIMICODE_WORKSPACE_ROOT"])?
+            .or_else(|| package_root.as_ref().map(|root| root.join("kimi-web")));
+        let sandbox = env_path(&["KIMICODE_SANDBOX"])?.or_else(|| {
+            package_root
+                .as_ref()
+                .map(|root| root.join("cmd/kimi-code-sandbox"))
+        });
+        let executor = env_path(&["KIMICODE_EXECUTOR_BINARY"])?
+            .or_else(|| package_root.as_ref().map(|root| root.join("cmd/kimi-code")));
+        let public_origin = env::var("KIMICODE_PUBLIC_ORIGIN")
+            .ok()
+            .map(|value| {
+                parse_origin(&value).ok_or_else(|| invalid("invalid KIMICODE_PUBLIC_ORIGIN"))
+            })
+            .transpose()?;
+        Ok(Self {
+            listen,
+            data,
+            kimi_home,
+            binary,
+            static_root,
+            workspace_root,
+            sandbox,
+            executor,
+            public_origin,
+            package_root,
+        })
+    }
+
+    pub fn development(&self) -> bool {
+        matches!(self.listen, Listen::Development(_))
+    }
+
+    pub fn isolated(&self) -> bool {
+        self.sandbox.is_some() && self.executor.is_some()
+    }
+
+    pub fn workspace_available(&self) -> bool {
+        if self.development() {
+            return true;
+        }
+        self.isolated() && env::var("KIMICODE_WORKSPACE_CANDIDATE").is_ok_and(|value| value == "1")
+    }
+
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(&self.binary);
+        command
+            .env_clear()
+            .env("KIMI_CODE_HOME", &self.kimi_home)
+            .env("HOME", &self.kimi_home)
+            .env("KIMI_CODE_NO_AUTO_UPDATE", "1")
+            .env("NO_COLOR", "1")
+            .env("BROWSER", "/bin/false")
+            .env(
+                "PATH",
+                env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn absolute(path: PathBuf) -> io::Result<PathBuf> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(invalid(
+            "configuration paths must be absolute and have no parent traversal",
+        ));
+    }
+    Ok(path)
+}
+
+fn env_path(names: &[&str]) -> io::Result<Option<PathBuf>> {
+    names
+        .iter()
+        .find_map(env::var_os)
+        .map(PathBuf::from)
+        .map(absolute)
+        .transpose()
+}
+
+pub fn parse_origin(value: &str) -> Option<Url> {
+    let (scheme, authority) = value.split_once("://")?;
+    if !matches!(scheme, "http" | "https")
+        || authority.is_empty()
+        || authority.contains(['/', '?', '#', '@', '\\', '%', ','])
+        || authority.bytes().any(|byte| !byte.is_ascii_graphic())
+    {
+        return None;
+    }
+    Url::parse(value).ok().filter(|url| url.host().is_some())
+}
+
+pub fn overlaps(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}

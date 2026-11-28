@@ -1,0 +1,78 @@
+#!/bin/bash
+set -euo pipefail
+
+fail() {
+    printf 'Kimi Code 沙箱：%s\n' "$1" >&2
+    exit 1
+}
+
+sandbox_inside() {
+    local root=$1 project=$2 program=$3
+    shift 3
+    local source target device
+    for source in /bin /usr /lib /lib64 /etc; do
+        [[ -e $source ]] || continue
+        target="$root$source"
+        if [[ -d $source ]]; then
+            mkdir -p -- "$target"
+        else
+            mkdir -p -- "${target%/*}"
+            touch "$target"
+        fi
+        mount --bind "$source" "$target"
+        mount -o remount,bind,ro "$target"
+    done
+
+    mkdir -p -- "$root$project"
+    mount --bind "$project" "$root$project"
+
+    target="$root$program"
+    if [[ ! -e $target ]]; then
+        mkdir -p -- "${target%/*}"
+        touch "$target"
+    fi
+    mount --bind "$program" "$target"
+    mount -o remount,bind,ro "$target"
+
+    mkdir -p -- "$root/tmp" "$root/dev"
+    mount -t tmpfs -o size=256m,mode=1777 tmpfs "$root/tmp"
+    mount -t tmpfs -o mode=0755 tmpfs "$root/dev"
+    for device in null zero full random urandom tty; do
+        [[ -e /dev/$device ]] || continue
+        touch "$root/dev/$device"
+        mount --bind "/dev/$device" "$root/dev/$device"
+    done
+    mkdir -m 0700 -- "$root/tmp/kimicode-home"
+
+    /usr/sbin/chroot "$root" /usr/bin/env -i \
+        PATH=/usr/local/bin:/usr/bin:/bin \
+        HOME=/tmp/kimicode-home \
+        TMPDIR=/tmp \
+        USER=root \
+        LOGNAME=root \
+        LANG=C.UTF-8 \
+        KIMI_CODE_NO_AUTO_UPDATE=1 \
+        "$program" "$@"
+}
+
+if [[ ${1:-} == --inside ]]; then
+    shift
+    sandbox_inside "$@"
+    exit 0
+fi
+
+[[ $# -ge 2 ]] || fail '用法：kimicode-sandbox 项目目录 程序 [参数…]'
+script=$(realpath -e -- "$0")
+project=$(realpath -e -- "$1") || fail '项目目录不可访问'
+program=$(realpath -e -- "$2") || fail '执行程序不可访问'
+shift 2
+[[ -d $project && -x $program && ! -d $program ]] || fail '项目或执行程序类型无效'
+[[ $program != "$project" && $program != "$project/"* ]] || fail '执行程序不能位于项目目录内'
+cache=${KIMI_CODE_CACHE_DIR:-/tmp}
+[[ -d $cache && -w $cache ]] || fail '沙箱临时目录不可用'
+root=$(mktemp -d -- "$cache/kimicode-ns.XXXXXXXX") || fail '无法创建沙箱根目录'
+chmod 0700 -- "$root"
+trap 'rm -rf -- "$root"' EXIT
+mkdir -p -- "$root/proc"
+unshare --user --map-root-user --mount --pid --fork --kill-child \
+    --mount-proc="$root/proc" "$script" --inside "$root" "$project" "$program" "$@"

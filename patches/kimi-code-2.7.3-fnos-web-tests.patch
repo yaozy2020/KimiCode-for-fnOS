@@ -1,0 +1,84 @@
+diff --git a/packages/app-client/test/sessionRoute.test.ts b/packages/app-client/test/sessionRoute.test.ts
+new file mode 100644
+index 000000000..df142f398
+--- /dev/null
++++ b/packages/app-client/test/sessionRoute.test.ts
+@@ -0,0 +1,42 @@
++import { afterEach, describe, expect, it, vi } from 'vitest';
++
++import { createSessionRoute, routeLocation } from '../src/client/sessionRoute';
++
++afterEach(() => {
++  vi.unstubAllGlobals();
++  vi.unstubAllEnvs();
++});
++
++describe('fnOS session routes', () => {
++  it('reads a session from the managed base path', () => {
++    vi.stubEnv('BASE_URL', '/app/kimicode/web/');
++    vi.stubGlobal('window', {
++      location: { pathname: '/app/kimicode/web/sessions/session-1' },
++    });
++
++    expect(routeLocation().pathname).toBe('/sessions/session-1');
++  });
++
++  it('writes session and administration URLs inside the managed base path', () => {
++    vi.stubEnv('BASE_URL', '/app/kimicode/web/');
++    const pushState = vi.fn();
++    const location = { pathname: '/app/kimicode/web/', search: '' };
++    vi.stubGlobal('window', {
++      location,
++      history: { pushState },
++    });
++    const state = { mainView: 'chat', activeSessionId: undefined };
++    const route = createSessionRoute(state as never, {} as never);
++
++    route.writeSessionUrl('session 1', 'push');
++    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode/web/sessions/session%201');
++
++    route.openSessionAdmin();
++    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode/web/admin/sessions');
++
++    state.mainView = 'chat';
++    location.pathname = '/app/kimicode/web/admin/sessions';
++    route.writeSessionUrl(undefined, 'push');
++    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode/web/');
++  });
++});
+diff --git a/packages/vite-preset/test/preset.test.ts b/packages/vite-preset/test/preset.test.ts
+index da5067fb3..b737c03c3 100644
+--- a/packages/vite-preset/test/preset.test.ts
++++ b/packages/vite-preset/test/preset.test.ts
+@@ -1,5 +1,10 @@
+-import { describe, expect, it } from 'vitest';
++import { afterEach, describe, expect, it, vi } from 'vitest';
+ import { kimiRendererViteConfig } from '#/index';
++
++afterEach(() => {
++  vi.unstubAllEnvs();
++});
++
+ describe('kimiRendererViteConfig', () => {
+   it('emits worker.format es, es2022 target, and kimi icons collection, no alias', () => {
+     const cfg = kimiRendererViteConfig({ root: '/x', iconsDir: '/x/icons/kimi', defines: { __KIMI_X__: '1' } });
+@@ -11,6 +16,19 @@ describe('kimiRendererViteConfig', () => {
+     expect(plugins).toMatch(/unplugin-icons/);
+   });
+ 
++  it('uses a fixed build time when SOURCE_DATE_EPOCH is set', () => {
++    vi.stubEnv('SOURCE_DATE_EPOCH', '0');
++    const cfg = kimiRendererViteConfig({ root: '/x', iconsDir: '/x/icons/kimi' });
++    expect(cfg.define?.__KIMI_BUILD_TIME__).toBe('"1970-01-01T00:00:00.000Z"');
++  });
++
++  it('rejects an invalid SOURCE_DATE_EPOCH', () => {
++    vi.stubEnv('SOURCE_DATE_EPOCH', 'now');
++    expect(() => kimiRendererViteConfig({ root: '/x', iconsDir: '/x/icons/kimi' })).toThrow(
++      'SOURCE_DATE_EPOCH must be an integer',
++    );
++  });
++
+   it('loads raw icon imports through an internal virtual id', async () => {
+     const cfg = kimiRendererViteConfig({ root: '/x', iconsDir: '/x/icons/kimi' });
+     const plugins = (cfg.plugins ?? []).flat().filter(Boolean) as any[];

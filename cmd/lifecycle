@@ -1,0 +1,290 @@
+#!/bin/bash
+
+fail() {
+    printf 'Kimi Code: %s\n' "$1" >&2
+    if [[ ${TRIM_TEMP_LOGFILE:-} == /* && -f $TRIM_TEMP_LOGFILE && ! -L $TRIM_TEMP_LOGFILE ]]; then
+        printf 'Kimi Code: %s\n' "$1" >> "$TRIM_TEMP_LOGFILE" || true
+    fi
+    exit 1
+}
+
+resolve_paths() {
+    [[ ${TRIM_APPNAME:-kimicode} == kimicode ]] || fail '应用名称无效。'
+    [[ ${TRIM_UID:-$EUID} == "$EUID" ]] || fail '须使用 Kimi Code 包账号执行。'
+    local var=${TRIM_PKGVAR:-/var/apps/kimicode/var}
+    local target=${TRIM_APPDEST:-/var/apps/kimicode/target}
+    [[ $var == /* && $target == /* && $target != / ]] || fail '飞牛应用目录无效。'
+    var=$(realpath -e -- "$var") || fail '找不到飞牛分配的数据目录。'
+    [[ -d $var && $var != / && -O $var ]] || fail '飞牛数据目录的类型或所有者无效。'
+    if [[ -n ${TRIM_UID:-} || $cmd_dir == /var/apps/kimicode/cmd ]]; then
+        platform_data_root "$var" || fail '应用私有数据路径与飞牛安装位置不符。'
+    fi
+    data_root=$var
+    app_target=$target
+    runtime="$data_root/runtime"
+    private="$data_root/private"
+    snapshots="$data_root/snapshots"
+    cache="$data_root/cache"
+    gateway_socket="$app_target/app.sock"
+    pid_file="$runtime/supervisor.pid"
+    supervisor="$cmd_dir/kimicode-supervisor"
+}
+
+platform_data_root() {
+    [[ $1 =~ ^/vol[1-9][0-9]*/@appdata/kimicode$ ]]
+}
+
+private_directory() {
+    local directory=$1
+    [[ ! -L $directory ]] || fail '应用私有目录不能是符号链接。'
+    if [[ ! -d $directory ]]; then
+        mkdir -m 0700 -- "$directory" 2>/dev/null || [[ -d $directory ]] || fail '无法创建应用私有目录。'
+    fi
+    [[ -d $directory && ! -L $directory && -O $directory && $(stat -c %a -- "$directory") == 700 ]] ||
+        fail '应用私有目录须由包账号所有，且权限为 0700。'
+}
+
+lock_lifecycle() {
+    umask 077
+    private_directory "$runtime"
+    local lock="$runtime/lifecycle.lock"
+    [[ ! -L $lock && ( ! -e $lock || -f $lock && -O $lock && $(stat -c %h -- "$lock") == 1 ) ]] ||
+        fail '生命周期锁路径无效。'
+    exec 9>> "$lock" || fail '无法打开生命周期锁。'
+    chmod '=0600' -- "$lock" || fail '无法限制生命周期锁的访问权限。'
+    flock -x -w 30 9 || fail '另一个生命周期操作尚未结束。'
+}
+
+prepare_data() {
+    private_directory "$private"
+    private_directory "$private/kimi"
+    private_directory "$cache"
+    private_directory "$cache/tmp"
+}
+
+check_programs() {
+    [[ -d $app_target && -f $app_target/www/index.html && -f $app_target/kimi-web/index.html && -x $supervisor &&
+        -x $cmd_dir/kimi-code-managed && -x $cmd_dir/kimi-code-sandbox && -x $cmd_dir/kimi-code ]] ||
+        fail '安装内容不完整，缺少 supervisor、Kimi 或管理页面。'
+    if [[ $cmd_dir == /var/apps/kimicode/cmd ]]; then
+        local path
+        for path in "$cmd_dir" "$supervisor" "$cmd_dir/kimi-code-managed" "$cmd_dir/kimi-code-sandbox" "$cmd_dir/kimi-code"; do
+            [[ ! -L $path && $(stat -c %u -- "$path") == 0 && ! -w $path ]] ||
+                fail 'Kimi Code 程序和其目录须由系统所有，对包账号只读。'
+        done
+    fi
+}
+
+read_proc() {
+    local line fields
+    { IFS= read -r line < "/proc/$1/stat"; } 2>/dev/null || return 1
+    read -r -a fields <<< "${line##*) }"
+    (( ${#fields[@]} >= 20 )) || return 1
+    proc_state=${fields[0]}
+    proc_group=${fields[2]}
+    proc_session=${fields[3]}
+    proc_start=${fields[19]}
+    [[ $proc_start =~ ^[0-9]+$ ]]
+}
+
+read_identity() {
+    pid= started= recorded_boot= executable=
+    [[ ! -e $pid_file && ! -L $pid_file ]] && return 1
+    [[ -f $pid_file && ! -L $pid_file && -O $pid_file && $(stat -c %a -- "$pid_file") == 600 ]] ||
+        fail 'supervisor 进程记录的权限无效。'
+    if ! read -r recorded_boot pid started executable < "$pid_file" ||
+        [[ ! $recorded_boot =~ ^[a-f0-9-]{36}$ || ! $pid =~ ^[1-9][0-9]{0,9}$ || $pid == 1 ||
+            ! $started =~ ^[0-9]+$ || ! $executable =~ ^[0-9]+:[0-9]+$ ]]; then
+        fail 'supervisor 进程记录损坏。'
+    fi
+    [[ $recorded_boot == "$boot_id" ]]
+}
+
+session_matches() {
+    if read_proc "$pid"; then
+        [[ $proc_start == "$started" && $proc_group == "$pid" && $proc_session == "$pid" ]]
+    else
+        [[ ! -e /proc/$pid ]]
+    fi
+}
+
+supervisor_alive() {
+    read_proc "$pid" && [[ $proc_state != Z && $proc_state != X && $proc_start == "$started" &&
+        $proc_group == "$pid" && $proc_session == "$pid" ]] &&
+        [[ $(stat -c %u -- "/proc/$pid" 2>/dev/null) == "$EUID" &&
+            $(stat -Lc %d:%i -- "/proc/$pid/exe" 2>/dev/null) == "$executable" ]]
+}
+
+socket_ready() {
+    [[ -S $gateway_socket && ! -L $gateway_socket ]] || return 1
+    local fd link
+    for fd in /proc/"$pid"/fd/*; do
+        link=$(readlink -- "$fd" 2>/dev/null) || continue
+        if [[ $link =~ ^socket:\[([0-9]+)\]$ ]] &&
+            awk -v inode="${BASH_REMATCH[1]}" -v socket="$gateway_socket" '
+                $4 == "00010000" && $7 == inode && substr($0, index($0, $8)) == socket { found = 1 }
+                END { exit !found }
+            ' /proc/net/unix; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+live_groups() {
+    local listing result=0
+    # The supervisor starts a new session. The Kimi worker inherits that session even in its own group.
+    session_matches || return 0
+    listing=$(ps -s "$pid" -o pgid=,euid=,stat=) || result=$?
+    (( result <= 1 )) || fail '无法检查受管进程组。'
+    awk -v uid="$EUID" '$1 > 1 && $2 == uid && $3 !~ /^[ZX]/ { print $1 }' <<< "$listing" | sort -un
+}
+
+wait_for_exit() {
+    local attempts=$1 groups
+    while (( attempts > 0 )); do
+        groups=$(live_groups) || fail '无法检查受管进程是否退出。'
+        [[ -z $groups ]] && return 0
+        sleep 0.1
+        attempts=$((attempts - 1))
+    done
+    return 1
+}
+
+signal_groups() {
+    local signal=$1 groups group
+    groups=$(live_groups) || fail '无法检查受管进程组。'
+    for group in $groups; do
+        [[ $group =~ ^[1-9][0-9]*$ && $group != 1 ]] || continue
+        session_matches || break
+        kill -s "$signal" -- "-$group" 2>/dev/null || true
+    done
+}
+
+stop_supervisor() {
+    if read_identity && session_matches; then
+        if supervisor_alive; then
+            kill -TERM -- "$pid" 2>/dev/null || true
+        fi
+        if ! wait_for_exit 150; then
+            signal_groups TERM
+            if ! wait_for_exit 30; then
+                signal_groups KILL
+                wait_for_exit 30 || fail '无法确认全部受管进程退出。'
+            fi
+        fi
+    fi
+    rm -f -- "$pid_file" || fail '无法清除 supervisor 进程记录。'
+}
+
+start_supervisor() {
+    if read_identity && supervisor_alive && socket_ready; then
+        return 0
+    fi
+    stop_supervisor
+    check_programs
+    prepare_data
+    app_target=$(realpath -e -- "$app_target") || fail '无法定位应用程序目录。'
+    gateway_socket="$app_target/app.sock"
+    export TRIM_APPDEST="$app_target"
+    export KIMICODE_GATEWAY_SOCKET="$gateway_socket" KIMICODE_WEB_ROOT="$app_target/www"
+    export KIMICODE_DATA_DIR="$private" KIMI_CODE_HOME="$private/kimi"
+    export KIMI_CODE_BINARY="$cmd_dir/kimi-code-managed"
+    export KIMICODE_WORKSPACE_CANDIDATE=1
+    unset KIMICODE_DEV_TCP
+    local temp attempt
+    executable=$(stat -Lc %d:%i -- "$supervisor") || fail '无法读取 supervisor 程序身份。'
+    temp=$(mktemp -- "$runtime/.pid.XXXXXXXX") || fail '无法创建 supervisor 进程记录。'
+    # The session leader publishes its identity before exec. It does not inherit the lifecycle lock.
+    (
+        exec 9>&-
+        cd -- "$app_target" || exit 1
+        exec setsid /bin/bash -c '
+            IFS= read -r stat < "/proc/$$/stat" || exit 1
+            read -r -a fields <<< "${stat##*) }"
+            [[ ${fields[2]} == "$$" && ${fields[3]} == "$$" ]] || exit 1
+            printf "%s %s %s %s\n" "$1" "$$" "${fields[19]}" "$2" > "$3" || exit 1
+            chmod '=0600' -- "$3" || exit 1
+            mv -T -- "$3" "$4" || exit 1
+            exec "$5"
+        ' kimicode-session "$boot_id" "$executable" "$temp" "$pid_file" "$supervisor"
+    ) </dev/null >/dev/null 2>&1 &
+    local launcher=$!
+    for ((attempt=0; attempt<150; attempt++)); do
+        if read_identity && supervisor_alive && socket_ready; then
+            return 0
+        fi
+        kill -0 "$launcher" 2>/dev/null || break
+        sleep 0.1
+    done
+    rm -f -- "$temp"
+    stop_supervisor
+    fail 'supervisor 未能监听飞牛网关 Socket。'
+}
+
+reject_mounts() {
+    local directory=$1 encoded mountpoint
+    [[ -r /proc/self/mountinfo ]] || fail '无法检查私有数据目录的挂载状态。'
+    while read -r _ _ _ _ encoded _; do
+        printf -v mountpoint '%b' "$encoded"
+        if [[ $mountpoint == "$directory" || $mountpoint == "$directory/"* ]]; then
+            fail '应用私有目录下有挂载点，已停止数据操作。'
+        fi
+    done < /proc/self/mountinfo
+}
+
+snapshot_data() {
+    [[ -e $private || -L $private ]] || return 0
+    private_directory "$private"
+    private_directory "$snapshots"
+    reject_mounts "$private"
+    reject_mounts "$snapshots"
+    local stamp temp archive
+    stamp=$(date -u +%Y%m%dT%H%M%SZ) || fail '无法生成升级快照时间。'
+    temp=$(mktemp -- "$snapshots/.upgrade-$stamp.XXXXXXXX") || fail '无法创建升级快照。'
+    archive="$snapshots/${temp##*/.}.tar.gz"
+    if ! chmod '=0600' -- "$temp" ||
+        ! tar --create --gzip --file="$temp" --directory="$data_root" --one-file-system \
+            --exclude=private/kimi/cache --exclude=private/kimi/tmp private 2>/dev/null ||
+        ! tar --list --gzip --file="$temp" >/dev/null 2>&1 || ! sync -f -- "$temp" ||
+        ! mv -T -- "$temp" "$archive" || ! sync -f -- "$snapshots"; then
+        rm -f -- "$temp"
+        fail '无法创建并保存私有数据快照，升级已中止。'
+    fi
+}
+
+remove_data() {
+    platform_data_root "$data_root" || fail '应用私有数据路径与飞牛安装位置不符。'
+    local directory
+    for directory in "$private" "$snapshots" "$cache"; do
+        [[ -e $directory || -L $directory ]] || continue
+        private_directory "$directory"
+        reject_mounts "$directory"
+    done
+    rm -rf --one-file-system --preserve-root=all -- "$private" "$snapshots" "$cache" ||
+        fail '无法完整删除应用的私有数据。'
+}
+
+lifecycle() {
+    resolve_paths
+    app_target=$(realpath -m -- "$app_target") || fail '无法定位飞牛应用目录。'
+    gateway_socket="$app_target/app.sock"
+    IFS= read -r boot_id < /proc/sys/kernel/random/boot_id || fail '无法读取系统启动标识。'
+    lock_lifecycle
+    case "$1" in
+        install|upgrade-complete) check_programs; prepare_data ;;
+        start) start_supervisor ;;
+        stop) stop_supervisor ;;
+        status)
+            if read_identity && supervisor_alive && socket_ready; then return 0; fi
+            return 3
+            ;;
+        upgrade) stop_supervisor; snapshot_data ;;
+        uninstall)
+            stop_supervisor
+            if [[ ${TRIM_APP_STATUS:-UNINSTALL} == UNINSTALL && ${wizard_keep_data:-keep} == remove ]]; then
+                remove_data
+            fi
+            ;;
+    esac
+}
