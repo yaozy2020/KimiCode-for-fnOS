@@ -6,6 +6,12 @@
 
 **当前提供统一网关候选模式，不等同正式发布。** 子路径、沙箱、核心会话环境绑定、列表过滤和 WebSocket 校验均已实现并在本地正反向验收。未签名调试 FPK 通过 `KIMICODE_WORKSPACE_CANDIDATE=1` 开放生产链路，供真实飞牛网关验收；正式签名构建会被构建脚本拒绝。管理 API 的 `workspace_available` 和 `workspace_message` 必须反映真实能力。
 
+## 实机安装验收记录
+
+- 2026-11-28 在独立测试机 fnOS `1.2.1102`（Linux x86_64）上，当前候选 FPK SHA-256 `1718080c797b5aed24b82d2a842b92ae39a257832bc46b5b90b7a239cba78b3d` 经 `appcenter-cli install-fpk` 完成安装并自动进入 `running`，随后 `stop → stopped → start → running` 通过。
+- supervisor 以独立 `kimicode` 包账号运行，统一网关 UDS 已建立。直接访问 `/app/kimicode/` 无身份头返回 403；注入测试管理员身份头后管理页 200，`/api/status` 返回 Kimi 2.7.3、`workspace_available=true` 和停止状态。该项只覆盖安装、启停和网关基本链路，不替代桌面登录、真实聊天、项目授权和升级验收。
+- 手机端此前“无法安装”的真实后端响应仍缺失。CLI 实机成功证明当前候选包本身可安装，但不能反推手机端上传/安装链路的失败根因；手机端重试仍需重新取得错误或验证成功，不修改应用代码来掩盖客户端问题。
+
 ## 首版范围
 
 - 为 x86 飞牛 fnOS 提供独立 `kimicode` FPK。用户从飞牛桌面完成管理员确认、Kimi 设备码登录、项目授权，再进入原生 Kimi 工作台。
