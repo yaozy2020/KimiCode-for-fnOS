@@ -15,6 +15,7 @@
 - 安装指引优先使用 WebUI、`appcenter-cli install-fpk`，或 APP 选择已完整上传到 NAS 的 FPK。主 NAS 的 APP + NAS 路径仍失败，不能用测试机成功覆盖该结果。
 - **主 NAS 根因证据（fnOS 1.2.1202）**：APP 失败时后端 `CommonController.Status` 返回错误码 **10900**；本机前端将其定义为 `Package verification must be refreshed and confirmed again`。WebUI 成功日志在包内容校验前包含未签名包的授权确认，APP 日志没有该确认且未进入包内容校验。前端会对 10900 刷新安装信息、再次确认签名状态并重试，APP 当前未完成这套流程。
 - 因此当前 APP 失败是未签名候选包与手机端确认/重试流程不兼容，不是 FPK 损坏或清单字段错误。修复方向是使用平台信任的开发者证书生成正式签名包，或由平台修复 APP 的 10900 流程；不得通过关闭校验或修改包内容绕过。测试机 fnOS 1.2.1102 的 APP 成功不能代表主 NAS 的 1.2.1202 行为。
+- **当前无法取得平台信任证书，APP 内安装明确列为不支持。** 未签名候选的安装文档以电脑 WebUI、手机浏览器 WebUI 和 `appcenter-cli install-fpk` 为准；选择 NAS 文件不能规避 10900。安装后 APP 可继续作为使用入口，不能把“APP 内不能安装”写成“APP 不能使用”。具体用户指引见[设计方案](./KimiCode-for-fnOS-设计方案.md#当前候选包的安装方式)。
 
 ## 首版范围
 
