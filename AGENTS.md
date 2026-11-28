@@ -10,8 +10,8 @@
 
 - 2026-11-28 在独立测试机 fnOS `1.2.1102`（Linux x86_64）上，当前候选 FPK SHA-256 `1718080c797b5aed24b82d2a842b92ae39a257832bc46b5b90b7a239cba78b3d` 经 `appcenter-cli install-fpk` 完成安装并自动进入 `running`，随后 `stop → stopped → start → running` 通过。
 - supervisor 以独立 `kimicode` 包账号运行，统一网关 UDS 已建立。直接访问 `/app/kimicode/` 无身份头返回 403；注入测试管理员身份头后管理页 200，`/api/status` 返回 Kimi 2.7.3、`workspace_available=true` 和停止状态。该项只覆盖安装、启停和网关基本链路，不替代桌面登录、真实聊天、项目授权和升级验收。
-- 用户随后确认：同一候选 FPK 经 **WebUI 安装成功**，手机 APP 仍提示安装失败。结合 CLI 实机成功，可确认包内容、清单和生命周期可用；APP 端失败属于客户端上传/安装链路问题，未取得该链路错误响应前不修改包内容，也不把它当作打包缺陷。
-- 手机 APP 安装暂列为已知平台/客户端限制，安装指引以 WebUI 或 `appcenter-cli install-fpk` 为准。若后续要跟进 APP 端，先抓取其 `install/task`、`install/status` 响应体与上传日志，不猜测文件大小或签名限制。
+- 用户随后确认：同一候选 FPK 经 **WebUI 安装成功**，手机 APP 仍提示安装失败。CLI 与 WebUI 成功证明包可以安装，但 QwenPaw 经 APP 同类链路正常，因此不能把失败笼统归为客户端限制，也不能排除包大小、结构或请求参数共同触发的兼容问题。
+- 安装指引暂以已验证的 WebUI 或 `appcenter-cli install-fpk` 为准。APP 端仍在定位：先抓取其 `install/task`、`install/status` 响应体与后端日志，再决定是否修改包；不得把未验证的大小或签名假设写成根因。
 
 ## 首版范围
 
