@@ -90,6 +90,7 @@ if ! git -C "$kimi_source" apply --check --reverse "${patches[@]}" 2>/dev/null; 
     git -C "$kimi_source" apply "${patches[@]}" || fail '无法应用 fnOS Web 补丁。'
 fi
 (
+    set -e
     cd -- "$kimi_source"
     corepack pnpm@10.33.0 install --frozen-lockfile --ignore-scripts
     esbuild=node_modules/.pnpm/@esbuild+linux-x64@0.25.12/node_modules/@esbuild/linux-x64/bin/esbuild
@@ -102,7 +103,7 @@ fi
     corepack pnpm@10.33.0 --filter kimi-code-app run typecheck
     corepack pnpm@10.33.0 lint
     KIMI_CODE_BASE_PATH=/app/kimicode/web/ corepack pnpm@10.33.0 --filter kimi-code-app run build:web
-) || fail '适配的 Kimi Web 构建或校验失败。'
+)
 [[ -s $kimi_source/apps/desktop/web-dist/index.html && -s $kimi_source/apps/desktop/web-dist/boot.js ]] ||
     fail '适配的 Kimi Web 产物不完整。'
 python3 - "$kimi_source/apps/desktop/web-dist/index.html" <<'PY'

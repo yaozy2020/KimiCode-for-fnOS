@@ -169,10 +169,6 @@ export async function startDevice(): Promise<DeviceStatus> {
   return deviceStatus((await request('/auth/device', {})).body)
 }
 
-export async function claimOwner(): Promise<void> {
-  await request('/owner/claim', {})
-}
-
 export async function setProject(path: string): Promise<void> {
   await request('/project', { path })
 }

@@ -15,7 +15,7 @@ use tokio_tungstenite::{
 };
 
 use crate::{
-    api::{ApiError, App, same_origin, unavailable},
+    api::{ApiError, App, unavailable},
     policy,
     process::Upstream,
     static_files,
@@ -41,7 +41,7 @@ pub async fn handle(
     }
     let upgrade = request.headers().contains_key(header::UPGRADE) || decoded == "/api/v1/ws";
     if upgrade {
-        same_origin(request.headers(), &app.config)?;
+        app.check_origin(request.headers()).await?;
     }
     let upstream = app.upstream(&caller).await?;
     if upgrade {

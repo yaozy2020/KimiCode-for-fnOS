@@ -80,18 +80,13 @@ diff --git a/packages/app-client/src/client/sessionRoute.ts b/packages/app-clien
 index 6cc27cce0..4d23c55fb 100644
 --- a/packages/app-client/src/client/sessionRoute.ts
 +++ b/packages/app-client/src/client/sessionRoute.ts
-@@ -9,8 +9,26 @@ import {
+@@ -9,8 +9,21 @@ import {
  } from '@moonshot-ai/app-core/lib';
  import type { ExtendedState } from './types';
  
-+declare global {
-+  interface ImportMeta {
-+    readonly env: { readonly BASE_URL: string };
-+  }
-+}
-+
 +function basePath(): string {
-+  return import.meta.env.BASE_URL.replace(/\/$/, '');
++  const prefix = '/app/kimicode/web';
++  return window.location.pathname === prefix || window.location.pathname.startsWith(`${prefix}/`) ? prefix : '';
 +}
 +
 +function withBasePath(path: string): string {

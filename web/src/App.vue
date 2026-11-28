@@ -1,21 +1,19 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  ApiError, WORKSPACE_URL, claimOwner, errorMessage, getDevice, getLogs, getStatus, setProject, setService, startDevice,
+  ApiError, WORKSPACE_URL, errorMessage, getDevice, getLogs, getStatus, setProject, setService, startDevice,
   type DeviceStatus, type ServiceState, type Status,
 } from './api'
 import { authorizeProject, readProjectAuthorization } from './projectPicker'
 
-type View = 'overview' | 'claim' | 'device' | 'project' | 'logs' | 'waiting' | 'unavailable'
-type Action = 'claim' | 'device' | 'project' | 'start' | 'stop'
+type View = 'overview' | 'device' | 'project' | 'logs' | 'waiting' | 'unavailable'
+type Action = 'device' | 'project' | 'start' | 'stop'
 
 const steps = [
-  { id: 'claim', label: '确认管理员' },
-  { id: 'device', label: '登录 Kimi' },
-  { id: 'project', label: '确认项目' },
+  { id: 'project', label: '选择项目' },
 ] as const
 const titles: Record<View, string> = {
-  overview: '服务概览', claim: '确认当前管理员', device: '登录 Kimi', project: '确认项目目录',
+  overview: '服务概览', device: '登录 Kimi', project: '确认项目目录',
   logs: '管理日志', waiting: '正在读取管理状态', unavailable: '无法读取管理状态',
 }
 const serviceLabels: Record<ServiceState, string> = {
@@ -53,10 +51,8 @@ let nextDeviceCheck = 0
 let timer: number | undefined
 
 const activeStep = computed(() => {
-  if (!status.value) return -1
-  if (!status.value.owner) return 0
-  if (status.value.project) return -1
-  return status.value.authenticated ? 2 : 1
+  if (!status.value || status.value.project) return -1
+  return 0
 })
 const view = computed<View>(() => {
   if (!status.value) return statusError.value ? 'unavailable' : 'waiting'
@@ -68,7 +64,7 @@ const service = computed(() => status.value?.service)
 const switchingProject = computed(() => !!project.value && project.value.path !== confirmedPath.value)
 const serviceChanging = computed(() => service.value === 'starting' || service.value === 'stopping')
 const canUseProject = computed(() => !!project.value?.authorized && !!project.value.writable)
-const canOpen = computed(() => !action.value && !statusError.value && status.value?.authenticated && status.value.workspace_available && canUseProject.value && service.value === 'running')
+const canOpen = computed(() => !action.value && !statusError.value && status.value?.workspace_available && canUseProject.value && service.value === 'running')
 const currentAdmin = computed(() => status.value?.current_user)
 const deviceCode = computed(() => device.value?.code ?? null)
 const expiresIn = computed(() => {
@@ -194,10 +190,6 @@ async function mutate(next: Action, perform: () => Promise<void>, success: strin
   } finally {
     action.value = null
   }
-}
-
-function confirmOwner(): void {
-  void mutate('claim', claimOwner, '已确认应用所有者。')
 }
 
 function requestDevice(): void {
@@ -358,8 +350,7 @@ onUnmounted(() => {
       <header class="page-header">
         <div>
           <h1 ref="heading" tabindex="-1">{{ pageTitle }}</h1>
-          <p v-if="view === 'claim'">首位确认的飞牛管理员将成为 Kimi Code 的唯一所有者。</p>
-          <p v-else-if="view === 'device'">使用 Kimi 账号授权这台 NAS。</p>
+          <p v-if="view === 'device'">使用 Kimi 账号授权这台 NAS。</p>
           <p v-else-if="view === 'project'">Kimi Code 在一个已授权的目录中读写项目。</p>
           <p v-else-if="view === 'logs'">查看管理服务记录的最近事件。</p>
         </div>
@@ -373,19 +364,7 @@ onUnmounted(() => {
       <p v-if="actionError" class="message error" role="alert">{{ actionError }}</p>
       <p class="feedback" role="status" aria-live="polite" :class="{ 'sr-only': !notice }">{{ notice }}</p>
 
-      <section v-if="view === 'claim'" class="section" aria-labelledby="admin-title">
-        <h2 id="admin-title">当前飞牛账号</h2>
-        <dl v-if="currentAdmin" class="details">
-          <div><dt>管理员</dt><dd>{{ currentAdmin.username }}</dd></div>
-          <div><dt>用户 ID</dt><dd><code>{{ currentAdmin.uid }}</code></dd></div>
-        </dl>
-        <p v-else class="muted">将绑定当前在飞牛网关登录的管理员账号。请先核对飞牛桌面上的账号。</p>
-        <div class="actions">
-          <button class="button primary" type="button" :disabled="!!action || !!statusError" @click="confirmOwner">{{ action === 'claim' ? '正在确认…' : '由我管理' }}</button>
-        </div>
-      </section>
-
-      <section v-else-if="view === 'device'" class="section device" aria-labelledby="device-title">
+      <section v-if="view === 'device'" class="section device" aria-labelledby="device-title">
         <h2 id="device-title">设备验证码</h2>
         <p v-if="deviceError" class="message error" role="alert">{{ deviceError }}</p>
         <p v-if="expired" class="message warning" role="status">验证码已过期。请获取新验证码。</p>
@@ -447,8 +426,7 @@ onUnmounted(() => {
             <span v-else class="status" :class="status.service" role="status"><span aria-hidden="true"></span>{{ serviceLabels[status.service] }}</span>
           </div>
           <p v-if="statusError">请重新查询服务状态。</p>
-          <p v-else-if="!status.authenticated">请登录 Kimi 后继续使用工作台。</p>
-          <p v-else-if="status.service === 'stopped' && canUseProject">启动服务后即可进入工作台。</p>
+          <p v-else-if="status.service === 'stopped' && canUseProject">启动服务后即可进入工作台，无需在此重复登录。</p>
           <p v-else-if="status.service === 'starting' || status.service === 'stopping'">请等待管理服务确认状态。</p>
           <p v-else-if="status.service === 'running' && canUseProject && status.workspace_available">工作台已就绪。</p>
           <p v-else-if="!status.workspace_available" class="message warning">{{ status.workspace_message }}</p>
@@ -456,7 +434,7 @@ onUnmounted(() => {
           <p v-else>请检查当前项目的读写权限。</p>
           <div class="actions">
             <a v-if="canOpen" class="button primary" :href="WORKSPACE_URL">进入工作台 <span aria-hidden="true">↗</span></a>
-            <button v-if="status.workspace_available && status.authenticated && (status.service === 'stopped' || status.service === 'error')" class="button primary" type="button" :disabled="!!action || !!statusError || !canUseProject" @click="updateService('start', $event)">
+            <button v-if="status.workspace_available && (status.service === 'stopped' || status.service === 'error')" class="button primary" type="button" :disabled="!!action || !!statusError || !canUseProject" @click="updateService('start', $event)">
               {{ action === 'start' ? '正在提交…' : '启动服务' }}
             </button>
             <button v-if="status.service !== 'stopped'" class="button" type="button" :disabled="!!action || !!statusError || status.service === 'stopping'" @click="updateService('stop', $event)">
@@ -481,12 +459,12 @@ onUnmounted(() => {
         <section class="section" aria-labelledby="instance-title">
           <h2 id="instance-title">应用信息</h2>
           <dl class="details">
-            <div><dt>应用所有者</dt><dd>{{ status.owner?.username }}</dd></div>
-            <div><dt>Kimi 账号</dt><dd>{{ statusError ? '状态待刷新' : status.authenticated ? '已登录' : '未登录' }}</dd></div>
+            <div><dt>当前管理员</dt><dd>{{ currentAdmin?.username }}</dd></div>
+            <div><dt>Kimi 账号</dt><dd>{{ statusError ? '状态待刷新' : status.authenticated ? '已登录' : '可在原生工作台中配置' }}</dd></div>
             <div><dt>Kimi 版本</dt><dd><code>{{ status.kimi_version || '未报告' }}</code></dd></div>
           </dl>
           <div v-if="!status.authenticated" class="actions">
-            <button class="button primary" type="button" :disabled="!!action || !!statusError" @click="requestedView = 'device'">重新登录 Kimi</button>
+            <button class="button" type="button" :disabled="!!action || !!statusError" @click="requestedView = 'device'">账号登录（可选）</button>
           </div>
           <div class="last-error">
             <h3>最近错误</h3>

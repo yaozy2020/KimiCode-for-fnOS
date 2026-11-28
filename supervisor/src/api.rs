@@ -54,6 +54,7 @@ struct Runtime {
     upstream: Option<Upstream>,
     login: Option<device::Login>,
     logs: VecDeque<String>,
+    known_origins: VecDeque<url::Origin>,
     shutdown: bool,
 }
 
@@ -116,6 +117,7 @@ impl App {
             upstream: None,
             login: None,
             logs: VecDeque::new(),
+            known_origins: VecDeque::new(),
             shutdown: false,
         };
         runtime.log(service.error().unwrap_or("管理服务已启动"));
@@ -240,7 +242,7 @@ impl App {
 
     pub async fn upstream(&self, owner: &Account) -> Result<Upstream, ApiError> {
         let state = self.state.lock().await;
-        require_owner(&state, owner)?;
+        require_active(&state, owner)?;
         if !self.config.workspace_available() {
             return Err(unavailable(WORKSPACE_UNAVAILABLE));
         }
@@ -252,12 +254,37 @@ impl App {
         let upstream = state.upstream.clone().filter(|_| project.is_some());
         upstream.ok_or_else(|| unavailable("Kimi 服务未运行或项目授权已失效"))
     }
+
+    pub(crate) async fn check_origin(&self, headers: &HeaderMap) -> Result<(), ApiError> {
+        let known = self
+            .state
+            .lock()
+            .await
+            .known_origins
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        same_origin_with_known(headers, &self.config, &known)?;
+        let origin = unique(headers, "origin")
+            .ok()
+            .flatten()
+            .and_then(parse_origin)
+            .map(|origin| origin.origin());
+        if let Some(origin) = origin {
+            let mut state = self.state.lock().await;
+            state.known_origins.retain(|known| known != &origin);
+            state.known_origins.push_back(origin);
+            while state.known_origins.len() > 8 {
+                state.known_origins.pop_front();
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn router(app: App) -> Router {
     let api = Router::new()
         .route("/status", get(status))
-        .route("/owner/claim", post(claim))
         .route("/auth/device", get(device_status).post(device_start))
         .route("/project", post(project))
         .route("/service/start", post(start))
@@ -311,7 +338,7 @@ async fn gateway(State(app): State<App>, mut request: Request, next: Next) -> Re
             Method::GET | Method::HEAD | Method::OPTIONS
         ) || request.headers().contains_key(header::UPGRADE)
         {
-            same_origin(request.headers(), &app.config)?;
+            app.check_origin(request.headers()).await?;
         }
         request.extensions_mut().insert(owner);
         Ok::<_, ApiError>(next.run(request).await)
@@ -378,7 +405,16 @@ fn identity(headers: &HeaderMap) -> Result<Account, ApiError> {
     })
 }
 
+#[cfg(test)]
 pub fn same_origin(headers: &HeaderMap, config: &Config) -> Result<(), ApiError> {
+    same_origin_with_known(headers, config, &[])
+}
+
+fn same_origin_with_known(
+    headers: &HeaderMap,
+    config: &Config,
+    known_origins: &[url::Origin],
+) -> Result<(), ApiError> {
     let denied = ApiError::new(StatusCode::FORBIDDEN, "请求来源校验失败");
     if !matches!(
         unique(headers, "sec-fetch-site"),
@@ -393,39 +429,52 @@ pub fn same_origin(headers: &HeaderMap, config: &Config) -> Result<(), ApiError>
         .ok_or(denied)?;
     let same = if let Some(expected) = &config.public_origin {
         expected.origin() == origin.origin()
-    } else {
+    } else if config.development() {
         let host = unique(headers, "host").ok().flatten().ok_or(denied)?;
-        let scheme = if config.development() {
-            "http"
-        } else {
-            let forwarded_host = unique(headers, "x-forwarded-host").map_err(|_| denied)?;
-            if forwarded_host
-                .is_some_and(|forwarded_host| !forwarded_host.eq_ignore_ascii_case(host))
-            {
-                return Err(denied);
-            }
-            unique(headers, "x-forwarded-proto")
-                .map_err(|_| denied)?
-                .unwrap_or("http")
-        };
-        parse_origin(&format!("{scheme}://{host}"))
+        parse_origin(&format!("http://{host}"))
             .is_some_and(|expected| expected.origin() == origin.origin())
+    } else {
+        match unique(headers, "x-forwarded-host").map_err(|_| denied)? {
+            Some(host) => unique(headers, "x-forwarded-proto")
+                .map_err(|_| denied)?
+                .and_then(|proto| parse_origin(&format!("{proto}://{host}")))
+                .is_some_and(|expected| expected.origin() == origin.origin()),
+            None => match unique(headers, "referer").map_err(|_| denied)? {
+                Some(referer) => {
+                    referer_origin(referer).is_some_and(|expected| expected == origin.origin())
+                }
+                None => {
+                    let host = unique(headers, "host").ok().flatten().ok_or(denied)?;
+                    let proto = unique(headers, "x-forwarded-proto")
+                        .map_err(|_| denied)?
+                        .unwrap_or("http");
+                    parse_origin(&format!("{proto}://{host}"))
+                        .is_some_and(|expected| expected.origin() == origin.origin())
+                        || known_origins.contains(&origin.origin())
+                }
+            },
+        }
     };
     if same { Ok(()) } else { Err(denied) }
 }
 
-fn require_owner(state: &Runtime, caller: &Account) -> Result<(), ApiError> {
+fn referer_origin(value: &str) -> Option<url::Origin> {
+    let url = url::Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    Some(url.origin())
+}
+
+fn require_active(state: &Runtime, _caller: &Account) -> Result<(), ApiError> {
     if state.shutdown {
         return Err(unavailable("管理服务正在关闭"));
     }
-    match &state.saved.owner {
-        Some(owner) if owner.uid == caller.uid => Ok(()),
-        Some(_) => Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "只有应用所有者可以操作",
-        )),
-        None => Err(ApiError::new(StatusCode::FORBIDDEN, "请先确认应用所有者")),
-    }
+    Ok(())
 }
 
 async fn status(
@@ -435,7 +484,7 @@ async fn status(
     let (saved, service) = {
         let state = app.state.lock().await;
         if state.saved.owner.is_some() {
-            require_owner(&state, &caller)?;
+            require_active(&state, &caller)?;
         }
         (state.saved.clone(), state.service)
     };
@@ -465,25 +514,6 @@ async fn status(
     Ok(response)
 }
 
-async fn claim(
-    State(app): State<App>,
-    Extension(caller): Extension<Account>,
-) -> Result<StatusCode, ApiError> {
-    let mut state = app.state.lock().await;
-    if state.saved.owner.is_some() {
-        require_owner(&state, &caller)?;
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    if state.shutdown {
-        return Err(unavailable("管理服务正在关闭"));
-    }
-    let mut saved = state.saved.clone();
-    saved.owner = Some(caller);
-    save(&app, &mut state, saved)?;
-    state.log("应用所有者已绑定");
-    Ok(StatusCode::NO_CONTENT)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pick {
@@ -498,7 +528,7 @@ async fn project(
     // Once accepted, finish the operation even if a browser tab is closed.
     tokio::spawn(async move {
         let _operation = app.operation.lock().await;
-        require_owner(&*app.state.lock().await, &caller)?;
+        require_active(&*app.state.lock().await, &caller)?;
         let selected = Project::select(&pick.path, &app.config)
             .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error))?;
         let authorized = storage::authorized(&selected.path, &app.config)
@@ -558,7 +588,7 @@ async fn start(
     let operation = app.operation.clone().lock_owned().await;
     let project = {
         let state = app.state.lock().await;
-        require_owner(&state, &caller)?;
+        require_active(&state, &caller)?;
         if !app.config.workspace_available() {
             return Err(unavailable(WORKSPACE_UNAVAILABLE));
         }
@@ -622,7 +652,7 @@ async fn stop(
 ) -> Result<StatusCode, ApiError> {
     tokio::spawn(async move {
         let _operation = app.operation.lock().await;
-        require_owner(&*app.state.lock().await, &caller)?;
+        require_active(&*app.state.lock().await, &caller)?;
         app.stop(None).await?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -647,7 +677,7 @@ async fn device_start(
 ) -> Result<(StatusCode, Json<device::Status>), ApiError> {
     let _operation = app.operation.lock().await;
     let mut state = app.state.lock().await;
-    require_owner(&state, &caller)?;
+    require_active(&state, &caller)?;
     check_device(&app)?;
     if state.group.is_some() {
         return Err(ApiError::new(
@@ -673,7 +703,7 @@ async fn device_status(
     Extension(caller): Extension<Account>,
 ) -> Result<Json<device::Status>, ApiError> {
     let state = app.state.lock().await;
-    require_owner(&state, &caller)?;
+    require_active(&state, &caller)?;
     check_device(&app)?;
     let value = match state
         .login
@@ -701,7 +731,7 @@ async fn logs(
     Extension(caller): Extension<Account>,
 ) -> Result<Response, ApiError> {
     let state = app.state.lock().await;
-    require_owner(&state, &caller)?;
+    require_active(&state, &caller)?;
     Ok(Json(Logs { lines: &state.logs }).into_response())
 }
 
@@ -753,4 +783,189 @@ pub fn unavailable(message: &'static str) -> ApiError {
 }
 fn not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "页面不存在")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            listen: Listen::Gateway(PathBuf::from("/tmp/kimicode-test.sock")),
+            data: PathBuf::new(),
+            kimi_home: PathBuf::new(),
+            binary: PathBuf::new(),
+            static_root: None,
+            workspace_root: None,
+            sandbox: None,
+            executor: None,
+            public_origin: None,
+            package_root: None,
+        }
+    }
+
+    fn browser_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://nas.example.test"),
+        );
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://nas.example.test/app/kimicode/"),
+        );
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        headers
+    }
+
+    #[test]
+    fn gateway_origin_accepts_same_origin_with_rewritten_host() {
+        let headers = browser_headers();
+        assert!(same_origin(&headers, &config()).is_ok());
+    }
+
+    #[test]
+    fn gateway_origin_accepts_forwarded_host_without_referer() {
+        let mut headers = browser_headers();
+        headers.remove(header::REFERER);
+        headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("nas.example.test"),
+        );
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(same_origin(&headers, &config()).is_ok());
+    }
+
+    #[test]
+    fn websocket_origin_accepts_matching_host_without_referer() {
+        let mut headers = browser_headers();
+        headers.insert(header::HOST, HeaderValue::from_static("nas.example.test"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://nas.example.test"),
+        );
+        headers.remove(header::REFERER);
+        headers.remove("sec-fetch-site");
+        assert!(same_origin(&headers, &config()).is_ok());
+    }
+
+    #[test]
+    fn websocket_origin_accepts_previously_verified_external_origin() {
+        let mut headers = browser_headers();
+        headers.remove(header::REFERER);
+        headers.remove("sec-fetch-site");
+        let known = [url::Url::parse("https://nas.example.test")
+            .unwrap()
+            .origin()];
+        assert!(same_origin_with_known(&headers, &config(), &known).is_ok());
+    }
+
+    #[test]
+    fn gateway_origin_rejects_invalid_or_mismatched_context() {
+        let cases = [
+            ("missing referer", None, None, None, None),
+            (
+                "mismatched referer",
+                Some("https://attacker.example.test/app/kimicode/"),
+                None,
+                None,
+                None,
+            ),
+            ("malformed referer", Some("not-a-url"), None, None, None),
+            (
+                "forwarded host mismatch",
+                Some("https://nas.example.test/app/kimicode/"),
+                Some("attacker.example.test"),
+                Some("https"),
+                None,
+            ),
+            (
+                "forwarded proto missing",
+                Some("https://nas.example.test/app/kimicode/"),
+                Some("nas.example.test"),
+                None,
+                None,
+            ),
+            (
+                "forwarded proto mismatch",
+                Some("https://nas.example.test/app/kimicode/"),
+                Some("nas.example.test"),
+                Some("http"),
+                None,
+            ),
+            (
+                "cross-site fetch metadata",
+                Some("https://nas.example.test/app/kimicode/"),
+                None,
+                None,
+                Some("cross-site"),
+            ),
+        ];
+        for (label, referer, forwarded_host, forwarded_proto, fetch_site) in cases {
+            let mut headers = browser_headers();
+            if let Some(value) = referer {
+                headers.insert(header::REFERER, HeaderValue::from_str(value).unwrap());
+            } else {
+                headers.remove(header::REFERER);
+            }
+            if let Some(value) = forwarded_host {
+                headers.insert("x-forwarded-host", HeaderValue::from_str(value).unwrap());
+            }
+            if let Some(value) = forwarded_proto {
+                headers.insert("x-forwarded-proto", HeaderValue::from_str(value).unwrap());
+            }
+            if let Some(value) = fetch_site {
+                headers.insert("sec-fetch-site", HeaderValue::from_str(value).unwrap());
+            }
+            assert!(same_origin(&headers, &config()).is_err(), "{label}");
+        }
+    }
+
+    #[test]
+    fn gateway_origin_rejects_duplicate_or_malformed_browser_headers() {
+        for origin in [
+            "null",
+            "not-an-origin",
+            "https://nas.example.test/path",
+            "https://user@nas.example.test",
+            "ftp://nas.example.test",
+        ] {
+            let mut headers = browser_headers();
+            headers.insert(header::ORIGIN, HeaderValue::from_str(origin).unwrap());
+            assert!(same_origin(&headers, &config()).is_err(), "{origin}");
+        }
+        for name in [header::ORIGIN, header::REFERER] {
+            let mut headers = browser_headers();
+            let value = headers.get(&name).unwrap().clone();
+            headers.append(&name, value);
+            assert!(same_origin(&headers, &config()).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn public_and_development_origins_keep_their_existing_contract() {
+        let mut public = config();
+        public.public_origin = Some(url::Url::parse("https://public.example.test").unwrap());
+        assert!(same_origin(&browser_headers(), &public).is_err());
+        let mut headers = browser_headers();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://public.example.test"),
+        );
+        assert!(same_origin(&headers, &public).is_ok());
+
+        let mut development = config();
+        development.listen = Listen::Development("127.0.0.1:12345".parse().unwrap());
+        let mut headers = browser_headers();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:12345"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:12345"),
+        );
+        headers.remove(header::REFERER);
+        assert!(same_origin(&headers, &development).is_ok());
+    }
 }

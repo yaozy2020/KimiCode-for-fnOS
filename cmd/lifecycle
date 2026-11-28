@@ -190,6 +190,7 @@ start_supervisor() {
     export KIMICODE_GATEWAY_SOCKET="$gateway_socket" KIMICODE_WEB_ROOT="$app_target/www"
     export KIMICODE_DATA_DIR="$private" KIMI_CODE_HOME="$private/kimi"
     export KIMI_CODE_BINARY="$cmd_dir/kimi-code-managed"
+    export KIMICODE_SANDBOX="$cmd_dir/kimi-code-sandbox" KIMICODE_EXECUTOR_BINARY="$cmd_dir/kimi-code"
     export KIMICODE_WORKSPACE_CANDIDATE=1
     unset KIMICODE_DEV_TCP
     local temp attempt
