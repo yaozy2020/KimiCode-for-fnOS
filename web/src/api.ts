@@ -26,6 +26,7 @@ export interface Status {
   error: string | null
   workspace_available: boolean
   workspace_message: string | null
+  workspace_password_configured: boolean
 }
 
 export interface DeviceCode {
@@ -274,16 +275,17 @@ const serviceStates: readonly unknown[] = ['stopped', 'starting', 'running', 'st
 
 export async function getStatus(): Promise<Status> {
   const { body, headers } = await request('/status')
-  const { owner, current_user, authenticated, service, project, projects, kimi_version, engine_installed, error, workspace_available, workspace_message } = object(body)
+  const { owner, current_user, authenticated, service, project, projects, kimi_version, engine_installed, error, workspace_available, workspace_message, workspace_password_configured } = object(body)
   if ((owner !== null && !isAccount(owner)) || typeof authenticated !== 'boolean' || !serviceStates.includes(service)
     || (project !== null && !isProject(project)) || !Array.isArray(projects) || !projects.every(isProject) || typeof kimi_version !== 'string' || typeof engine_installed !== 'boolean' || (error !== null && typeof error !== 'string')
-    || typeof workspace_available !== 'boolean' || (workspace_message !== null && typeof workspace_message !== 'string')) {
+    || typeof workspace_available !== 'boolean' || (workspace_message !== null && typeof workspace_message !== 'string')
+    || typeof workspace_password_configured !== 'boolean') {
     throw new Error('管理 API 返回了无效状态。请检查应用版本后刷新。')
   }
   const username = headers.get('X-Trim-Username')
   const uid = headers.get('X-Trim-Userid')
   const account = isAccount(current_user) ? current_user : uid && username ? { uid, username: decodeHeader(username) } : undefined
-  return { owner, current_user: account, authenticated, service: service as ServiceState, project, projects, kimi_version, engine_installed, error, workspace_available, workspace_message }
+  return { owner, current_user: account, authenticated, service: service as ServiceState, project, projects, kimi_version, engine_installed, error, workspace_available, workspace_message, workspace_password_configured }
 }
 
 function decodeHeader(value: string): string {
@@ -329,6 +331,23 @@ export async function setProject(path: string): Promise<void> {
 
 export async function removeProject(path: string): Promise<void> {
   await request('/project', { path }, 'DELETE')
+}
+
+export async function setWorkspacePassword(password: string): Promise<void> {
+  await request('/workspace-auth', { action: 'set', password })
+}
+
+export async function generateWorkspacePassword(): Promise<string> {
+  const { body } = await request('/workspace-auth', { action: 'generate' })
+  const { password } = object(body)
+  if (typeof password !== 'string' || !/^[0-9a-f]{64}$/.test(password)) {
+    throw new Error('管理 API 未返回有效的访问密码。请刷新状态后重试。')
+  }
+  return password
+}
+
+export async function clearWorkspacePassword(): Promise<void> {
+  await request('/workspace-auth', { action: 'clear' })
 }
 
 export async function setService(action: 'start' | 'stop'): Promise<void> {

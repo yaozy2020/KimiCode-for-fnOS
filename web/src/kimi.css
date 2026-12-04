@@ -262,6 +262,7 @@ h2 { margin: 0; }
   background: var(--token-bg);
 }
 .code-strip > div { min-width: 0; }
+.generated-password .user-code { font-size: var(--fs-md); letter-spacing: 0; }
 .user-code {
   display: block;
   font-family: var(--mono);

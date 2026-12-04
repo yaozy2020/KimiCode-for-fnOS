@@ -51,6 +51,8 @@ pub async fn handle(
         path
     };
     let decoded = validate_path(path)?;
+    app.authorize_workspace(request.headers(), decoded.starts_with("/api/"))
+        .await?;
     if decoded.starts_with("/api/")
         && !uri
             .path()
