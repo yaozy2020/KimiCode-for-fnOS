@@ -31,7 +31,12 @@ sandbox_inside() {
             mkdir -p -- "${target%/*}"
             touch "$target"
         fi
-        mount --bind "$source" "$target"
+        if [[ $source == /etc ]] && ! mount --bind "$source" "$target" 2>/dev/null; then
+            cp -a --no-preserve=ownership -- "$source/." "$target/"
+            mount --bind "$target" "$target"
+        elif [[ $source != /etc ]]; then
+            mount --bind "$source" "$target"
+        fi
         mount -o remount,bind,ro "$target"
     done
 

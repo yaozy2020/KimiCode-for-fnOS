@@ -1,5 +1,5 @@
 appname                    = kimicode
-version                    = 0.17.3
+version                    = 0.17.4
 display_name               = Kimi Code
 desc                       = 在飞牛 NAS 上管理 Kimi Code，使用已授权的项目目录和 Kimi 账号打开工作台。
 platform                   = x86
