@@ -1,0 +1,121 @@
+diff --git a/apps/desktop/src/renderer/api/config.test.ts b/apps/desktop/src/renderer/api/config.test.ts
+index 5fc8921..6e79a61 100644
+--- a/apps/desktop/src/renderer/api/config.test.ts
++++ b/apps/desktop/src/renderer/api/config.test.ts
+@@ -26,6 +26,17 @@ afterEach(() => {
+   vi.unstubAllEnvs();
+ });
+ 
++describe('fnOS base path', () => {
++  it('pins API requests to the managed entry and ignores injected origins', () => {
++    vi.stubEnv('BASE_URL', '/app/kimicode/web/');
++    vi.stubEnv('VITE_KIMI_SERVER_HTTP_URL', 'http://10.0.0.5:9999');
++    setWindowLocation('?kimi_origin=http%3A%2F%2F127.0.0.1%3A4242', 'https://nas.example');
++
++    expect(readKimiApiConfig().serverHttpUrl).toBe('https://nas.example/app/kimicode/web');
++    expect(serverEndpointLabel()).toBe('nas.example/app/kimicode/web');
++  });
++});
++
+ describe('kimi_origin query injection (desktop app:// renderer)', () => {
+   it('readKimiApiConfig prefers the injected origin over env', () => {
+     vi.stubEnv('VITE_KIMI_SERVER_HTTP_URL', 'http://10.0.0.5:9999');
+diff --git a/packages/app-client/test/sessionRoute.test.ts b/packages/app-client/test/sessionRoute.test.ts
+new file mode 100644
+index 0000000..df142f3
+--- /dev/null
++++ b/packages/app-client/test/sessionRoute.test.ts
+@@ -0,0 +1,42 @@
++import { afterEach, describe, expect, it, vi } from 'vitest';
++
++import { createSessionRoute, routeLocation } from '../src/client/sessionRoute';
++
++afterEach(() => {
++  vi.unstubAllGlobals();
++  vi.unstubAllEnvs();
++});
++
++describe('fnOS session routes', () => {
++  it('reads a session from the managed base path', () => {
++    vi.stubEnv('BASE_URL', '/app/kimicode/web/');
++    vi.stubGlobal('window', {
++      location: { pathname: '/app/kimicode/web/sessions/session-1' },
++    });
++
++    expect(routeLocation().pathname).toBe('/sessions/session-1');
++  });
++
++  it('writes session and administration URLs inside the managed base path', () => {
++    vi.stubEnv('BASE_URL', '/app/kimicode/web/');
++    const pushState = vi.fn();
++    const location = { pathname: '/app/kimicode/web/', search: '' };
++    vi.stubGlobal('window', {
++      location,
++      history: { pushState },
++    });
++    const state = { mainView: 'chat', activeSessionId: undefined };
++    const route = createSessionRoute(state as never, {} as never);
++
++    route.writeSessionUrl('session 1', 'push');
++    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode/web/sessions/session%201');
++
++    route.openSessionAdmin();
++    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode/web/admin/sessions');
++
++    state.mainView = 'chat';
++    location.pathname = '/app/kimicode/web/admin/sessions';
++    route.writeSessionUrl(undefined, 'push');
++    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode/web/');
++  });
++});
+diff --git a/packages/vite-preset/test/preset.test.ts b/packages/vite-preset/test/preset.test.ts
+index da5067f..b737c03 100644
+--- a/packages/vite-preset/test/preset.test.ts
++++ b/packages/vite-preset/test/preset.test.ts
+@@ -1,5 +1,10 @@
+-import { describe, expect, it } from 'vitest';
++import { afterEach, describe, expect, it, vi } from 'vitest';
+ import { kimiRendererViteConfig } from '#/index';
++
++afterEach(() => {
++  vi.unstubAllEnvs();
++});
++
+ describe('kimiRendererViteConfig', () => {
+   it('emits worker.format es, es2022 target, and kimi icons collection, no alias', () => {
+     const cfg = kimiRendererViteConfig({ root: '/x', iconsDir: '/x/icons/kimi', defines: { __KIMI_X__: '1' } });
+@@ -11,6 +16,19 @@ describe('kimiRendererViteConfig', () => {
+     expect(plugins).toMatch(/unplugin-icons/);
+   });
+ 
++  it('uses a fixed build time when SOURCE_DATE_EPOCH is set', () => {
++    vi.stubEnv('SOURCE_DATE_EPOCH', '0');
++    const cfg = kimiRendererViteConfig({ root: '/x', iconsDir: '/x/icons/kimi' });
++    expect(cfg.define?.__KIMI_BUILD_TIME__).toBe('"1970-01-01T00:00:00.000Z"');
++  });
++
++  it('rejects an invalid SOURCE_DATE_EPOCH', () => {
++    vi.stubEnv('SOURCE_DATE_EPOCH', 'now');
++    expect(() => kimiRendererViteConfig({ root: '/x', iconsDir: '/x/icons/kimi' })).toThrow(
++      'SOURCE_DATE_EPOCH must be an integer',
++    );
++  });
++
+   it('loads raw icon imports through an internal virtual id', async () => {
+     const cfg = kimiRendererViteConfig({ root: '/x', iconsDir: '/x/icons/kimi' });
+     const plugins = (cfg.plugins ?? []).flat().filter(Boolean) as any[];
+diff --git a/packages/vite-preset/vitest.config.ts b/packages/vite-preset/vitest.config.ts
+new file mode 100644
+index 0000000..b779422
+--- /dev/null
++++ b/packages/vite-preset/vitest.config.ts
+@@ -0,0 +1,9 @@
++import { fileURLToPath } from 'node:url';
++import { defineConfig } from 'vitest/config';
++
++export default defineConfig({
++  root: fileURLToPath(new URL('.', import.meta.url)),
++  test: {
++    include: ['test/**/*.test.ts'],
++  },
++});

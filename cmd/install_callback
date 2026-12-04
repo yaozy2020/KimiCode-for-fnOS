@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+
+cmd_dir=$(cd -P -- "${BASH_SOURCE[0]%/*}" && pwd)
+source "$cmd_dir/lifecycle"
+lifecycle install

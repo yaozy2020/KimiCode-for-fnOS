@@ -1,0 +1,812 @@
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
+use tokio::{process::Command, time::timeout};
+
+use crate::{config::Config, storage::private_dir};
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    #[default]
+    Release,
+    Official,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Release {
+    pub id: String,
+    pub version: String,
+    pub device_login: bool,
+    // Entries installed before the official channel existed carry no source
+    // and default to Release; official entries always carry an explicit
+    // source in their engine.json.
+    #[serde(default)]
+    pub source: Source,
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    pub release: Release,
+    pub config: Config,
+}
+
+pub fn root(config: &Config) -> io::Result<PathBuf> {
+    private_dir(&config.data.join("engines"))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Release,
+    Official,
+}
+
+fn numeric(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 5 && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+// Engine ids are `<numeric version>-r<revision>` for legacy entries, including
+// engines preserved from earlier bundled candidates, and `<numeric version>-o1`
+// for entries installed from the official stable feed.
+fn split_id(id: &str) -> Option<(&str, Kind)> {
+    let (version, suffix) = id.split_once('-')?;
+    let kind = match suffix.strip_prefix('r') {
+        Some(revision) if numeric(revision) && !revision.starts_with('0') => Kind::Release,
+        _ if suffix == "o1" => Kind::Official,
+        _ => return None,
+    };
+    (version.split('.').count() == 3 && version.split('.').all(numeric)).then_some((version, kind))
+}
+
+pub fn valid_id(id: &str) -> bool {
+    split_id(id).is_some()
+}
+
+pub fn installed(base: &Config, bundled: Option<&Release>) -> io::Result<Vec<Release>> {
+    let mut items: Vec<_> = bundled.cloned().into_iter().collect();
+    for entry in fs::read_dir(root(base)?)? {
+        let entry = entry?;
+        let id = entry.file_name();
+        let Some(id) = id
+            .to_str()
+            .filter(|id| valid_id(id) && bundled.is_none_or(|bundled| *id != bundled.id))
+        else {
+            continue;
+        };
+        if entry.file_type()?.is_dir() {
+            items.push(release(&entry.path(), id)?);
+        }
+    }
+    items.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(items)
+}
+
+fn release(dir: &Path, id: &str) -> io::Result<Release> {
+    let item: Release = serde_json::from_slice(&fs::read(dir.join("engine.json"))?)?;
+    let official = matches!(split_id(id), Some((_, Kind::Official)));
+    if item.id != id
+        || !valid_id(id)
+        || Some(item.version.as_str()) != split_id(id).map(|(version, _)| version)
+        // The directory suffix decides the channel: an official engine.json
+        // must say so, while legacy release entries carry no source field.
+        || official != matches!(item.source, Source::Official)
+        || (official && item.device_login)
+    {
+        return Err(io::Error::other("invalid installed release"));
+    }
+    Ok(item)
+}
+
+// Installed directories only cache binaries and web assets for upgrades and
+// rollback. There is a single active engine: every release runs on the shared
+// home (Config.kimi_home), so no two engine versions ever run at once.
+pub fn resolve(base: &Config, bundled: Option<&Release>, id: &str) -> io::Result<Engine> {
+    let mut config = base.clone();
+    let item = if let Some(bundled) = bundled.filter(|bundled| bundled.id == id) {
+        if config.binary.is_none() {
+            return Err(io::Error::other("missing bundled engine"));
+        }
+        bundled.clone()
+    } else {
+        if !valid_id(id) {
+            return Err(io::Error::other("invalid release"));
+        }
+        let dir = root(base)?.join(id);
+        let item = release(&dir, id)?;
+        config.binary = Some(dir.join("kimi"));
+        config.executor = config.binary.clone();
+        config.workspace_root = Some(dir.join("web"));
+        item
+    };
+    Ok(Engine {
+        release: item,
+        config,
+    })
+}
+
+// Copy of the shared home used to precheck a target engine version. Dropping
+// the guard deletes the copy; the shared home and the saved selection stay
+// unchanged when the precheck fails.
+pub async fn precheck_home(config: &Config) -> io::Result<TempDir> {
+    let temp = tempfile::Builder::new()
+        .prefix(".home-copy-")
+        .tempdir_in(&config.data)?;
+    copy_home(&config.kimi_home, temp.path()).await?;
+    Ok(temp)
+}
+
+// Private temporary directory used as the project for the spawn and WebSocket
+// precheck when no project has been selected yet. It never touches a real
+// project or the shared home and is deleted with its guard.
+pub fn probe_project(config: &Config) -> io::Result<TempDir> {
+    tempfile::Builder::new()
+        .prefix(".probe-project-")
+        .tempdir_in(&config.data)
+}
+
+async fn copy_home(source: &Path, target: &Path) -> io::Result<()> {
+    let status = Command::new("cp")
+        .args(["-a", "--one-file-system", "--reflink=auto", "--"])
+        .arg(source.join("."))
+        .arg(target)
+        .status()
+        .await?;
+    if !status.success() {
+        return Err(io::Error::other("failed to copy Kimi home"));
+    }
+    let status = Command::new("sync").arg("-f").arg(target).status().await?;
+    if !status.success() {
+        return Err(io::Error::other("failed to sync copied Kimi home"));
+    }
+    Ok(())
+}
+
+// One-time migration from earlier candidates that kept one home per version
+// under <data>/engine-homes/<engine-id>. The home of the saved engine holds the
+// authoritative data and becomes the shared home; the previous shared-home
+// content is kept as a persistent kimi-backup-N directory. Homes of other
+// versions stay in place as historical backups only and never run again. Every
+// step either happened or not, so a restart in the middle simply re-runs the
+// migration.
+pub async fn migrate_legacy_home(config: &Config, saved_engine: Option<&str>) -> io::Result<bool> {
+    let Some(id) = saved_engine.filter(|id| valid_id(id)) else {
+        return Ok(false);
+    };
+    let staged = config.data.join("engine-homes").join(id);
+    let meta = match fs::symlink_metadata(&staged) {
+        Ok(meta) => meta,
+        // No staged home means there is nothing to migrate.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    // The saved engine's home is authoritative: anything other than a real
+    // directory there must stop startup instead of silently leaving the old
+    // shared data in place.
+    if !meta.is_dir() {
+        return Err(io::Error::other(
+            "per-version engine home is not a real directory",
+        ));
+    }
+    let staged = private_dir(&staged)?;
+    if staged == config.kimi_home {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(&config.kimi_home) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+        Ok(meta) if !meta.is_dir() => {
+            return Err(io::Error::other("shared Kimi home is not a directory"));
+        }
+        Ok(_) => {
+            if dir_is_empty(&config.kimi_home)? {
+                fs::remove_dir(&config.kimi_home)?;
+            } else {
+                let backup = legacy_backup_slot(&config.data)?;
+                move_dir(&config.kimi_home, &backup).await?;
+            }
+        }
+    }
+    move_dir(&staged, &config.kimi_home).await?;
+    Ok(true)
+}
+
+// Pick the first unused backup name. Existing backups are never overwritten.
+fn legacy_backup_slot(data: &Path) -> io::Result<PathBuf> {
+    let mut highest = 0u32;
+    for entry in fs::read_dir(data)? {
+        let value = entry?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("kimi-backup-"))
+            .and_then(|value| value.parse::<u32>().ok());
+        if let Some(value) = value {
+            highest = highest.max(value);
+        }
+    }
+    Ok(data.join(format!("kimi-backup-{}", highest + 1)))
+}
+
+fn dir_is_empty(path: &Path) -> io::Result<bool> {
+    Ok(fs::read_dir(path)?.next().is_none())
+}
+
+async fn move_dir(source: &Path, target: &Path) -> io::Result<()> {
+    match fs::rename(source, target) {
+        Ok(()) => {}
+        // The engine-home directories and the shared home usually share one
+        // filesystem; only custom KIMI_CODE_HOME setups need a staged copy.
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            let parent = target
+                .parent()
+                .ok_or_else(|| io::Error::other("missing target parent"))?;
+            let temp = tempfile::Builder::new()
+                .prefix(".home-copy-")
+                .tempdir_in(parent)?;
+            copy_home(source, temp.path()).await?;
+            let staged = temp.path().to_path_buf();
+            fs::rename(&staged, target)?;
+            // The staged copy has moved into place, so the guard no longer
+            // owns a deletable path.
+            drop(temp);
+            fs::remove_dir_all(source)?;
+        }
+        Err(error) => return Err(error),
+    }
+    for parent in [source.parent(), target.parent()].into_iter().flatten() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+// Remove home copy and probe project temporaries left behind by an interrupted
+// run. Called while the supervisor lock is held, so no live process can still
+// use them.
+pub fn cleanup_temp_homes(data: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(data)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && entry.file_name().to_str().is_some_and(|name| {
+                name.starts_with(".home-copy-") || name.starts_with(".probe-project-")
+            })
+        {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    // Earlier candidates staged prepare_home copies inside the per-version
+    // homes directory; they are unreachable garbage once the engine stops.
+    if let Ok(entries) = fs::read_dir(data.join("engine-homes")) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".copy-"))
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn helper(
+    base: &Config,
+    action: &str,
+    arg: Option<&Path>,
+) -> io::Result<serde_json::Value> {
+    let tool = std::env::var_os("KIMICODE_ENGINE_HELPER")
+        .ok_or_else(|| io::Error::other("missing engine installer"))?;
+    let mut cmd = Command::new("/usr/bin/python3");
+    cmd.args(["-I", "-B"])
+        .arg(tool)
+        .arg(action)
+        .arg(root(base)?);
+    if let Some(arg) = arg {
+        cmd.arg(arg);
+    }
+    // Official engine installs copy the adapted baseline web shipped in the
+    // package. The path always comes from this process's own configuration,
+    // never from the caller's environment.
+    let baseline = base.package_root.as_ref().map(|root| root.join("kimi-web"));
+    let output = timeout(
+        Duration::from_secs(240),
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .envs(baseline.map(|path| ("KIMICODE_BASELINE_WEB", path)))
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    if !output.status.success() {
+        return Err(io::Error::other("engine installer failed"));
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::config::Listen;
+
+    fn fixture() -> io::Result<(tempfile::TempDir, Config)> {
+        let root = tempfile::TempDir::new()?;
+        let data = root.path().join("private");
+        let config = Config {
+            listen: Listen::Gateway(PathBuf::from("/tmp/kimicode-test.sock")),
+            data: data.clone(),
+            kimi_home: data.join("kimi"),
+            binary: None,
+            static_root: None,
+            workspace_root: None,
+            sandbox: None,
+            executor: None,
+            public_origin: None,
+            package_root: None,
+        };
+        private_dir(&data)?;
+        private_dir(&config.kimi_home)?;
+        Ok((root, config))
+    }
+
+    fn write(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn staged(config: &Config, id: &str) -> PathBuf {
+        config.data.join("engine-homes").join(id)
+    }
+
+    fn stage_home(config: &Config, id: &str) -> PathBuf {
+        private_dir(&staged(config, id)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn migration_moves_active_home_and_backs_up_shared_content() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        write(
+            &stage_home(&config, "2.7.3-r1").join("credentials/kimi-code.json"),
+            "active",
+        );
+        write(&config.kimi_home.join("sessions/old.json"), "legacy");
+        write(
+            &stage_home(&config, "2.8.1-r1").join("credentials/kimi-code.json"),
+            "other",
+        );
+
+        assert!(migrate_legacy_home(&config, Some("2.7.3-r1")).await?);
+
+        assert_eq!(
+            fs::read_to_string(config.kimi_home.join("credentials/kimi-code.json"))?,
+            "active"
+        );
+        assert!(!staged(&config, "2.7.3-r1").exists());
+        assert_eq!(
+            fs::read_to_string(config.data.join("kimi-backup-1").join("sessions/old.json"))?,
+            "legacy"
+        );
+        // Other versions stay only as historical backups; they never run again
+        // and are never deleted.
+        assert_eq!(
+            fs::read_to_string(staged(&config, "2.8.1-r1").join("credentials/kimi-code.json"))?,
+            "other"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migration_takes_an_empty_shared_home_without_backup() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        write(
+            &stage_home(&config, "2.7.3-r1").join("credentials/kimi-code.json"),
+            "active",
+        );
+
+        assert!(migrate_legacy_home(&config, Some("2.7.3-r1")).await?);
+
+        assert_eq!(
+            fs::read_to_string(config.kimi_home.join("credentials/kimi-code.json"))?,
+            "active"
+        );
+        assert!(
+            !fs::read_dir(&config.data)?
+                .filter_map(|entry| entry.ok())
+                .any(|entry| entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("kimi-backup-")))
+        );
+        // A completed migration never triggers again.
+        assert!(!migrate_legacy_home(&config, Some("2.7.3-r1")).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migration_recovers_from_a_restart_mid_migration() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        // Crash after the backup rename but before the active home moved.
+        let backup = config.data.join("kimi-backup-1");
+        write(&backup.join("sessions/old.json"), "legacy");
+        write(
+            &stage_home(&config, "2.7.3-r1").join("credentials/kimi-code.json"),
+            "active",
+        );
+        fs::remove_dir(&config.kimi_home)?;
+
+        assert!(migrate_legacy_home(&config, Some("2.7.3-r1")).await?);
+
+        assert_eq!(
+            fs::read_to_string(config.kimi_home.join("credentials/kimi-code.json"))?,
+            "active"
+        );
+        assert_eq!(
+            fs::read_to_string(backup.join("sessions/old.json"))?,
+            "legacy"
+        );
+        assert!(!config.data.join("kimi-backup-2").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migration_never_overwrites_an_existing_backup() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        write(
+            &stage_home(&config, "2.7.3-r1").join("credentials/kimi-code.json"),
+            "active",
+        );
+        write(&config.kimi_home.join("sessions/old.json"), "legacy");
+
+        assert!(migrate_legacy_home(&config, Some("2.7.3-r1")).await?);
+        assert_eq!(
+            fs::read_to_string(config.kimi_home.join("credentials/kimi-code.json"))?,
+            "active"
+        );
+
+        // If an active home appears again after a completed migration (for
+        // example because an older candidate ran once more) and the shared
+        // home has since gained new files, both generations must be preserved.
+        write(
+            &stage_home(&config, "2.7.3-r1").join("credentials/kimi-code.json"),
+            "reactivated",
+        );
+        write(&config.kimi_home.join("sessions/new.json"), "later");
+
+        assert!(migrate_legacy_home(&config, Some("2.7.3-r1")).await?);
+
+        assert_eq!(
+            fs::read_to_string(config.kimi_home.join("credentials/kimi-code.json"))?,
+            "reactivated"
+        );
+        assert!(!staged(&config, "2.7.3-r1").exists());
+        assert_eq!(
+            fs::read_to_string(config.data.join("kimi-backup-1").join("sessions/old.json"))?,
+            "legacy"
+        );
+        assert_eq!(
+            fs::read_to_string(config.data.join("kimi-backup-2").join("sessions/new.json"))?,
+            "later"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migration_ignores_absent_or_unselected_active_homes() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        write(&stage_home(&config, "2.7.3-r1").join("marker"), "active");
+        write(&config.kimi_home.join("marker"), "shared");
+
+        assert!(!migrate_legacy_home(&config, None).await?);
+        assert!(!migrate_legacy_home(&config, Some("2.8.1-r1")).await?);
+        assert!(!migrate_legacy_home(&config, Some("latest")).await?);
+        assert_eq!(
+            fs::read_to_string(config.kimi_home.join("marker"))?,
+            "shared"
+        );
+        assert_eq!(
+            fs::read_to_string(staged(&config, "2.7.3-r1").join("marker"))?,
+            "active"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migration_refuses_a_non_directory_shared_home() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        write(&stage_home(&config, "2.7.3-r1").join("marker"), "active");
+        fs::remove_dir(&config.kimi_home)?;
+        fs::write(&config.kimi_home, "not a directory")?;
+
+        assert!(
+            migrate_legacy_home(&config, Some("2.7.3-r1"))
+                .await
+                .is_err()
+        );
+
+        assert_eq!(fs::read_to_string(&config.kimi_home)?, "not a directory");
+        assert_eq!(
+            fs::read_to_string(staged(&config, "2.7.3-r1").join("marker"))?,
+            "active"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migration_rejects_a_file_at_the_active_home_path() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        fs::create_dir_all(config.data.join("engine-homes"))?;
+        fs::write(staged(&config, "2.7.3-r1"), "not a home")?;
+        write(&config.kimi_home.join("marker"), "shared");
+
+        assert!(
+            migrate_legacy_home(&config, Some("2.7.3-r1"))
+                .await
+                .is_err()
+        );
+
+        assert_eq!(
+            fs::read_to_string(staged(&config, "2.7.3-r1"))?,
+            "not a home"
+        );
+        assert_eq!(
+            fs::read_to_string(config.kimi_home.join("marker"))?,
+            "shared"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migration_rejects_a_symlinked_active_home() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        fs::create_dir_all(config.data.join("engine-homes"))?;
+        std::os::unix::fs::symlink(&config.kimi_home, staged(&config, "2.7.3-r1"))?;
+        write(&config.kimi_home.join("marker"), "shared");
+
+        assert!(
+            migrate_legacy_home(&config, Some("2.7.3-r1"))
+                .await
+                .is_err()
+        );
+
+        assert!(fs::symlink_metadata(staged(&config, "2.7.3-r1"))?.is_symlink());
+        assert_eq!(
+            fs::read_to_string(config.kimi_home.join("marker"))?,
+            "shared"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn precheck_copy_mirrors_the_shared_home_and_is_removed() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        write(
+            &config.kimi_home.join("credentials/kimi-code.json"),
+            "secret",
+        );
+        write(
+            &config.kimi_home.join("config.toml"),
+            "[environments.fnos]\n",
+        );
+
+        let temp = precheck_home(&config).await?;
+        let copy = temp.path().to_path_buf();
+        assert!(copy.starts_with(&config.data));
+        assert!(
+            copy.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(".home-copy-")
+        );
+        assert_eq!(
+            fs::read_to_string(copy.join("credentials/kimi-code.json"))?,
+            "secret"
+        );
+        assert_eq!(
+            fs::read_to_string(copy.join("config.toml"))?,
+            "[environments.fnos]\n"
+        );
+        assert_eq!(
+            fs::read_to_string(config.kimi_home.join("credentials/kimi-code.json"))?,
+            "secret"
+        );
+
+        drop(temp);
+        assert!(!copy.exists());
+        assert!(config.kimi_home.join("credentials/kimi-code.json").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn precheck_copy_of_an_empty_home_stays_empty_and_cleans_up() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+
+        let temp = precheck_home(&config).await?;
+        let copy = temp.path().to_path_buf();
+        assert!(dir_is_empty(&copy)?);
+
+        drop(temp);
+        assert!(!copy.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_removes_interrupted_home_copy_temporaries() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        let stale = private_dir(&config.data.join(".home-copy-stale"))?;
+        write(&stale.join("credentials/kimi-code.json"), "junk");
+        let old = config.data.join("engine-homes/.copy-stale");
+        fs::create_dir_all(&old)?;
+        write(&old.join("partial"), "junk");
+        write(&config.data.join(".home-copy-notdir"), "keep me");
+
+        cleanup_temp_homes(&config.data)?;
+
+        assert!(!stale.exists());
+        assert!(!old.exists());
+        assert!(config.data.join(".home-copy-notdir").exists());
+        Ok(())
+    }
+
+    fn release_json(id: &str, version: &str, device_login: bool, extra: &str) -> String {
+        format!(
+            "{{\"id\":\"{id}\",\"version\":\"{version}\",\"device_login\":{device_login}{extra}}}"
+        )
+    }
+
+    fn install_entry(config: &Config, id: &str, extra: &str) -> io::Result<PathBuf> {
+        let dir = root(config)?.join(id);
+        fs::create_dir_all(&dir)?;
+        let version = id.split('-').next().unwrap().to_owned();
+        write(
+            &dir.join("engine.json"),
+            &release_json(id, &version, extra.is_empty(), extra),
+        );
+        Ok(dir)
+    }
+
+    #[test]
+    fn valid_ids_cover_release_and_official_suffixes() {
+        for id in ["2.7.3-r1", "2.8.1-r12", "10.20.30-r999", "2.8.1-o1"] {
+            assert!(valid_id(id), "{id}");
+        }
+        for id in [
+            "2.8.1",
+            "latest",
+            "2.8.1-o0",
+            "2.8.1-o2",
+            "2.8.1-o11",
+            "2.8.1-r0",
+            "2.8.1-r01",
+            "2.8.1-r",
+            "2.8-r1",
+            "2.8.1.1-r1",
+            "2.8.1-x1",
+            "2.8.1-or1",
+            "v2.8.1-r1",
+        ] {
+            assert!(!valid_id(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn release_defaults_legacy_entries_to_release_channel() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        let dir = install_entry(&config, "2.7.3-r1", "")?;
+
+        let item = release(&dir, "2.7.3-r1")?;
+
+        assert_eq!(item.source, Source::Release);
+        assert!(item.device_login);
+        Ok(())
+    }
+
+    #[test]
+    fn release_accepts_official_entries_with_explicit_channel() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        // Entries installed by earlier candidates carry the now-removed
+        // "verified" field; serde must keep accepting those engine.json files.
+        let legacy = install_entry(
+            &config,
+            "2.8.1-o1",
+            r#","source":"official","verified":false"#,
+        )?;
+        let current = install_entry(&config, "2.8.2-o1", r#","source":"official""#)?;
+
+        let item = release(&legacy, "2.8.1-o1")?;
+        let other = release(&current, "2.8.2-o1")?;
+
+        assert_eq!(item.source, Source::Official);
+        assert!(!item.device_login);
+        assert_eq!(other.source, Source::Official);
+        Ok(())
+    }
+
+    #[test]
+    fn release_rejects_mismatched_channel_metadata() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        let cases = [
+            // An official directory that claims device login or another channel.
+            ("2.8.1-o1", r#","source":"official""#, true),
+            ("2.8.1-o1", r#","source":"release""#, false),
+            // A release directory must not claim the official channel.
+            ("2.8.1-r1", r#","source":"official""#, false),
+        ];
+        for (id, extra, device_login) in cases {
+            let dir = root(&config)?.join(id);
+            fs::create_dir_all(&dir)?;
+            let version = id.split('-').next().unwrap();
+            write(
+                &dir.join("engine.json"),
+                &release_json(id, version, device_login, extra),
+            );
+            assert!(release(&dir, id).is_err(), "{id} {extra}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn installed_lists_official_and_legacy_entries_sorted() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        install_entry(&config, "2.8.1-o1", r#","source":"official""#)?;
+        install_entry(&config, "2.7.3-r1", "")?;
+
+        let items = installed(&config, None)?;
+
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["2.7.3-r1", "2.8.1-o1"]
+        );
+        assert_eq!(items[0].source, Source::Release);
+        assert_eq!(items[1].source, Source::Official);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_official_installs_use_the_installed_web_root() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        let dir = install_entry(&config, "2.8.1-o1", r#","source":"official""#)?;
+
+        let engine = resolve(&config, None, "2.8.1-o1")?;
+
+        assert_eq!(engine.release.source, Source::Official);
+        assert_eq!(engine.config.binary, Some(dir.join("kimi")));
+        assert_eq!(engine.config.workspace_root, Some(dir.join("web")));
+        assert!(resolve(&config, None, "2.8.1-o2").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn probe_project_is_private_and_cleanup_removes_leftovers() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        let probe = probe_project(&config)?;
+        let path = probe.path().to_path_buf();
+        assert!(path.starts_with(&config.data));
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(".probe-project-")
+        );
+        let stale = private_dir(&config.data.join(".probe-project-stale"))?;
+        drop(probe);
+
+        assert!(!path.exists());
+        cleanup_temp_homes(&config.data)?;
+
+        assert!(!stale.exists());
+        Ok(())
+    }
+}

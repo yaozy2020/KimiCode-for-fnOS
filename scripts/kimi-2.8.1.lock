@@ -1,0 +1,9 @@
+# https://code.kimi.com/kimi-code/binaries/2.8.1/manifest.json
+KIMI_VERSION=2.8.1
+KIMI_PLATFORM=linux-x64
+KIMI_ARTIFACT_URL=https://code.kimi.com/kimi-code/binaries/2.8.1/kimi-code-linux-x64.zst
+KIMI_ARCHIVE_SHA256=03b481514b34083d738dbcebb7e73144366d05b52c6e8a00959f2e895da292af
+KIMI_BINARY_SHA256=88a9a7788fa4a6d6959b253de118446ec55ce9f106093a318a61bd369d242ad4
+KIMI_LICENSE_SHA256=23cc68e17992e0b512ae2e80afc5787d7d8e0fbfbdb4fff54ec0245508fa400e
+# https://github.com/MoonshotAI/kimi-code 基线 Web 的锁定源码提交
+KIMI_SOURCE_COMMIT=62402f173c5a838a1c1f8fa263b637a22486fa39

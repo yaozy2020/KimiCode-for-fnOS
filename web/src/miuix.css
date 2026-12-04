@@ -1,0 +1,347 @@
+/* 来源：QwenPaw-for-fnOS web/src/styles/miuix.css（Apache-2.0）；本地调整了尺寸变量和窄屏安全区，移除了未使用的开关与冗余品牌色。 */
+/* Miuix 风格：HyperOS 悬浮胶囊导航、大圆角无描边卡片，兼容 Chromium 84。 */
+html[data-ui-style="miuix"] {
+  --r-xs: 12px;
+  --r-sm: 14px;
+  --r-md: 22px;
+  --r-lg: 26px;
+  --miuix-card-radius: var(--r-md);
+  --miuix-card-padding-block: var(--sp-5);
+  --miuix-card-padding-inline: 22px;
+  --miuix-nav-radius: var(--r-md);
+  --miuix-nav-padding: var(--sp-3);
+  --bg-glow: none;
+  --card-highlight: none;
+}
+
+html[data-ui-style="miuix"][data-theme="light"] {
+  --bg: #f4f3f0;
+  --card-bg: #fcfbf9;
+  --glass-bg: rgba(244, 243, 240, 0.84);
+  --sidebar-bg: rgba(252, 251, 249, 0.88);
+  --tabbar-bg: rgba(252, 251, 249, 0.88);
+  --card-border: rgba(38, 34, 30, 0.04);
+  --hairline: rgba(38, 34, 30, 0.06);
+  --control-shadow: none;
+  --card-hover: #eae7e1;
+  --nav-hover-bg: rgba(38, 34, 30, 0.04);
+  --brand-icon-border: transparent;
+  --text-main: rgba(38, 34, 30, 0.86);
+  --text-sub: rgba(38, 34, 30, 0.56);
+  --text-muted: rgba(38, 34, 30, 0.40);
+  --divider: rgba(38, 34, 30, 0.055);
+  --token-bg: #f0eee9;
+  --success: #3a9960;
+  --success-bg: rgba(58, 153, 96, 0.10);
+  --warning: #b88228;
+  --warning-bg: rgba(184, 130, 40, 0.10);
+  --warning-border: rgba(184, 130, 40, 0.20);
+  --danger: #c85a53;
+  --danger-text: #b44b45;
+  --danger-bg: rgba(200, 90, 83, 0.09);
+  --danger-border: rgba(200, 90, 83, 0.19);
+  --log-terminal-bg: #f6f5f2;
+  --log-terminal-border: rgba(38, 34, 30, 0.06);
+  --log-terminal-text: rgba(38, 34, 30, 0.72);
+  --log-info: rgba(38, 34, 30, 0.52);
+  --log-warn: #9c6d1d;
+  --log-error: #b44b45;
+  --log-success: #338754;
+  --scrollbar-thumb: rgba(38, 34, 30, 0.15);
+  --overlay: rgba(30, 27, 24, 0.24);
+  --toast-bg: rgba(252, 251, 249, 0.95);
+  --card-shadow: 0 2px 12px rgba(38, 34, 30, 0.03);
+  --shadow-pop: 0 12px 30px rgba(38, 34, 30, 0.08), 0 2px 6px rgba(38, 34, 30, 0.035);
+  --shadow-modal: 0 22px 56px rgba(38, 34, 30, 0.14);
+}
+
+html[data-ui-style="miuix"][data-theme="dark"] {
+  --bg: #131315;
+  --card-bg: #1e1e21;
+  --glass-bg: rgba(19, 19, 21, 0.84);
+  --sidebar-bg: rgba(30, 30, 33, 0.88);
+  --tabbar-bg: rgba(32, 32, 36, 0.88);
+  --card-border: rgba(242, 239, 235, 0.05);
+  --hairline: rgba(242, 239, 235, 0.07);
+  --control-shadow: none;
+  --card-hover: #313136;
+  --nav-hover-bg: rgba(242, 239, 235, 0.055);
+  --brand-icon-border: transparent;
+  --text-main: rgba(242, 239, 235, 0.86);
+  --text-sub: rgba(242, 239, 235, 0.56);
+  --text-muted: rgba(242, 239, 235, 0.40);
+  --divider: rgba(242, 239, 235, 0.065);
+  --token-bg: #28282c;
+  --success: #5cb37a;
+  --success-bg: rgba(92, 179, 122, 0.13);
+  --warning: #cfa452;
+  --warning-bg: rgba(207, 164, 82, 0.13);
+  --warning-border: rgba(207, 164, 82, 0.24);
+  --danger: #cc6661;
+  --danger-text: #de8a85;
+  --danger-bg: rgba(204, 102, 97, 0.13);
+  --danger-border: rgba(222, 138, 133, 0.24);
+  --terminal-bg: #17171a;
+  --terminal-border: rgba(242, 239, 235, 0.07);
+  --scrollbar-thumb: rgba(242, 239, 235, 0.18);
+  --overlay: rgba(0, 0, 0, 0.52);
+  --toast-bg: rgba(40, 40, 44, 0.94);
+  --card-shadow: none;
+  --shadow-pop: 0 12px 30px rgba(0, 0, 0, 0.44);
+  --shadow-modal: 0 22px 58px rgba(0, 0, 0, 0.56);
+}
+
+/* Miuix 表面、布局与控件语言：无框大标题顶栏、大圆角无描边卡片、胶囊操作 */
+html[data-ui-style="miuix"] header {
+  background: transparent !important;
+  border-color: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  padding: 6px 4px 2px;
+}
+html[data-ui-style="miuix"] .brand-info h1 {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+html[data-ui-style="miuix"] .header-actions > button,
+html[data-ui-style="miuix"] .header-actions > a {
+  border-radius: var(--r-full);
+}
+html[data-ui-style="miuix"] .section-nav {
+  border-color: transparent;
+  border-radius: var(--miuix-nav-radius);
+  padding: var(--miuix-nav-padding);
+  gap: 4px;
+  backdrop-filter: blur(25px) saturate(160%);
+  -webkit-backdrop-filter: blur(25px) saturate(160%);
+}
+html[data-ui-style="miuix"] .rail-brand {
+  border-bottom-color: var(--divider);
+  padding: 18px var(--sp-3) 16px;
+}
+html[data-ui-style="miuix"] .rail-brand-icon {
+  border-radius: 16px;
+  border-color: transparent;
+}
+html[data-ui-style="miuix"] .section-nav a {
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: var(--r-sm);
+  font-weight: 500;
+}
+html[data-ui-style="miuix"] .section-nav a[aria-current="page"] {
+  background: var(--primary-soft);
+  color: var(--primary-text);
+  font-weight: 600;
+}
+html[data-ui-style="miuix"] .card {
+  border-color: transparent;
+  border-radius: var(--miuix-card-radius);
+  padding: var(--miuix-card-padding-block) var(--miuix-card-padding-inline);
+  gap: 16px;
+}
+html[data-ui-style="miuix"] .card-title {
+  font-size: 17px;
+  font-weight: 600;
+}
+html[data-ui-style="miuix"] .card-title-left > svg {
+  color: var(--text-sub);
+}
+html[data-ui-style="miuix"] .info-row {
+  min-height: 48px;
+  padding: 11px 0;
+  border-bottom-color: var(--divider);
+}
+html[data-ui-style="miuix"] .info-label {
+  color: var(--text-main);
+  font-weight: 500;
+}
+html[data-ui-style="miuix"] .info-val {
+  color: var(--text-sub);
+}
+html[data-ui-style="miuix"] .stat {
+  border-color: transparent;
+  border-radius: 16px;
+  padding: 15px 16px;
+}
+html[data-ui-style="miuix"] .stat:hover {
+  border-color: transparent;
+  background: var(--card-hover);
+}
+html[data-ui-style="miuix"] .stat-value {
+  font-size: 20px;
+}
+html[data-ui-style="miuix"] button,
+html[data-ui-style="miuix"] .btn {
+  min-height: 38px;
+  border-radius: 14px;
+}
+html[data-ui-style="miuix"] .btn-sm {
+  min-height: 34px;
+  border-radius: 12px;
+}
+html[data-ui-style="miuix"] .btn-xs {
+  min-height: 30px;
+  padding: 0 12px;
+  border-radius: var(--r-full);
+}
+html[data-ui-style="miuix"] .btn-block {
+  min-height: 44px;
+  border-radius: 14px;
+}
+html[data-ui-style="miuix"] .btn-outline {
+  background: var(--token-bg);
+  border-color: transparent;
+  color: var(--text-main);
+}
+html[data-ui-style="miuix"] .btn-outline:hover:not(:disabled) {
+  background: var(--card-hover);
+  border-color: transparent;
+  color: var(--text-main);
+}
+html[data-ui-style="miuix"] .btn-secondary {
+  background: var(--token-bg);
+  border-color: transparent;
+  color: var(--text-main);
+}
+html[data-ui-style="miuix"] .btn-secondary:hover:not(:disabled) {
+  background: var(--card-hover);
+  border-color: transparent;
+}
+html[data-ui-style="miuix"] .log-level-group {
+  background: var(--token-bg);
+  border-color: transparent;
+  padding: 3px;
+  border-radius: var(--r-full);
+}
+html[data-ui-style="miuix"] .log-level-group .log-level-btn {
+  background: transparent;
+  color: var(--text-sub);
+  border-radius: var(--r-full);
+}
+html[data-ui-style="miuix"] .log-level-btn[aria-pressed="true"] {
+  background: var(--card-bg);
+  color: var(--text-main);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+html[data-ui-style="miuix"][data-theme="dark"] .log-level-btn[aria-pressed="true"] {
+  background: #3a3d44;
+  color: #ffffff;
+  box-shadow: none;
+}
+html[data-ui-style="miuix"] input[type="checkbox"] {
+  border-radius: 6px;
+}
+html[data-ui-style="miuix"] .modal-input,
+html[data-ui-style="miuix"] .log-search-input {
+  background: var(--token-bg);
+  border: 1.5px solid transparent;
+  border-radius: var(--r-sm);
+}
+html[data-ui-style="miuix"] .modal-input:focus,
+html[data-ui-style="miuix"] .log-search-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+html[data-ui-style="miuix"] .modal-box {
+  border-color: transparent;
+  border-radius: var(--r-lg);
+  padding: 24px;
+}
+html[data-ui-style="miuix"] .modal-actions button {
+  border-radius: var(--r-full);
+  min-height: 44px;
+}
+html[data-ui-style="miuix"] .about-dialog {
+  border-color: transparent;
+  border-radius: var(--r-lg);
+}
+html[data-ui-style="miuix"] .about-close-btn {
+  border-radius: var(--r-full);
+}
+html[data-ui-style="miuix"] .about-links a {
+  border-color: transparent;
+  border-radius: var(--r-md);
+}
+html[data-ui-style="miuix"] #toast {
+  border-color: transparent;
+}
+@media (max-width: 768px) {
+  html[data-ui-style="miuix"] {
+    --miuix-card-radius: 20px;
+    --miuix-card-padding-block: var(--sp-4);
+    --miuix-card-padding-inline: var(--sp-4);
+    --miuix-nav-radius: 24px;
+    --miuix-nav-padding: var(--sp-1);
+    --miuix-nav-inset: 10px;
+  }
+  html[data-ui-style="miuix"] body {
+    padding-left: max(var(--sp-3), env(safe-area-inset-left, 0px));
+    padding-right: max(var(--sp-3), env(safe-area-inset-right, 0px));
+    padding-bottom: calc(86px + env(safe-area-inset-bottom, 0px));
+  }
+  html[data-ui-style="miuix"] header {
+    padding: 4px 2px 2px;
+  }
+  html[data-ui-style="miuix"] .brand-info h1 {
+    font-size: 21px;
+    font-weight: 700;
+  }
+  html[data-ui-style="miuix"] .header-actions > button,
+  html[data-ui-style="miuix"] .header-actions > a {
+    border-radius: var(--r-full);
+  }
+  html[data-ui-style="miuix"] .header-actions .btn-outline {
+    background: var(--card-bg);
+    border-color: transparent;
+    box-shadow: var(--card-shadow);
+  }
+  html[data-ui-style="miuix"] .terminal-card {
+    padding: 10px 10px;
+    gap: 6px;
+    border-radius: 18px;
+  }
+  /* Miuix 标志性悬浮胶囊底栏 (FloatingNavigationBar) */
+  html[data-ui-style="miuix"] .section-nav {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    left: max(var(--miuix-nav-inset), env(safe-area-inset-left, 0px));
+    right: max(var(--miuix-nav-inset), env(safe-area-inset-right, 0px));
+    bottom: calc(var(--miuix-nav-inset) + env(safe-area-inset-bottom, 0px));
+    border: 1px solid var(--hairline);
+    box-shadow: var(--shadow-pop);
+  }
+  html[data-ui-style="miuix"] .section-nav a {
+    min-height: 52px;
+    padding: 5px 2px 4px;
+    gap: 4px;
+    color: var(--text-sub);
+    font-size: 12px;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+  html[data-ui-style="miuix"] .section-nav a[aria-current="page"] {
+    background: var(--primary-soft);
+    box-shadow: inset 0 0 0 1px var(--primary-border);
+    color: var(--text-main);
+  }
+  html[data-ui-style="miuix"] .section-nav a[aria-current="page"] svg {
+    color: var(--primary-text);
+  }
+  html[data-ui-style="miuix"] .modal-overlay {
+    align-items: flex-end;
+    padding: 12px;
+    padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+  html[data-ui-style="miuix"] .modal-box {
+    margin-top: 0;
+    border-radius: 26px;
+  }
+}
+/* 模糊不支持时的不透明降级（遵循 miuix-guidelines blur fallback 规则） */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  html[data-ui-style="miuix"] .section-nav {
+    background: var(--card-bg);
+  }
+}

@@ -1,0 +1,344 @@
+use std::{
+    env,
+    ffi::CString,
+    fs,
+    fs::{File, OpenOptions},
+    io,
+    io::{Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, header},
+};
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use tokio::net::UnixStream;
+
+use crate::config::{Config, overlaps};
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Account {
+    pub uid: String,
+    pub username: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Project {
+    pub path: PathBuf,
+    pub authorized: bool,
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct Saved {
+    #[serde(default)]
+    pub engine: Option<String>,
+    pub owner: Option<Account>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Project>,
+    #[serde(default)]
+    pub projects: Vec<Project>,
+}
+
+pub struct Store {
+    root: PathBuf,
+    _lock: File,
+}
+
+impl Store {
+    pub fn open(root: &Path) -> io::Result<(Self, Saved)> {
+        let lock = private_file(&root.join("supervisor.lock"), true)?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut saved: Saved = match read_private(&root.join("state.json"), 64 * 1024) {
+            Ok(data) => serde_json::from_slice(&data)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Saved::default(),
+            Err(error) => return Err(error),
+        };
+        if let Some(project) = saved.project.take()
+            && !saved.projects.iter().any(|item| item.path == project.path)
+        {
+            saved.projects.push(project);
+        }
+        Ok((
+            Self {
+                root: root.to_path_buf(),
+                _lock: lock,
+            },
+            saved,
+        ))
+    }
+
+    pub fn write(&self, saved: &Saved) -> io::Result<()> {
+        let directory = File::open(&self.root)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        serde_json::to_writer(temp.as_file_mut(), saved)?;
+        temp.write_all(b"\n")?;
+        temp.as_file().sync_all()?;
+        temp.persist(self.root.join("state.json"))?;
+        // After rename the new file is authoritative even if the filesystem reports
+        // an error flushing the directory. The caller still updates in-memory state.
+        if directory.sync_all().is_err() {
+            eprintln!("kimicode-supervisor: could not flush state directory");
+        }
+        Ok(())
+    }
+}
+
+pub fn private_dir(path: &Path) -> io::Result<PathBuf> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("private directory must have a parent"))?;
+    fs::create_dir_all(parent)?;
+    let created = match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    let path = fs::canonicalize(path)?;
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&path)?;
+    if created && dir.metadata()?.uid() == unsafe { libc::geteuid() } {
+        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    let metadata = dir.metadata()?;
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "application data directories must be owned by the supervisor and private (0700)",
+        ));
+    }
+    Ok(path)
+}
+
+fn private_file(path: &Path, create: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(create)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe private file",
+        ));
+    }
+    Ok(file)
+}
+
+pub fn read_private(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    private_file(path, false)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "private file exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+impl Project {
+    pub fn select(input: &str, config: &Config) -> Result<Self, &'static str> {
+        if input.len() > 4096
+            || input.chars().any(char::is_control)
+            || !Path::new(input).is_absolute()
+        {
+            return Err("项目目录必须是有效的绝对路径");
+        }
+        let path = fs::canonicalize(input).map_err(|_| "无法访问项目目录")?;
+        if path
+            .to_str()
+            .is_none_or(|path| path.chars().any(char::is_control))
+            || forbidden(&path, config)
+        {
+            return Err("不能选择系统目录、应用私有目录或凭证目录");
+        }
+        let metadata = fs::metadata(&path).map_err(|_| "无法读取项目目录")?;
+        if !metadata.is_dir() {
+            return Err("项目路径必须是目录");
+        }
+        Ok(Self {
+            path,
+            authorized: true,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    pub fn open_writable(&self) -> io::Result<File> {
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.path)?;
+        let metadata = directory.metadata()?;
+        if metadata.dev() != self.device
+            || metadata.ino() != self.inode
+            || fs::canonicalize(&self.path)? != self.path
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "project directory changed",
+            ));
+        }
+        let pinned = CString::new(pinned_path(&directory).as_os_str().as_encoded_bytes())?;
+        if unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                pinned.as_ptr(),
+                libc::R_OK | libc::W_OK | libc::X_OK,
+                libc::AT_EACCESS,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(directory)
+    }
+
+    pub fn writable(&self) -> bool {
+        self.open_writable().is_ok()
+    }
+
+    pub fn check_write(&self) -> bool {
+        self.open_writable()
+            .and_then(|directory| tempfile::NamedTempFile::new_in(pinned_path(&directory))?.close())
+            .is_ok()
+    }
+}
+
+pub fn pinned_path(directory: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+}
+
+fn forbidden(path: &Path, config: &Config) -> bool {
+    let linux_private = [
+        "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin",
+        "/sys", "/usr", "/var",
+    ];
+    linux_private
+        .iter()
+        .any(|entry| overlaps(path, Path::new(entry)))
+        || (!config.development()
+            && ["/tmp", "/var/tmp"]
+                .iter()
+                .any(|entry| overlaps(path, Path::new(entry))))
+        || [
+            Some(config.data.as_path()),
+            Some(config.kimi_home.as_path()),
+            config.binary.as_deref(),
+            config.package_root.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|entry| overlaps(path, entry))
+        || path.components().any(|part| {
+            let value = part.as_os_str().as_encoded_bytes();
+            value.starts_with(b"@")
+                || matches!(
+                    value,
+                    b".ssh"
+                        | b".gnupg"
+                        | b".config"
+                        | b".local"
+                        | b".kimi-code"
+                        | b".git"
+                        | b".docker"
+                        | b".kube"
+                        | b"credentials"
+                )
+        })
+        || env::var_os("HOME")
+            .and_then(|home| fs::canonicalize(home).ok())
+            .is_some_and(|home| home.starts_with(path))
+}
+
+pub async fn authorized(path: &Path, config: &Config) -> Result<bool, ()> {
+    if config.development() {
+        return Ok(true);
+    }
+    tokio::time::timeout(Duration::from_secs(3), fnos_authorized(path))
+        .await
+        .map_err(|_| ())?
+}
+
+async fn fnos_authorized(path: &Path) -> Result<bool, ()> {
+    #[derive(Deserialize)]
+    struct Paths {
+        paths: Vec<PathBuf>,
+    }
+    #[derive(Deserialize)]
+    struct Reply {
+        code: u32,
+        data: Option<Paths>,
+    }
+
+    let token = env::var("TRIM_API_TOKEN").map_err(|_| ())?;
+    if token.is_empty() {
+        return Err(());
+    }
+    let socket = UnixStream::connect("/var/run/trim_open_gateway_apiscope.socket")
+        .await
+        .map_err(|_| ())?;
+    if socket.peer_cred().map_err(|_| ())?.uid() != 0 {
+        return Err(());
+    }
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+        .await
+        .map_err(|_| ())?;
+    let connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+    let request = Request::post("/api/v1/trimapp")
+        .header(header::HOST, "localhost")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONNECTION, "close")
+        .body(Body::from(
+            r#"{"req":"trim.file.getSharedAccessibleFolders","appName":"kimicode","data":{}}"#,
+        ))
+        .map_err(|_| ())?;
+    let response = sender.send_request(request).await.map_err(|_| ())?;
+    if !response.status().is_success() {
+        return Err(());
+    }
+    let body = to_bytes(Body::new(response.into_body()), 256 * 1024)
+        .await
+        .map_err(|_| ())?;
+    let reply: Reply = serde_json::from_slice(&body).map_err(|_| ())?;
+    drop(connection);
+    if reply.code != 0 {
+        return Err(());
+    }
+    Ok(reply
+        .data
+        .ok_or(())?
+        .paths
+        .into_iter()
+        .filter(|entry| entry.is_absolute())
+        .filter_map(|entry| fs::canonicalize(entry).ok())
+        .any(|entry| path.starts_with(entry)))
+}
