@@ -1,123 +1,59 @@
 # KimiCode-for-fnOS 开发指引
 
-## 仓库现状
+本文件只保留常驻约束和导航。版本流水账、包摘要、截图与验收过程不追加到这里；公开记录写入设计文档，任务过程写入 `.local-dev/`。按任务阅读相关章节，不必每次通读历史。
 
-仓库已进入可构建、可联调的候选阶段。当前包含 Rust 管理后台、Vue 管理页、适配子路径的 Kimi Web、namespace 沙箱和 x86 FPK 构建与生命周期脚本。真实 Kimi 2.7.3 HTTP/WebSocket 代理、会话深链和 `exec-server` 项目隔离已在本地成品链路验证。
+## 交付边界
 
-**当前提供统一网关候选模式，不等同正式发布。** 子路径、沙箱、核心会话环境绑定、列表过滤和 WebSocket 校验均已实现并在本地正反向验收。未签名调试 FPK 通过 `KIMICODE_WORKSPACE_CANDIDATE=1` 开放生产链路，供真实飞牛网关验收；构建脚本始终生成未签名包，不包含签名分支。管理 API 的 `workspace_available` 和 `workspace_message` 必须反映真实能力。
+- 面向 x86 fnOS 管理员的 `kimicode` 未签名候选，不是正式稳定版。版本以 `app/manifest` 为准，基线 Web 以 `scripts/kimi-2.9.0.lock` 为准；`workspace_available` / `workspace_message` 必须反映真实能力。
+- 轻量 FPK 不内置引擎，只携带适配基线 Web；官方 stable 在线首装是唯一主路径，不恢复离线包导入或项目签名体系。管理页无引擎也可用，Kimi 登录不是启动条件。
+- 安装使用电脑/手机浏览器 WebUI 或 CLI；APP 内安装未签名包不支持，安装后仍可通过 APP 使用。不要以取得签名、关闭平台校验或改包绕过 10900。
+- 控制台只维护授权列表，原生 Kimi Web 切换工作区；保留原生聊天、上传和编辑器，NAS 选择通过独立插件扩展。独立域名、多人共用和 ARM 不在首版范围。
 
-## 实机安装验收记录
+## 按需导航
 
-- 2026-11-28 在独立测试机 fnOS `1.2.1102`（Linux x86_64）上，当前候选 FPK SHA-256 `1718080c797b5aed24b82d2a842b92ae39a257832bc46b5b90b7a239cba78b3d` 经 `appcenter-cli install-fpk` 完成安装并自动进入 `running`，随后 `stop → stopped → start → running` 通过。
-- supervisor 以独立 `kimicode` 包账号运行，统一网关 UDS 已建立。直接访问 `/app/kimicode/` 无身份头返回 403；注入测试管理员身份头后管理页 200，`/api/status` 返回 Kimi 2.7.3、`workspace_available=true` 和停止状态。该项只覆盖安装、启停和网关基本链路，不替代桌面登录、真实聊天、项目授权和升级验收。
-- 用户随后确认：同一候选 FPK 经 **WebUI 安装成功**，手机 APP 此前提示安装失败。后续在独立测试机上，APP 通过“选择 NAS 文件”安装同一 FPK 成功并进入 `running`，因此 CLI、WebUI 和 APP + NAS 三条安装路径均已有成功证据。
-- 测试机的 APP 直接手机上传曾返回 **HTTP 408**，仅留下约 5.3 MiB 临时文件，而完整包约 74 MiB；改选 NAS 完整文件后成功。该证据说明大包直传可能超时，QwenPaw 较小包正常与此一致，但不把它反推为主 NAS 每次失败的唯一根因。
-- 安装指引优先使用 WebUI、`appcenter-cli install-fpk`，或 APP 选择已完整上传到 NAS 的 FPK。主 NAS 的 APP + NAS 路径仍失败，不能用测试机成功覆盖该结果。
-- **主 NAS 根因证据（fnOS 1.2.1202）**：APP 失败时后端 `CommonController.Status` 返回错误码 **10900**；本机前端将其定义为 `Package verification must be refreshed and confirmed again`。WebUI 成功日志在包内容校验前包含未签名包的授权确认，APP 日志没有该确认且未进入包内容校验。前端会对 10900 刷新安装信息、再次确认签名状态并重试，APP 当前未完成这套流程。
-- 因此当前 APP 失败是未签名候选包与手机端确认/重试流程不兼容，不是 FPK 损坏或清单字段错误。未签名候选是既定交付形态，本项目不以取得开发者证书为目标，也不通过关闭校验或修改包内容绕过；若平台日后修复 APP 的 10900 流程，再重新验收。测试机 fnOS 1.2.1102 的 APP 成功不能代表主 NAS 的 1.2.1202 行为。
-- **APP 内安装未签名候选包明确列为不支持。** 未签名候选的安装文档以电脑 WebUI、手机浏览器 WebUI 和 `appcenter-cli install-fpk` 为准；选择 NAS 文件不能规避 10900。安装后 APP 可继续作为使用入口，不能把“APP 内不能安装”写成“APP 不能使用”。具体用户指引见[设计方案](./KimiCode-for-fnOS-设计方案.md#当前候选包的安装方式)。
-- 2026-11-29 在独立测试机 fnOS `1.2.1102` 上，保留数据卸载旧版后干净安装 `0.1.5` 候选包，SHA-256 为 `b944537bda8915775fc9897b788f6e70a788cf9568076a163ab45931a0b898fc`。通过真实桌面重新授权 `/vol1/1000/kimicode-validation`，管理页显示已授权、可读写，启动后健康检查通过；未登录 Kimi 也可跳过可选引导并进入原生工作台。浏览器成功建立 `/app/kimicode/web/api/v1/ws`，收到服务端心跳帧，未出现 403、socket error 或意外断开。该项不覆盖真实聊天、流式回复、工具审批和撤权清理。
+- 产品行为、安装记录、发布验收：[设计方案](./KimiCode-for-fnOS-设计方案.md)。涉及会话、文件、配置、插件或代理时，先读[当前接口安全约束](./KimiCode-for-fnOS-设计方案.md#当前接口安全约束)，再查 `supervisor/src/policy.rs` 与回归测试。
+- 引擎下载、切换、迁移与恢复：[轻量安装设计](./KimiCode-for-fnOS-轻量安装与即时试用设计.md)、[多版本管理](./KimiCode-for-fnOS-设计方案.md#多版本管理)。文档中的目标、历史记录与当前实现须区分，不把旧版验收套给新版本。
+- `supervisor/src/`：`api.rs` 管理入口，`proxy.rs` 转发，`policy.rs` 授权策略，`process.rs` 进程，`engines.rs` 版本，`discovery.rs` / `offline_providers.rs` 供应商。
+- `web/src/`：Vue 3 / TypeScript 管理页；`web/public/plugins/fnos/`：NAS 文件插件；`patches/`：原生 Web 的子路径/实例适配，默认上游行为不变。
+- `app/`、`cmd/`、`wizard/`：FPK、安装与生命周期；`scripts/`：构建、审计和回归；`tools/resolve-fnpack.py`：官方 fnpack 解析器。
 
-- 2026-11-30 在隔离 fnOS `1.2.0800` 测试机上，`0.3.7`（SHA-256 `e36f24bc8edbf8306655de5066f3b917666ab3cba4e6fe7b2beee51fc406b886`）通过真实管理员 WebUI 安装。官方 Kimi `2.8.1` 下载与预检、原生目录授权、真实网关工作台、40 秒 WS 无错误、会话创建/读回、OAuth 取得并取消设备码、跨项目 403 和停启恢复均通过。真实 390px 手机视口 40 秒无错误或横向溢出。该结果不覆盖真实账号模型聊天、工具审批、撤权清理，也不替代主 NAS fnOS `1.2.1202` 复验。
+## 开发与验证
 
-- 2026-11-30 在远程 fnOS `1.2.1102` 测试机上，`0.3.8`（SHA-256 `e421f3b78268aae599b1ca8cdc402d5917a31359605166dc3c31b4748fa2e70c`）经真实 WebUI 安装并运行。官方引擎、真实网关、持续 WS、已有账号授权和项目工作区可见性通过。项目信任确认后发送最小模型请求，界面明确显示 HTTP 429 周额度耗尽，而非 WS 或连接错误。该账号无可用额度，因此未验证成功流式回复和工具审批。测试记录不包含登录密码、账号标识或请求 ID。
-- 同日，`0.4.5`（SHA-256 `1d709076c97d51f90811f02b5e01188d8e446efc8ddd73cee56e5ade7c5cce7c`）在同一远程测试机经 WebUI 从 `0.4.4` 升级并运行。真实 `pickUserFile` 选择项目内 `sentinel.txt` 后，插件显示当前工作区，附件经原生 `/api/v1/files` 返回 200 并在会话恢复后持续可见；普通附件上传也返回 200 且同时保留两个附件。用户随后提供真实会话截图，确认模型回复、多条命令和文件读取成功，任务由用户手动终止；允许/拒绝审批交互未单独覆盖。
-- 同日，`0.5.3`（SHA-256 `94b21bfc20253911693e222e288946387c8e7f9aecf3277d4353650f8f98d69d`）在同一测试机经 WebUI 升级。控制台通过真实目录选择器新增第二工作区且保留旧目录；Kimi Web 原生列出两个工作区，原生选择器可切换并按项目独立信任。两个 `workspace_id` 创建的会话分别归属正确目录和 `fnos` 环境。providers、plugins、capabilities 和 marketplace GET 均为 HTTP 200，插件市场显示 13 个条目，无失败请求。
-- 2026-12-01，`0.6.0`（SHA-256 `4cba46435e2ca89628367cdd9bc944ce53374e00a2026ef09120297dcd2f14e7`）在同一测试机经 WebUI 升级。真实设置页依次进入 Model Providers、Add provider、Custom，以虚构凭据保存后 `POST /providers` 返回 201，页面显示 Provider added 和自定义供应商条目；测试供应商随后以 204 删除。回归另覆盖更新、刷新和删除，通用 config 与插件写入仍被拒绝。
-- 同日，`0.7.0`（SHA-256 `cec66a048261e3add10c9d712af459e15c395740ef739400ad3bd9fa4605e37e`）在同一测试机经 WebUI 升级。官方 Word 插件在真实市场页安装成功并显示启用开关，禁用和启用完成；`POST /plugins/kimi-word:remove` 返回 200 后恢复未安装。真实引擎回归覆盖官方预览、安装、禁用、启用和卸载，自定义路径/ZIP 来源继续返回 403。
-
-## 首版范围
-
-- 为 x86 飞牛 fnOS 提供独立 `kimicode` FPK。飞牛统一网关逐请求验证管理员身份，FPK 入口仅允许管理员；不再要求额外的“所有者确认”，也不把 Kimi 登录设为启动条件。用户授权一个或多个项目后直接进入原生 Kimi 工作台。
-- 控制台新增、移除和维护授权列表，不设置当前项目；Kimi Web 原生显示和切换多个工作区。沙箱仅挂载全部有效授权目录，会话按各自工作区隔离。默认使用手动审批，用户可在原生会话中显式切换 `manual/auto/yolo`。原生账号设置和可选设备登录不阻塞工作台。当前轻量 FPK 不内置引擎，官方在线首装是唯一主路径；随包携带一份从锁定源码构建的 2.9.0 适配基线 Web，保证首次在线安装即可进入工作台。管理页独立可用，支持安装多个 Kimi 版本、切换当前引擎和回退。自定义供应商及 API Key 可在控制台“高级配置”或原生工作台设置中管理；控制台按模型声明工具能力和可选思考档位，已有密钥不回传浏览器。独立域名、多人共用和 ARM 留待后续。
-
-## 从任务到合并
-
-本地开发可直接输入 `/skill:local-dev 任务描述`。技能将验收条件、复现步骤、检查结果和待验事项保存在当前工作区的 `.local-dev/`，后续会话凭记录路径继续。日常检查由本地和 CI 共用 `bash scripts/validate.sh`。终端用法及跨项目复用见[本地开发技能](./.agents/skills/local-dev/SKILL.md)。
-
-1. **先写可观察的结果。** 对照设计方案、Issue 和已有验收记录，用一句话写清谁在什么入口做什么、应该看到什么。遇到会改变交付范围的取舍，再找需求方确认。跨层功能按可单独演示的场景拆分，标明前置依赖。例如「用户刷新收藏的会话链接后，仍能回到同一会话」就可以单独验收。[设计方案](./KimiCode-for-fnOS-设计方案.md)
-2. **用同一入口验证修复。** 先记录能触发现象的最小操作、版本和实际结果，一次只改变一个条件。例如排查手机安装失败时，用同一份 FPK 对比直传和选择 NAS 文件的结果。能自动化时，把复现写成针对公开行为的回归测试，亲眼看到它因预期原因失败。修复后重跑测试和原始场景。仅在真机出现的问题记录脱敏后的操作和结果。
-3. **按需求和仓库约定审查 PR。** 作者在 PR 中附上验收条件和实际结果。审查者对照完整差异检查需求是否实现、原有用户是否受影响、项目约定是否满足。涉及授权、项目切换或数据迁移时，由维护者复核失败路径和恢复依据。评审意见写清触发条件、代码位置和影响，同类问题集中反馈。作者记录处理结果，复审聚焦新差异和待关闭的问题。[PR 模板](./.github/pull_request_template.md)
-4. **核对将要合并的版本。** 合并前确认 `validate` 和 `candidate` 均通过。主分支有相关变更时，更新合并结果再验。使用 GitHub 合并队列时，CI 会检查队列生成的提交。真机验收记录关联候选包 SHA-256，注明入口、fnOS/Kimi 版本、已通过和仍待验证的场景。正式发布沿用「生产策略与剩余验收」中的条件。[CI 工作流](./.github/workflows/ci.yml)
-
-以上做法取自 mattpocock/skills 的任务拆分、行为测试、故障诊断与评审方法。[上游技能与原文](https://github.com/mattpocock/skills/tree/bbadaa631c37af594e5a05c9cefacd9956136b18/skills/engineering)
-
-## 目录与构建
-
-- `supervisor/`：Rust/Axum 后台，负责飞牛身份、授权工作区列表、Kimi 进程组、脱敏日志及 HTTP/WebSocket 代理。
-- `web/`：Vue 3 + TypeScript + Vite 管理页，包含首次设置向导、工作区授权列表、服务状态、设备码、日志，以及自定义供应商与逐模型高级能力表单。`web/public/plugins/fnos/` 是独立 fnOS 适配插件，向原生工作台显示全部授权路径并提供「从 NAS 选择」，不替换 Kimi 的普通上传、工作区切换和编辑器实现。
-- `app/`、`cmd/`、`wizard/`：FPK 清单、桌面入口、权限配置与安装、升级、卸载生命周期；`cmd/kimi-code-sandbox` 用 user/mount/PID namespace 隔离项目执行器，把应用私有缓存绑定到 `/tmp/kimi-code` 以跨 exec-server 生命周期保存附件，其余 `/tmp` 仍为独立 tmpfs；自动只读复用 `/vol*/@appcenter/nodejs_v24`，授权项目及其已有 `node_modules` 按原路径挂载。fnOS 会把外层 `cmd/` 与内部应用文件分到不同目录，生命周期必须从实际 `cmd_dir` 显式传入 `KIMICODE_SANDBOX`；选择引擎后，supervisor 从已校验版本目录固定服务和执行器路径，不能从 `TRIM_APPDEST` 推导。
-- `patches/`：Kimi Web 的 fnOS 子路径补丁及回归测试，默认上游行为不变。
-- `scripts/`：锁定官方制品、上游 stable 监测、构建 FPK 和源码/成品白名单审计；`tools/resolve-fnpack.py` 复用 QwenPaw 的官方 fnpack 解析器供 CI 使用。
-
-Node 可来自 `PATH`，飞牛构建机也可使用 `/vol2/@appcenter/nodejs_v24/bin`。构建轻量 FPK 还需要 Rust musl target、musl C 编译器（`x86_64-linux-musl-gcc` 或 `musl-gcc`，Debian/Ubuntu 由 `musl-tools` 带入 `musl-dev`）、`fnpack`、Python 3、`git`、corepack/pnpm 和常用系统工具；不下载 Kimi 官方二进制，但会按 `kimi-2.9.0.lock` 的 `KIMI_SOURCE_COMMIT` 检出上游源码并构建适配基线 Web。引擎不随 FPK 打包，一律由面板从官方 stable 在线获取。优先安装官方 npm JS 包并校验精确 SHA-512、版本和适配锚点；没有 Node.js 24.16+ 时回退到官方 native 包并按 manifest 与校验和核验，但该条目不开放 Worktree。
-
-`reqwest` 的 TLS 后端 `ring` 需要 musl C 编译器，`scripts/build.sh` 只设置 `CC_x86_64_unknown_linux_musl`，不覆盖 rustc 的链接器：覆盖链接器（例如 `musl-gcc` 的 specs）会产出非 PIE 静态二进制，通过原有静态 ELF 审计却在真实启动时以 SIGSEGV 退出。`scripts/audit.py` 现在要求 supervisor 必须是 static-pie（ELF 类型 DYN），构建环境也不得设置 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER` 或 `RUSTFLAGS` 链接覆盖。
+- 用一句话定义可观察的结果，先复现再修复，用原入口验证。跨层任务拆成独立场景；改变交付范围先与用户确认。可用 `/skill:local-dev 任务描述`，过程记录见[本地开发技能](./.agents/skills/local-dev/SKILL.md)。
+- 实现变更运行统一检查、构建审计，并用真实 API/浏览器验证相关场景；纯文档整理检查链接、差异和约束保留，不为此改版本或生成新 FPK。
 
 ```bash
 bash scripts/validate.sh
-./scripts/build.sh  # 同时审计打包目录和本次生成的 FPK
+bash scripts/build.sh
+python3 -B scripts/test-engine-candidate.py scripts/out/kimicode-<版本>-x86.fpk
 ```
 
-`scripts/build.sh` 构建管理外壳和随包基线 `app/kimi-web`：从锁定提交检出上游源码，应用 fnOS Web 补丁、记录补丁内容联合指纹并运行补丁测试、typecheck 和 lint；缓存缺少指纹或指纹不匹配时拒绝复用旧实现，不擅自重置源码树；FPK 审计明确拒绝内置 `cmd/kimi-code`，要求基线 Web 入口与资源齐备，但不校验官方引擎内容。签名离线包工具 `scripts/package-engine.py` 与发布公钥 `app/engine-release.pub` 已删除，签名离线包不是交付物，也不列入后续目标。CI 对同一提交构建两次并比较 FPK；fnpack 成品必须经 `scripts/normalize-fpk.py` 归一化两层 tar 的 root 数值属主、目录权限及 `app.tgz` 校验值，审计拒绝任何非零 UID/GID 或宿主用户名。构建始终执行 `fnpack --nosign`，生成未签名统一网关候选包，这就是当前交付形态：不存在 `FPK_SIGN` 签名分支，项目不以取得签名为后续目标或验收条件。构建目录、上游源码缓存、Node 依赖和 FPK 输出均已忽略，不要提交。
+- `validate` 覆盖源码审计、Python/namespace 回归、Rust fmt/check/test/clippy 和 Vue 构建。候选脚本使用实际 FPK、官方引擎、隔离执行器和 Chromium；OAuth 设备码及实际模型调用是可选探测，未运行不得声称通过。
+- PR 附验收条件、实际结果及待验项；授权、切换和迁移须复核失败与恢复路径。合并前 `validate`、`candidate` 均须通过，基线变动后重验合并结果。CI 的 candidate 做双构建比较与审计，不替代完整成品回归。见 [PR 模板](./.github/pull_request_template.md)、[CI](./.github/workflows/ci.yml)。
+- 真机记录绑定 FPK SHA-256、fnOS/Kimi 版本、入口及已验/待验范围。普通 Linux 或模拟身份不能替代真实网关、包账号 namespace、授权/撤权、聊天审批与应用中心验收；发布检查见[开发顺序和验收](./KimiCode-for-fnOS-设计方案.md#五开发顺序和验收)。
 
-## Kimi 版本升级
+## 不可放宽的安全与数据边界
 
-当前实现依据是[轻量安装与官方新版即时试用设计](./KimiCode-for-fnOS-轻量安装与即时试用设计.md)。轻量 FPK 已能独立启动管理页；官方 stable 主动发现与直接下载已实现，并在开发入口经 `scripts/test-engine-candidate.py` 完成端到端验证；fnOS 真机与试用预检结果仍须独立标注。
+- 生产只接受可信飞牛网关的 Unix 连接，逐请求验证管理员，写请求和 WebSocket 校验来源。平台令牌、Kimi 凭证、内部令牌及已存 API Key 不进入浏览器、日志或导出。
+- 工具仅访问有效授权工作区集合、必要只读工具和专用临时目录；会话绑定所选工作区与 `fnos` 环境，禁止退化为 `local`。API、文件工具、Shell/子进程及软链接均须受约束，不能用 cwd 或普通文件权限代替系统隔离。
+- 打开、续聊、审批、列表和 WS 事件都校验归属。新增/撤销/失效授权须关闭旧连接、作废旧审批并确认旧实例及子进程退出后重载；原生工作区切换不重启，重连不重放未完成命令。
+- 新会话默认手动审批；用户可显式选 `manual/auto/yolo`，已有会话省略字段时保留当前模式。原生接口按字段、路径和动作约束，不以整类 403 代替适配，也不删除校验伪造可用性；详见接口安全约束。
+- 版本共享私有 home；停止服务后切换，仅在临时副本预检，失败保留原选择和数据。FPK 升级在迁移前保存可恢复快照，失败中止。解绑、切换、升级、卸载始终保护项目及 `.git`；卸载默认保留私有数据，显式删除也排除项目。
+- Worktree 仅对 `runtime=node` 且 `adaptation=fnos-worktree-v1` 的条目开放，路径、恢复和迁移继续受会话策略校验；native/未适配条目不开放。修改上述边界必须有正反向回归。
 
-FPK 版本统一采用 `0.功能版本.迭代版本`：新增交付能力时递增中间位，同一功能的修复、行为收敛和验收补齐递增末位；每次产出新 FPK 都必须推进版本，不能覆盖同名包。轻量 FPK 的演进补记为：`0.3.0` 空面板、`0.3.1` 单活动版本与共享数据/OAuth 适配、`0.3.2` 官方 stable 在线安装、`0.3.3` 移除签名依赖、`0.3.4` 控制台结构重构、`0.3.5` 按用户参考复用 QwenPaw/Miuix 并统一“服务版本”、`0.3.6` 恢复 Kimi 官方 KMBlue 与官方图标、`0.3.7` 修复 WS 子协议回显并加入真实欢迎页持续心跳验收、`0.3.8` 自动登记当前授权项目并在远程测试机验证无额度反馈；`0.4.x` 增加 fnOS 工作区与 NAS 文件插件，`0.4.5` 修复原生附件策略及首次会话恢复时序并完成真机双上传验收；`0.5.x` 改为控制台多目录授权和 Kimi Web 原生多工作区，开放必要只读接口，`0.5.3` 完成远程双工作区验收；`0.6.0` 开放原生自定义供应商新增、编辑、刷新和删除并完成真实页面验收；`0.7.0` 开放官方插件市场安装、启停和卸载，继续禁止自定义插件来源；`0.8.x` 在控制台增加图形化自定义供应商高级配置，按模型声明工具能力和可选思考档位，`0.8.1` 补齐管理方法与密钥脱敏回归，`0.8.2` 增加手机焦点滚动留白及非法组合、刷新回显回归，`0.8.3` 将手机底栏固定为五等分单行并覆盖 320px 几何回归，`0.8.4` 精修底栏对比度、嵌套圆角、选中态与浅色/深色截图；`0.9.0` 参考 DSH 版本管理增加服务版本翻页，引擎接口每次最多读取 10 项并保留切换预检；`0.10.0` 结合 Kimi 原生、QwenPaw、Open WebUI 与 Cherry Studio 调研优化供应商预设、能力渐进披露和密钥状态/显式清除，`0.10.1` 修复厂商预设间切换时的默认端点联动；`0.11.0` 增加后端受控自动拉取模型，支持新旧密钥、模型选择去重追加和分类错误，不让已存密钥进入浏览器；`0.11.1` 将入口明确为“获取模型”，点击后才请求，并增加真实 A2A 可选验收；`0.12.0` 将服务版本改为内嵌管理页，并支持已安装引擎在停止状态下离线管理供应商配置和获取模型，`0.12.1` 恢复未安装引擎默认进入内嵌版本页；`0.12.2` 修复沙箱 proc 根路径越界、已有会话审批模式绕过和原生供应商密钥回传，并将沙箱行为回归及 Rust 单测纳入统一门禁；`0.13.0` 增加失效工作区移除恢复，修复已跟踪子进程回收、供应商高级字段保留与表单竞态、下载重定向降级、补丁缓存指纹及插件焦点，并清理过期离线包向导；`0.13.1` 补齐离线模型响应中的输出上限和自适应思考字段，使真实表单无改动保存端到端保留这些设置；`0.14.1` 为管理页和原生 Web 的 HTML 响应补充 CSP 与 Referrer-Policy；`0.15.0` 将随包基线 Web 升级为 Kimi 2.9.0，按字段白名单恢复原生安全设置和 `ui-preferences`，修复带动作后缀的会话 ID 校验，并继续拒绝 worktree 和会话目录越权修改；`0.15.1` 按 CI 链接语义完成可启动 static-pie 候选，并在真实 2.9.0 引擎和 Chromium 验证实验室开关、双工作区、附件、fork/delete 与持续 WebSocket；`0.16.0` 修复附件随 exec-server 临时 tmpfs 释放而丢失的问题，跨环境复用私有 `/tmp/kimi-code`，并只读复用 fnOS Node.js/npm 与授权项目已有依赖；`0.17.x` 跟进 Kimi 2.9 原生管理面，按会话、路径和字段约束开放审批模式、Tower/Beta、全局搜索、工作区维护、capability 权限、SSH、沙箱化 MCP、Remote Control、反馈及授权文件管理，`0.17.3` 修复搜索业务错误透传、默认启用受控全局搜索并补齐 `fs:*` 转发；`0.17.4` 让 namespace 回归可在特权容器中运行，仓库先复制到容器文件系统，Docker `/etc` 绑定失败时改用不保留宿主属主的私有只读副本。Worktree 在该版本因官方引擎强制 local 且拒绝迁移 remote 会话，仍保持拒绝；`0.19.x` 新增官方 npm JS 引擎适配，以精确锚点保留 fnos 创建与 remote 迁移语义，支持 Worktree 创建、读取、缺失恢复、回到项目和分支清理；native 回退不开放该能力。
+## 构建与运行易错点
 
-`0.19.12` x86 未签名轻量候选不内置 Kimi 引擎，只随包携带 2.9.0 适配基线 Web。面板复用 QwenPaw 的导航、服务版本弹窗及 Miuix 样式，官方在线首装是唯一主路径：空面板“检查官方更新”（官方条目标注「官方 · 下载后本地校验」），从官方 stable 下载 npm 或 native 制品并本地校验后首次选择并进入工作台；面板不再提供离线包导入入口，签名离线包不是交付物，取得签名也不是后续目标或验收条件。候选采用主动停止服务后切换；所有版本共用同一私有数据（账号、设置和会话），启用目标版本前只在临时副本中预检。旧候选的每版本 home（`engine-homes/<id>`）仅在启动时一次性迁移：已选版本并入共享 home，原共享内容另存为 `kimi-backup-N`；其余版本目录仅作历史备份，不再运行。项目目录按原有授权共用。远程目录来自官方 `code.kimi.com` stable（条目 id 形如 `<version>-o1`、`source=official`），下载按精确 manifest 安装；JS 条目由官方 npm HTTPS 源、精确 SHA-512、受控解包、Worktree 锚点、实际 `--version` 与启动预检保证；native 回退仍使用官方 manifest 和校验和，不涉及项目侧签名。`scripts/test-engine-candidate.py FPK` 在开发入口用实际 FPK、隔离执行器和 Chromium 检查空面板、官方 stable 发现、在线下载与本地校验、首次选择、项目授权和实际 Web 工作台，核对 `/meta` 与 WS 101，并通过身份注入回环代理让真实欢迎页持续 40 秒，检查单 WS 的 ping/pong 与零错误；每次启动服务后默认断言原生 `/oauth/region` 可经代理访问且 providers 新增、更新、刷新和删除可用，安全原生 config 字段与 `ui-preferences` 可保存，高风险通用 config 与越权插件来源仍被拒绝，可选 `--oauth-probe`（默认关闭，需网络）额外发起原生 OAuth 设备码请求并校验验证 URL/用户码后取消。还检查双工作区沙箱读取与越界拒绝、两个原生 `workspace_id` 的会话归属、工作区按路径去重、providers 生命周期、官方插件预览/安装/启停/卸载及越权自定义插件来源 403、插件工作区可见性、两个项目的 NAS 文件读取、原生附件上传/读取/删除，并在 Chromium 验证普通上传和 fnOS 授权回调均产生可见附件。离线 `.kengine` 导入场景及其位置参数已删除。高级配置验收另在 Chromium 从 `#providers` 新增、编辑并删除虚构供应商，核对工具能力、思考档位、密钥脱敏与 375px 视口；自动拉取覆盖新密钥和后端已存密钥两条路径、重复过滤、模型去重追加及原能力保留。`0.19.12` 实际 FPK 已通过完整开发入口回归：既有管理面以及 Worktree 创建/读取/列表、缺失后回到项目、重建与分支清理均通过；候选包为 15,269,213 字节，SHA-256 为 `ff118837eaaffb0ba32e4a861cccdcf7043614580796a1511b8a64081eaa0fdb`。`0.16.0` 候选包为 15,230,378 字节，SHA-256 为 `9c6bb8a39ee1149b3c468b91f6bb200d0971a1f9275acd6077aef64bb84bd11f`；`0.15.1` 候选包为 15,230,874 字节，SHA-256 为 `32696193a3ba61efa910536240c7cacf45289c80d9280dba1345d27b738b2c7c`；`0.13.1` 重建包为 15,148,538 字节，SHA-256 为 `bce1b3a8ed1776784817314eed18c4684063e0d6adfe55e11f74a37a29daeb6a`；`0.12.2` 重建包为 15,126,012 字节，SHA-256 为 `c11aa9bb5fa8394b7f52e4ef353ddf777379c41d49b0c1244945dadfc63b5d7d`；`0.12.1` 重建包为 15,121,659 字节，SHA-256 为 `9988190c3f742455ceb966cffa87d288c37fe9dc59fb2a2da680e6c3f8b9cca7`；`0.7.0` 候选包为 13,672,406 字节，SHA-256 为 `cec66a048261e3add10c9d712af459e15c395740ef739400ad3bd9fa4605e37e`；早期真机验收属于 `0.1.5`，`0.3.7` 已有隔离 fnOS `1.2.0800` 记录，`0.3.8`、`0.4.5`、`0.5.3`、`0.6.0` 与 `0.7.0` 已有远程 fnOS `1.2.1102` 记录。历史 `0.2.0` 候选内置 `2.8.1-r1`，其双版本结果作为既有基线。下列约定详见[多版本管理设计](./KimiCode-for-fnOS-设计方案.md#多版本管理)。
+- FPK 按交付批次定版，不按提交、小功能或试构建次数升版；文档、CI、重构、补测及同一里程碑内的修复默认不改 manifest。外发升级包才统一确定里程碑/修订号，已交付号不回退或重用；开发包用独立 `FPK_OUT`、commit 和 SHA-256 区分。见[版本与交付节奏](./KimiCode-for-fnOS-设计方案.md#版本与交付节奏)。外壳与引擎独立迭代，受管引擎关闭自行更新。
+- 构建需要 Rust musl target、musl C 编译器、fnpack、Python 3、git、Node 和 corepack/pnpm；fnOS Node 可用 `/vol2/@appcenter/nodejs_v24/bin`。只配置 `CC_x86_64_unknown_linux_musl`，不要覆盖 rustc 链接器或用 `RUSTFLAGS` 改链接；supervisor 必须是 static-pie（ELF DYN），非 PIE 静态程序曾在真机 SIGSEGV。
+- 上游源码按锁定提交构建；补丁缓存联合指纹缺失/不匹配须拒绝复用，不擅自重置源码树。构建执行补丁测试、typecheck、lint；始终 `fnpack --nosign`，成品经 `scripts/normalize-fpk.py` 归一化两层 tar 属主、权限和校验值。不提交构建缓存、依赖或 FPK。
+- 引擎只用官方 HTTPS 源，校验每次重定向；优先 npm JS 包并核验 SHA-512、版本和唯一适配锚点，无 Node.js 24.16+ 才回退 native manifest/校验和路径。项目工具不能写版本库。
+- fnOS 的 `cmd/` 与应用文件分开安装：从实际 `cmd_dir` 显式传 `KIMICODE_SANDBOX`，引擎服务/执行器/Web 路径固定到已校验条目，不能从 `TRIM_APPDEST` 推导。
+- 沙箱保留 `pivot_root` 隔离；仅私有缓存绑定到 `/tmp/kimi-code` 跨 executor 保存附件，其余 `/tmp` 为独立 tmpfs。只读挂载 fnOS Node，项目已有 `node_modules` 随授权目录复用，不开放整卷。
+- QwenPaw 复用代码保留来源头：`gateway_socket.rs` 的私有 Socket/同 inode 清理、`static_files.rs` 的 `openat + O_NOFOLLOW`、`process.rs` 的 PID/启动时间/程序身份核验。根进程退出后仍回收已跟踪后代；不移植 PyPI/venv、Cookie 登录或压缩 JS 字符串替换。
 
-- 外壳和引擎使用独立发布周期。每个已适配引擎发布精确版本、适配修订号、架构、外壳兼容范围、官方二进制与对应 Web 的摘要及能力记录。普通 Kimi 迭代通过 CI 构建、验证并独立发布条目和制品；外壳代码、安装布局或平台权限需要变更时发布新 FPK。
-- 面板只能启用来源与摘要校验通过、且适配当前外壳的已安装条目。轻量首装只通过官方 stable 在线取得引擎，下载后在本地校验摘要与版本；面板不提供离线包导入入口。版本下载和启用分别进行。supervisor 为同一次运行固定 Kimi 服务、沙箱执行器和 Web 根目录。受管 Kimi 关闭上游自行更新。项目工具对版本库没有写权限。
-- 实施时调整 `cmd/lifecycle`、`supervisor/src/config.rs` 与 `process.rs` 的程序和 Web 路径解析；将 `device.rs` 的单一版本判断改为清单能力与运行时校验。保留对 FPK 自身程序的现有权限检查，下载制品在独立版本目录完成验证。
-- 在同一 FPK 上用两个真实引擎版本（均可经官方在线下载取得）覆盖并排安装、带会话切换、无网络回退及中断恢复。切换在服务停止、旧实例与工具进程确认退出后进行，全程使用共享 home，仅用临时副本预检目标版本，不创建快照；FPK 升级由生命周期脚本先行保存私有数据快照，失败即中止升级。测试分别核对会话归属、执行目录、手动审批和旧连接失效；应用中心升级另验已安装版本、上次选择及用户项目保留。
+## 协作与故障记录
 
-## 应用中心安装诊断
-
-- 手机端“无法安装 Kimi Code”只是通用标题，不能据此推断属主、包大小、签名或清单根因。先取得 `/app-center/v1/install/task` 和 `/app-center/v1/install/status` 的响应体及 fnOS 错误码；HTTP 200 不代表安装成功。
-- 对照已安装的 QwenPaw 只能用于理解接口与平台行为，不能把其他版本或其他包的结论套到当前失败。未获得真实响应前不得继续叠加猜测式打包修复。
-- 诊断记录不保存登录 Cookie、Token、完整请求头或客户端 IP；任务 ID 只用于当次关联，不写入长期文档。
-
-## 安全与数据保护
-
-- 生产仅接受可信飞牛网关的 Unix 连接，逐请求校验管理员身份。写请求和 WebSocket 校验来源。平台令牌、Kimi 凭证和内部临时令牌只留在受控后台，禁止进入浏览器、日志或导出文件。
-- 在开放生产 Shell、Git 和构建命令前，先验证系统级执行隔离。工具进程只能访问全部有效授权工作区、必要的只读工具和专用临时目录，会话的执行目录必须属于其选择的工作区。隔离须覆盖网页 API、内置文件工具、Shell 及子进程和软链接；仅设置工作目录或文件权限不足以建立隔离。
-- 打开、续聊和审批时须校验会话所属项目及当前授权。新增授权、撤权或发现授权失效时关闭旧连接、作废旧审批并停止旧实例及子进程，确认退出后才以新授权集合启动。Kimi Web 原生工作区切换不重启服务。重连和重启不得自动重放未完成命令。
-- 账号、设置和会话放在应用私有数据目录，缓存独立存放。解绑、切换、升级和卸载始终保护项目原目录及 `.git`。私有数据迁移前先创建可恢复快照，失败则中止升级。卸载默认保留私有数据，明确选择删除时才清理，且始终排除用户项目。
-
-## QwenPaw 复用边界
-
-- `supervisor/src/gateway_socket.rs` 复用 QwenPaw 的私有 Socket 权限、活动实例检查、stale 替换核验和同 inode 清理。
-- `supervisor/src/static_files.rs` 复用 QwenPaw 的 `openat + O_NOFOLLOW` 逐层静态文件打开；Kimi 管理页和原生 Web 共用这条路径，禁止 symlink、目录穿越和超大资源。
-- `supervisor/src/process.rs` 复用 QwenPaw 的启动时刻及可执行文件身份匹配。Kimi 运行时会调整进程组，停止时记录已核验根进程及已发现后代的 PID 与启动时间，根进程退出后仍按这些身份回收，不依赖组 ID 或重新托管后的父子关系。
-- 复用文件以文件头记录来源和修改。不要移植 QwenPaw 的 PyPI/venv、Cookie 登录或压缩 JS 字符串替换；Kimi 继续使用自己的协议补丁和沙箱。
-
-## 生产策略与剩余验收
-
-- 新建会话必须选择授权列表中的工作区；后台核对该 `workspace_id` 与所有路径一致，强制写入所选项目的 `environment_id = "fnos"`、`environment_cwd`，新会话未提供审批字段时使用默认手动模式。已有会话接受 `manual/auto/yolo` 并保留未提供字段时的当前模式，拒绝其他值、未授权目录、冲突选择及 `local` 环境。修改这些约束时必须同时做正反向验收。
-- 列表、读取、续聊、审批、批量操作和 WebSocket 订阅/事件均核对会话环境；旧 `local` 会话被拒绝。各授权工作区可独立信任，未授权工作区被拒绝。原生工作区新增和维护只允许已有授权范围内的真实路径；任意新 NAS 根目录仍须先取得 fnOS 授权。
-- 原生 `/config` 按字段和值白名单开放默认模型、审批模式、计划模式、思考/辅助模型、遥测与反馈偏好、自动标题及明确的 Tower/Beta/实验开关；2.8 扁平和 2.9 `cli/desktop` 嵌套结构均须校验。hooks、权限规则、通用 providers/models、`raw`、未知实验 profile 和越权 `extra_skill_dirs` 继续拒绝。`ui-preferences` 仅开放 GET、PATCH 和专用 import。
-- providers 开放原生新增、读取、编辑、删除和模型刷新等专用接口；控制台仅经 `/api/providers`、`/api/providers/{id}`、`/api/models` 和受控 `/api/providers:discover` 使用这些能力。模型发现由 supervisor 按协议向后端供应商发请求，禁止重定向并限制超时和响应大小，已存密钥只在后端使用；供应商详情响应必须移除 API Key。
-- 全局搜索由受管 Web 进程通过 `KIMI_CODE_GLOBAL_SEARCH=1` 启用，结果逐条按会话归属过滤，上游非零业务响应原样透传。SSH hosts、Remote Control 和反馈使用专用接口，Remote Control 默认保持关闭，反馈上传前校验会话归属；带 `host_id` 的远程会话仍不得混入本地授权会话。
-- MCP stdio 配置必须持久包装为 sandbox 命令并限定授权 cwd，HTTP/SSE 不包装。plugins 开放官方市场预览、安装、启停和卸载；安装必须包含 `marketplace_id`，可核对版本和 SHA-256。自定义插件仅允许授权项目内真实路径或无内嵌凭证的 HTTPS。capabilities 开放受控安装和 `:request-permissions`。
-- 文件管理只开放授权项目内路径及 Kimi home 的全局 `AGENTS.md`，新文件和目录校验真实父目录，拒绝外部路径与 `allow_external_symlinks=true`。原生附件仅在存在有效授权工作区时开放 `POST /api/v1/files` 和 `GET/DELETE /api/v1/files/{id}`；NAS 文件还必须经插件专用接口按命中的授权工作区、普通文件、无软链接和 16 MiB 上限读取。
-- 带 `:fork`/`:compact`/`:undo`/`:delete` 等后缀的请求必须按动作前的会话 ID 校验项目归属。仅 `runtime=node` 且 `adaptation=fnos-worktree-v1` 的条目开放 Worktree：创建与迁移必须保持 `fnos`，原生路径须位于本实例私有 worktrees 根并与环境 cwd 一致；目录缺失仅对原生已记录路径放行，用于回到项目或重建。native/未适配条目继续拒绝，不得退化为 local。提醒可迁移并重新投递，真实回合、提交、通知和重置状态仍阻断迁移。
-- 包账号须在实际 fnOS 上验证 namespace、共享目录授权、撤权停止、进程组清理、真实聊天和允许/拒绝审批。候选模式只用于这些验收；未签名候选是当前交付形态，发布不以取得签名为前提或验收条件，也不得把候选包称为正式首版。
-
-## 子代理与安全审查协作
-
-- 子代理返回 `[object Object]` 等无信息错误时，先查会话的 `wire.jsonl` 和 `logs/kimi-code.log`，不得直接判断为配额、框架故障或账号封禁。
-- 上游返回 `451 cyber_policy` 时立即停止当前安全相关调用，不并行重试、不更换代理重复提交。出现 `403 cyber_policy_session_blocked` 时停止该会话内的重试，待用户确认解除后使用新会话或重新发起必要任务。
-- 安全审查任务必须准确说明这是本项目自有代码、授权范围内的防御性测试，目标是限制凭证、目录和进程访问。保持内容真实，不为绕过审查而伪装或改写请求。
-- 本项目 AgentSwarm 同时运行上限为 **2**。启动 Kimi Code 前设置 `export KIMI_CODE_AGENT_SWARM_MAX_CONCURRENCY=2`；该变量由官方环境变量文档定义，不要写成无效的 `config.toml` 字段。运行中的进程需在下次启动后应用，并在任务中主动保持同样上限。
-- 首个风控或鉴权信号出现后先查明根因，避免所有子代理重复触发同一策略。
-- 记录故障时只保留错误码、时间和请求类型，不记录 API Key、完整请求内容、IP 或其他账号敏感信息。
-
-## 验证要求
-
-- 以[设计方案](./KimiCode-for-fnOS-设计方案.md)为实现依据。每次变更后运行上述构建和审计，并用真实 API 或浏览器调用验证实际场景，不只检查模块能否导入。
-- 在 x86 fnOS 真机上使用包账号、一个测试管理员和两个测试项目验收，记录 fnOS 与 Kimi 版本。检查设备码登录及重启后的登录与会话、页面刷新、流式回复、允许与拒绝审批、项目读写和 Git、跨项目及凭证访问拦截、撤权和切换后的进程清理。
-- 发布前从应用中心安装候选 FPK，在桌面浏览器和飞牛手机端走通主要流程。验证端口冲突不会连错实例、断线重连不重复执行、日志导出脱敏、升级失败恢复和两种卸载均保护项目文件。
-- 当前普通 Linux 验证不能替代 fnOS 网关身份、共享授权、真实聊天审批、系统隔离和应用中心安装验收。
+- 安装失败先取真实任务/status 响应与 fnOS 错误码，HTTP 200 和通用提示不是根因；不要拿另一台机器或 QwenPaw 的成功推断当前包。见[早期安装诊断](./KimiCode-for-fnOS-设计方案.md#早期安装诊断)。
+- 子代理仅在获授权时使用，并发最多 2；启用 swarm 前设置 `KIMI_CODE_AGENT_SWARM_MAX_CONCURRENCY=2`，不写成 config.toml 字段，运行中的进程下次启动才生效。
+- `[object Object]` 等无信息错误先查会话 `wire.jsonl`、`logs/kimi-code.log`，不猜配额或封禁。首个风控/鉴权信号先查根因；`451 cyber_policy` 立即停止相关调用，不并行重试或换代理；`403 cyber_policy_session_blocked` 停止会话重试，待用户确认解除后再新建会话或重发必要任务。
+- 安全审查准确说明自有代码与授权范围，不为绕过审查伪装请求。故障记录只保留错误码、时间、请求类型，不保存密钥、Cookie、完整请求、IP 或账号敏感信息。
