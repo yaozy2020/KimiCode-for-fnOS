@@ -21,6 +21,7 @@ pub enum Transform {
     Workspaces,
     Providers,
     Search,
+    Worktrees,
 }
 
 pub async fn prepare(
@@ -60,6 +61,18 @@ pub async fn prepare(
         let projects = app.projects().await?;
         require_session(upstream, &projects, id).await?;
         return existing_session_request(request, &method, path).await;
+    }
+    if path == "/api/v1/worktrees" {
+        return match method {
+            Method::GET => Ok((request, Transform::Worktrees)),
+            _ => Err(denied()),
+        };
+    }
+    if matches!(
+        path,
+        "/api/v1/worktrees:inspect" | "/api/v1/worktrees:lookup" | "/api/v1/worktrees:remove"
+    ) {
+        return worktree_inventory_request(app, upstream, request, &method, path).await;
     }
     if path == "/api/v1/workspaces" {
         return match method {
@@ -393,13 +406,23 @@ async fn existing_session_request(
         return Ok((request, Transform::None));
     }
     let object = value.as_object().cloned().ok_or_else(denied)?;
-    if path.contains("/worktree:") {
-        return Err(denied());
+    if let Some((_, action)) = path.split_once("/worktree:") {
+        let valid = match action {
+            "retry" => object.keys().all(|key| {
+                matches!(key.as_str(), "include_local_changes" | "use_remote")
+                    && object.get(key).is_some_and(Value::is_boolean)
+            }),
+            "cancel" | "use_local" | "recreate" => object.is_empty(),
+            _ => false,
+        };
+        if !valid {
+            return Err(denied());
+        }
     }
     if path.ends_with(":delete")
         && ["remove_worktree", "delete_branch"]
             .into_iter()
-            .any(|key| object.get(key).is_some_and(|value| value != &json!(false)))
+            .any(|key| object.get(key).is_some_and(|value| !value.is_boolean()))
     {
         return Err(denied());
     }
@@ -466,6 +489,88 @@ async fn marketplace_plugin(app: &App, request: Request) -> Result<(Request, Tra
     Ok((request, Transform::None))
 }
 
+async fn worktree_inventory_request(
+    app: &App,
+    upstream: &Upstream,
+    request: Request,
+    method: &Method,
+    path: &str,
+) -> Result<(Request, Transform), ApiError> {
+    if method != Method::POST {
+        return Err(denied());
+    }
+    let (value, request) = json_body(request).await?;
+    let object = value.as_object().ok_or_else(denied)?;
+    let remove = path == "/api/v1/worktrees:remove";
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "path" | "paths" | "delete_branch" | "batch_count"
+        ) {
+            return Err(denied());
+        }
+    }
+    if object
+        .get("delete_branch")
+        .is_some_and(|value| !value.is_boolean())
+        || object
+            .get("batch_count")
+            .and_then(Value::as_u64)
+            .is_none_or(|count| count == 0 || count > 100)
+            && object.contains_key("batch_count")
+    {
+        return Err(denied());
+    }
+    let mut paths = Vec::new();
+    if let Some(value) = object.get("path") {
+        paths.push(value.as_str().ok_or_else(denied)?);
+    }
+    if let Some(value) = object.get("paths") {
+        for value in value.as_array().ok_or_else(denied)? {
+            paths.push(value.as_str().ok_or_else(denied)?);
+        }
+    }
+    if paths.is_empty() || paths.len() > 100 {
+        return Err(denied());
+    }
+    for raw in paths {
+        let allowed = if remove {
+            managed_worktree_path(upstream, raw)
+        } else {
+            managed_worktree_path(upstream, raw) || scoped_path(app, &json!(raw)).await
+        };
+        if !allowed {
+            return Err(denied());
+        }
+    }
+    Ok((request, Transform::None))
+}
+
+fn valid_worktree_setup(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "source_branch" | "include_local_changes" | "use_remote"
+        )
+    }) || object
+        .get("source_branch")
+        .and_then(Value::as_str)
+        .is_none_or(|branch| {
+            branch.is_empty()
+                || branch.len() > 200
+                || branch.bytes().any(|byte| byte.is_ascii_control())
+        })
+    {
+        return false;
+    }
+    ["include_local_changes", "use_remote"]
+        .into_iter()
+        .all(|key| object.get(key).is_none_or(Value::is_boolean))
+}
+
 async fn create_session(
     app: &App,
     upstream: &Upstream,
@@ -474,7 +579,13 @@ async fn create_session(
     let projects = app.projects().await?;
     let (value, request) = json_body(request).await?;
     let mut object = value.as_object().cloned().ok_or_else(denied)?;
-    if object.contains_key("worktree") {
+    if object
+        .get("worktree")
+        .is_some_and(|value| !valid_worktree_setup(value))
+    {
+        return Err(denied());
+    }
+    if object.contains_key("worktree") && upstream.worktree_root.is_none() {
         return Err(denied());
     }
     let mut selected: Option<&Project> = None;
@@ -931,6 +1042,45 @@ async fn require_session(
     }
 }
 
+fn managed_worktree_target(upstream: &Upstream, raw: &str, allow_missing: bool) -> bool {
+    let Some(root) = upstream.worktree_root.as_deref() else {
+        return false;
+    };
+    let path = Path::new(raw);
+    if !path.is_absolute()
+        || path == root
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let path = match std::fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(_) if allow_missing => {
+            let Some(parent) = path.parent() else {
+                return false;
+            };
+            let Some(name) = path.file_name() else {
+                return false;
+            };
+            let Ok(parent) = std::fs::canonicalize(parent) else {
+                return false;
+            };
+            parent.join(name)
+        }
+        Err(_) => return false,
+    };
+    match std::fs::canonicalize(root) {
+        Ok(root) => path != root && path.starts_with(root),
+        Err(_) => false,
+    }
+}
+
+fn managed_worktree_path(upstream: &Upstream, raw: &str) -> bool {
+    managed_worktree_target(upstream, raw, false)
+}
+
 async fn session_allowed(upstream: &Upstream, projects: &[Project], id: &str) -> bool {
     if id.is_empty() || id.len() > 200 || id.bytes().any(|byte| byte.is_ascii_control()) {
         return false;
@@ -957,12 +1107,6 @@ async fn session_allowed(upstream: &Upstream, projects: &[Project], id: &str) ->
         .get("data")
         .and_then(|data| data.get("cwd"))
         .and_then(Value::as_str);
-    let Some(project) = projects
-        .iter()
-        .find(|project| cwd.is_some_and(|cwd| project.path.to_str() == Some(cwd)))
-    else {
-        return false;
-    };
     let detail = format!(
         "/api/v1/sessions/{}",
         utf8_percent_encode(id, NON_ALPHANUMERIC)
@@ -970,13 +1114,30 @@ async fn session_allowed(upstream: &Upstream, projects: &[Project], id: &str) ->
     let Ok(session) = upstream.get_json(&detail).await else {
         return false;
     };
-    let owned = session.get("code") == Some(&json!(0))
-        && session.get("data").is_some_and(|data| {
-            data.get("workspace_root")
-                .or_else(|| data.get("cwd"))
-                .and_then(Value::as_str)
-                == project.path.to_str()
-        });
+    let Some(data) = session
+        .get("data")
+        .filter(|_| session.get("code") == Some(&json!(0)))
+    else {
+        return false;
+    };
+    let workspace = data
+        .get("workspace_root")
+        .or_else(|| data.get("cwd"))
+        .and_then(Value::as_str);
+    let worktree = data
+        .get("worktree")
+        .and_then(|worktree| worktree.get("path"))
+        .and_then(Value::as_str);
+    let Some(project) = projects
+        .iter()
+        .find(|project| workspace == project.path.to_str())
+    else {
+        return false;
+    };
+    let owned = cwd.is_some_and(|cwd| {
+        project.path.to_str() == Some(cwd)
+            || (worktree == Some(cwd) && managed_worktree_target(upstream, cwd, true))
+    });
     if owned {
         upstream.sessions.lock().await.insert(id.into());
     }
@@ -1020,6 +1181,33 @@ pub async fn filter(
                 }
             }
             value["data"]["items"] = Value::Array(allowed);
+            Ok(serde_json::to_vec(&value).map_err(|_| denied())?.into())
+        }
+        Transform::Worktrees => {
+            let projects = app.projects().await?;
+            let mut value: Value = serde_json::from_slice(&body).map_err(|_| denied())?;
+            let data = value
+                .get_mut("data")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(denied)?;
+            let items = data
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(denied)?;
+            let items = items
+                .into_iter()
+                .filter(|item| {
+                    item.get("repo_root")
+                        .and_then(Value::as_str)
+                        .is_some_and(|root| {
+                            projects
+                                .iter()
+                                .any(|project| project.path.to_str() == Some(root))
+                        })
+                })
+                .collect::<Vec<_>>();
+            data.insert("items".into(), Value::Array(items));
             Ok(serde_json::to_vec(&value).map_err(|_| denied())?.into())
         }
         Transform::Providers => {
@@ -1394,30 +1582,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_2_9_worktree_and_session_path_writes_stay_denied() {
-        let (root, app, upstream) = isolated_app().await;
+    async fn native_worktree_requests_validate_setup_and_session_paths() {
+        let (root, app, mut upstream) = isolated_app().await;
+        upstream.worktree_root = Some(root.path().join("worktrees"));
         let project = root.path().join("project");
         let create = json!({
             "metadata": {"cwd": project.to_str().unwrap()},
-            "worktree": {"mode": "isolated"}
+            "worktree": {"source_branch": "main", "include_local_changes": false}
         });
-        assert!(
-            prepare_json(&app, &upstream, "/api/v1/sessions", create)
-                .await
-                .is_err()
-        );
+        prepare_json(&app, &upstream, "/api/v1/sessions", create)
+            .await
+            .unwrap_or_else(|_| panic!("授权项目的合法 worktree 创建应可用"));
         for (path, body) in [
+            (
+                "/api/v1/sessions",
+                json!({"metadata": {"cwd": project}, "worktree": {"mode": "isolated"}}),
+            ),
             (
                 "/api/v1/sessions/session-id/worktree:retry",
                 json!({"mode": "isolated"}),
-            ),
-            (
-                "/api/v1/sessions/session-id:delete",
-                json!({"remove_worktree": true}),
-            ),
-            (
-                "/api/v1/sessions/session-id:delete",
-                json!({"delete_branch": true}),
             ),
             (
                 "/api/v1/sessions/session-id/profile",
@@ -1428,17 +1611,64 @@ mod tests {
                 prepare_json(&app, &upstream, path, body.clone())
                     .await
                     .is_err(),
-                "会话目录和 worktree 写操作应被拒绝：{path} {body}"
+                "未知 worktree 字段和目录越权应被拒绝：{path} {body}"
             );
         }
-        prepare_json(
-            &app,
+        for (path, body) in [
+            (
+                "/api/v1/sessions/session-id/worktree:retry",
+                json!({"use_remote": false}),
+            ),
+            ("/api/v1/sessions/session-id/worktree:recreate", json!({})),
+            (
+                "/api/v1/sessions/session-id:delete",
+                json!({"remove_worktree": true, "delete_branch": true}),
+            ),
+        ] {
+            prepare_json(&app, &upstream, path, body)
+                .await
+                .unwrap_or_else(|_| panic!("授权会话的 worktree 生命周期应可用：{path}"));
+        }
+        upstream.worktree_root = None;
+        assert!(
+            prepare_json(
+                &app,
+                &upstream,
+                "/api/v1/sessions",
+                json!({"workspace_root": project, "worktree": {"source_branch": "main"}}),
+            )
+            .await
+            .is_err(),
+            "native 或未适配引擎不能进入 local worktree"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_worktree_paths_require_the_private_root() {
+        let (root, _app, mut upstream) = isolated_app().await;
+        let worktrees = root.path().join("private-worktrees");
+        let worktree = worktrees.join("repo").join("checkout");
+        fs::create_dir_all(&worktree).unwrap();
+        let outside = root.path().join("project");
+        upstream.worktree_root = Some(worktrees.clone());
+        assert!(managed_worktree_path(&upstream, worktree.to_str().unwrap()));
+        assert!(!managed_worktree_path(
             &upstream,
-            "/api/v1/sessions/session-id:delete",
-            json!({"remove_worktree": false, "delete_branch": false}),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("仅删除会话记录不应被 worktree 防护误伤"));
+            worktrees.to_str().unwrap()
+        ));
+        assert!(!managed_worktree_path(&upstream, outside.to_str().unwrap()));
+        let missing = worktrees.join("repo").join("missing");
+        assert!(!managed_worktree_path(&upstream, missing.to_str().unwrap()));
+        assert!(managed_worktree_target(
+            &upstream,
+            missing.to_str().unwrap(),
+            true
+        ));
+        upstream.worktree_root = None;
+        assert!(!managed_worktree_path(
+            &upstream,
+            worktree.to_str().unwrap()
+        ));
     }
 
     #[tokio::test]

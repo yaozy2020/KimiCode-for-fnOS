@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import selectors
+import shutil
 import socket
 import subprocess
 import tarfile
@@ -301,6 +302,11 @@ def server(root, target):
 # There is no offline package path.
 def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=False):
     project=root/'project';project.mkdir();(project/'sentinel').write_text('untouched');(project/'native.txt').write_text('native picker')
+    subprocess.run(['git','init','-b','main',str(project)],check=True,capture_output=True)
+    subprocess.run(['git','-C',str(project),'config','user.name','Candidate'],check=True)
+    subprocess.run(['git','-C',str(project),'config','user.email','candidate@example.test'],check=True)
+    subprocess.run(['git','-C',str(project),'add','sentinel','native.txt'],check=True)
+    subprocess.run(['git','-C',str(project),'commit','-m','initial'],check=True,capture_output=True)
     second=root/'project-two';second.mkdir();(second/'sentinel-two').write_text('second workspace')
     projects=[project,second]
     (root/'outside.txt').write_text('outside')
@@ -686,6 +692,58 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             request(api+'/fs:content?path=%2Foutside%2Fsecret',raw=True,expected=403)
             print('Native search, workspace CRUD, capabilities, SSH, sandboxed MCP, remote-control default-off and scoped global AGENTS.md passed.',flush=True)
 
+        def worktree_roundtrip(api, ids):
+            def create():
+                created=request(api+'/sessions',{'workspace_id':ids[str(project)],'metadata':{'cwd':str(project)},
+                    'worktree':{'source_branch':'main','include_local_changes':False}})
+                assert created['code']==0,created
+                return created['data']['id']
+
+            def ready(sid):
+                deadline=time.monotonic()+30
+                detail=None
+                while time.monotonic()<deadline:
+                    detail=request(api+'/sessions/'+sid)['data']
+                    state=detail.get('worktree',{}).get('setup',{}).get('status')
+                    if state=='ready':
+                        assert detail['environment_id']=='fnos' and detail['workspace_root']==str(project),detail
+                        assert detail['environment_cwd']==detail['worktree']['path'],detail
+                        return detail
+                    assert state not in ('failed','stopped'),detail
+                    time.sleep(.1)
+                raise AssertionError(f'worktree setup did not become ready: {detail}')
+
+            sid=create();detail=ready(sid);worktree=Path(detail['worktree']['path'])
+            assert worktree!=project and worktree.is_dir(),worktree
+            (worktree/'worktree-probe.txt').write_text('worktree-body')
+            reader=subprocess.run([root/'cmd/kimi-code-sandbox','--project',project,'--project',private/'kimi'/'worktrees',
+                '--','/bin/sh','-c','test "$(cat "$1")" = worktree-body','probe',worktree/'worktree-probe.txt'],
+                env={'PATH':'/usr/bin:/bin','KIMI_CODE_CACHE_DIR':str(cache)},capture_output=True,text=True,timeout=20)
+            assert reader.returncode==0,reader.stderr
+            listed=request(api+'/worktrees')
+            assert any(item.get('path')==str(worktree) for item in listed['data']['items']),listed
+            assert request(api+'/worktrees:inspect',{'paths':[str(worktree)]})['code']==0
+            request(api+'/worktrees:remove',{'path':str(root/'outside')},expected=403)
+            missing=worktree.with_name(worktree.name+'.missing');worktree.rename(missing)
+            local=request(api+f'/sessions/{sid}/worktree:use_local',{})
+            assert local['code']==0 and local['data']['environment_id']=='fnos',local
+            assert local['data']['environment_cwd']==str(project) and local['data']['worktree']['setup']['status']=='local',local
+            shutil.rmtree(missing)
+            request(api+f'/sessions/{sid}:delete',{})
+
+            sid=create();detail=ready(sid);worktree=Path(detail['worktree']['path'])
+            missing=worktree.with_name(worktree.name+'.missing');worktree.rename(missing)
+            recreated=request(api+f'/sessions/{sid}/worktree:recreate',{})
+            assert recreated['code']==0,recreated
+            detail=ready(sid);recreated_path=Path(detail['worktree']['path'])
+            assert recreated_path==worktree and (recreated_path/'sentinel').read_text()=='untouched'
+            removed=request(api+f'/sessions/{sid}:delete',{'remove_worktree':True,'delete_branch':True})
+            assert removed['code']==0 and not recreated_path.exists(),removed
+            shutil.rmtree(missing)
+            request(api+'/sessions',{'workspace_id':ids[str(project)],'worktree':{'mode':'isolated'}},expected=403)
+            request(api+'/sessions',{'workspace_root':str(root/'outside'),'worktree':{'source_branch':'main'}},expected=403)
+            print('Native Worktree create/read/list, missing-directory local fallback, recreate and branch cleanup passed with fnos bindings.',flush=True)
+
         def a2a_ui(api,base,use_existing_key=False):
             with sync_playwright() as tool:
                 browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
@@ -1053,9 +1111,6 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
         assert deleted['code']==0,deleted
         compacted=request(api+f'/sessions/{sessions[0]}:compact',{})
         assert compacted['code'] in (0,40910),compacted
-        request(api+'/sessions',{'metadata':{'cwd':str(project)},'worktree':{'mode':'isolated'}},expected=403)
-        request(api+f'/sessions/{sessions[0]}/worktree:retry',{'mode':'isolated'},expected=403)
-        request(api+f'/sessions/{sessions[0]}:delete',{'remove_worktree':True},expected=403)
         request(api+f'/sessions/{sessions[0]}/profile',{'metadata':{'cwd':str(second)}},expected=403)
         initial=request(api+f'/sessions/{sessions[0]}/profile',{})
         assert initial['data']['agent']['permission_mode']=='manual',initial
@@ -1080,6 +1135,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
         request(api+'/sessions',{'agent_config':{'permission_mode':'manual'}},expected=403)
         assert (project/'sentinel').read_text()=='untouched'
         native_management_roundtrip(api,sessions,ids)
+        worktree_roundtrip(api,ids)
         if a2a_use_existing_key:request('/api/providers/a2a-probe-provider',method='DELETE',expected=204)
         request('/api/service/stop',{},expected=204)
         pagination_boundary()

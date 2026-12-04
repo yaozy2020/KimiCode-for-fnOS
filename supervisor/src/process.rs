@@ -215,6 +215,7 @@ fn stat(pid: i32) -> Option<ProcessStat> {
 pub struct Upstream {
     pub instance: String,
     pub workspace_root: Option<PathBuf>,
+    pub worktree_root: Option<PathBuf>,
     pub addr: SocketAddr,
     pub host: String,
     pub ws_path: String,
@@ -237,6 +238,7 @@ impl Upstream {
         Self {
             instance: "test-instance".into(),
             workspace_root: None,
+            worktree_root: None,
             addr,
             host: addr.to_string(),
             ws_path: "/api/v1/ws".into(),
@@ -304,6 +306,7 @@ impl Upstream {
                     .as_nanos()
             ),
             workspace_root: None,
+            worktree_root: None,
             addr,
             host: addr.to_string(),
             ws_path: ws.path().into(),
@@ -563,6 +566,12 @@ fn configure_environment(config: &Config, projects: &[PathBuf]) -> io::Result<()
         args.push("--project");
         args.push(*project);
     }
+    let worktrees = crate::storage::private_dir(&config.kimi_home.join("worktrees"))?;
+    let worktrees = worktrees
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "worktree path is not UTF-8"))?;
+    args.push("--project");
+    args.push(worktrees);
     for argument in ["--", executor, "exec-server", "--listen", "stdio"] {
         args.push(argument);
     }
@@ -587,6 +596,7 @@ pub async fn spawn_web(
     cwd: &Path,
     projects: &[PathBuf],
     version: &str,
+    worktrees_supported: bool,
 ) -> Result<(Group, Upstream), (&'static str, Option<Box<Group>>)> {
     configure_environment(config, projects).map_err(|_| ("无法配置项目隔离环境", None))?;
     let mut command = config.command().map_err(|_| ("尚未安装 Kimi 引擎", None))?;
@@ -612,6 +622,7 @@ pub async fn spawn_web(
         let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
     });
     upstream.workspace_root = config.workspace_root.clone();
+    upstream.worktree_root = worktrees_supported.then(|| config.kimi_home.join("worktrees"));
     if !upstream.health(Some(version)).await {
         return Err(("Kimi 实例身份、版本或健康检查失败", Some(Box::new(group))));
     }
