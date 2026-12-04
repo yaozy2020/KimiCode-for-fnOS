@@ -46,6 +46,8 @@ pub struct Saved {
     pub project: Option<Project>,
     #[serde(default)]
     pub projects: Vec<Project>,
+    #[serde(default)]
+    pub workspace_password: Option<String>,
 }
 
 pub struct Store {

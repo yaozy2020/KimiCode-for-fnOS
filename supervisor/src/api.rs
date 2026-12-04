@@ -24,6 +24,7 @@ use crate::{
     process::{self, Group, Upstream},
     proxy, static_files,
     storage::{self, Account, Project, Saved, Store},
+    workspace_auth,
 };
 
 const MOUNT: &str = "/app/kimicode";
@@ -304,6 +305,27 @@ impl App {
         upstream.ok_or_else(|| unavailable("Kimi 服务未运行或项目授权已失效"))
     }
 
+    pub async fn authorize_workspace(
+        &self,
+        headers: &HeaderMap,
+        authenticate: bool,
+    ) -> Result<(), ApiError> {
+        let state = self.state.lock().await;
+        if authenticate && let Some(expected) = state.saved.workspace_password.as_deref() {
+            let presented = unique(headers, "authorization")
+                .ok()
+                .flatten()
+                .and_then(|value| value.strip_prefix("Bearer "));
+            if !presented.is_some_and(|actual| workspace_auth::matches(expected, actual)) {
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "工作台访问密码缺失或错误",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn ensure_active(&self) -> Result<(), ApiError> {
         let state = self.state.lock().await;
         if state.shutdown {
@@ -402,6 +424,7 @@ pub fn router(app: App) -> Router {
         .route("/models", any(proxy::manage))
         .route("/auth/device", get(device_status).post(device_start))
         .route("/project", post(project).delete(remove_project))
+        .route("/workspace-auth", post(workspace_auth_change))
         .route("/service/start", post(start))
         .route("/service/stop", post(stop))
         .route("/logs", get(logs))
@@ -626,6 +649,7 @@ async fn status(
         "error": service.error(),
         "workspace_available": workspace_available,
         "workspace_message": workspace_message,
+        "workspace_password_configured": saved.workspace_password.is_some(),
     }))
     .into_response();
     if let Ok(value) = HeaderValue::from_str(&caller.username) {
@@ -847,17 +871,22 @@ async fn select_engine(
                 let cwd = path.clone();
                 (vec![path], cwd)
             };
-            let (group, upstream) =
-                match process::spawn_web(&candidate, &cwd, &project_path, &next.release.version)
-                    .await
-                {
-                    Ok(instance) => instance,
-                    Err((message, group)) => {
-                        app.state.lock().await.group = group.map(|g| *g);
-                        app.stop(None).await?;
-                        return Err(unavailable(message));
-                    }
-                };
+            let (group, upstream) = match process::spawn_web(
+                &candidate,
+                &cwd,
+                &project_path,
+                &next.release.version,
+                None,
+            )
+            .await
+            {
+                Ok(instance) => instance,
+                Err((message, group)) => {
+                    app.state.lock().await.group = group.map(|g| *g);
+                    app.stop(None).await?;
+                    return Err(unavailable(message));
+                }
+            };
             let websocket_ok = proxy::probe_websocket(&upstream).await;
             upstream.closed.cancel();
             app.state.lock().await.group = Some(group);
@@ -991,6 +1020,61 @@ async fn remove_project(
     .map_err(|_| unavailable("工作区移除未完成"))?
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum WorkspaceAuthChange {
+    Set { password: String },
+    Generate,
+    Clear,
+}
+
+async fn workspace_auth_change(
+    State(app): State<App>,
+    Extension(caller): Extension<Account>,
+    Json(change): Json<WorkspaceAuthChange>,
+) -> Result<Response, ApiError> {
+    let _operation = app.operation.lock().await;
+    let mut state = app.state.lock().await;
+    require_active(&state, &caller)?;
+    if !matches!(state.service, Service::Stopped) || state.group.is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "请先停止 Kimi 服务，再修改工作台访问密码",
+        ));
+    }
+    let generated = match &change {
+        WorkspaceAuthChange::Set { password } => {
+            workspace_auth::validate(password)
+                .map_err(|message| ApiError::new(StatusCode::BAD_REQUEST, message))?;
+            None
+        }
+        WorkspaceAuthChange::Generate => Some(
+            workspace_auth::generate().map_err(|_| unavailable("无法安全生成工作台访问密码"))?,
+        ),
+        WorkspaceAuthChange::Clear => None,
+    };
+    let mut saved = state.saved.clone();
+    saved.workspace_password = match change {
+        WorkspaceAuthChange::Set { password } => Some(password),
+        WorkspaceAuthChange::Generate => generated.clone(),
+        WorkspaceAuthChange::Clear => None,
+    };
+    let configured = saved.workspace_password.is_some();
+    save(&app, &mut state, saved)?;
+    state.log(if generated.is_some() {
+        "已生成新的工作台访问密码"
+    } else if configured {
+        "工作台访问密码已更新"
+    } else {
+        "工作台访问密码已移除"
+    });
+    if let Some(password) = generated {
+        Ok(Json(json!({ "password": password })).into_response())
+    } else {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    }
+}
+
 fn save(app: &App, state: &mut Runtime, saved: Saved) -> Result<(), ApiError> {
     app.store
         .write(&saved)
@@ -1005,7 +1089,7 @@ async fn start(
 ) -> Result<StatusCode, ApiError> {
     // Serialize starts, stops, project switches and the process health monitor.
     let operation = app.operation.clone().lock_owned().await;
-    let projects = {
+    let (projects, password) = {
         let state = app.state.lock().await;
         require_active(&state, &caller)?;
         if state.engine.is_none() {
@@ -1031,7 +1115,7 @@ async fn start(
         if projects.is_empty() {
             return Err(ApiError::new(StatusCode::CONFLICT, "请先授权工作区目录"));
         }
-        projects
+        (projects, state.saved.workspace_password.clone())
     };
     let no_project = ApiError::new(StatusCode::FORBIDDEN, "工作区未获授权或目录不可写");
     if !app.valid_projects(&projects).await {
@@ -1064,6 +1148,7 @@ async fn start(
             &cwd,
             &project_paths,
             &engine.release.version,
+            password.as_deref(),
         )
         .await;
         drop(directories);

@@ -211,6 +211,45 @@ fn stat(pid: i32) -> Option<ProcessStat> {
     })
 }
 
+fn parse_boot(line: &str) -> Option<(String, String, String)> {
+    #[derive(Deserialize)]
+    struct Boot {
+        origin: String,
+        ws_url: String,
+        token: String,
+    }
+    if let Ok(boot) = serde_json::from_str::<Boot>(line) {
+        return Some((boot.origin, boot.ws_url, boot.token));
+    }
+    let value = line.strip_prefix("Kimi server: ").or_else(|| {
+        line.trim_start()
+            .strip_prefix("Local:")
+            .map(str::trim_start)
+    })?;
+    let url = Url::parse(value).ok()?;
+    if url.scheme() != "http"
+        || url.path() != "/"
+        || url.query().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(
+            url.host(),
+            Some(Host::Ipv4(ip)) if ip == std::net::Ipv4Addr::LOCALHOST
+        ) && !matches!(
+            url.host(),
+            Some(Host::Ipv6(ip)) if ip == std::net::Ipv6Addr::LOCALHOST
+        )
+    {
+        return None;
+    }
+    let token = url.fragment()?.strip_prefix("token=")?.to_owned();
+    let mut ws = url.clone();
+    ws.set_scheme("ws").ok()?;
+    ws.set_path("/api/v1/ws");
+    ws.set_fragment(None);
+    Some((url.origin().ascii_serialization(), ws.into(), token))
+}
+
 #[derive(Clone)]
 pub struct Upstream {
     pub instance: String,
@@ -250,14 +289,8 @@ impl Upstream {
     }
 
     fn read_boot(line: &str, group: &Group) -> Option<Self> {
-        #[derive(Deserialize)]
-        struct Boot {
-            origin: String,
-            ws_url: String,
-            token: String,
-        }
-        let boot: Boot = serde_json::from_str(line).ok()?;
-        let origin = parse_origin(&boot.origin)?;
+        let (boot_origin, boot_ws, token) = parse_boot(line)?;
+        let origin = parse_origin(&boot_origin)?;
         if origin.scheme() != "http" {
             return None;
         }
@@ -270,7 +303,7 @@ impl Upstream {
         if addr.port() == 0 {
             return None;
         }
-        let ws = Url::parse(&boot.ws_url).ok()?;
+        let ws = Url::parse(&boot_ws).ok()?;
         if ws.scheme() != "ws"
             || ws.host() != origin.host()
             || ws.port_or_known_default() != Some(addr.port())
@@ -282,15 +315,14 @@ impl Upstream {
         {
             return None;
         }
-        if !(16..=256).contains(&boot.token.len())
-            || !boot
-                .token
+        if !(16..=256).contains(&token.len())
+            || !token
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
         {
             return None;
         }
-        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", boot.token)).ok()?;
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
         bearer.set_sensitive(true);
         let executable = fs::read_link(format!("/proc/{}/exe", group.pid)).ok()?;
         Some(Self {
@@ -587,12 +619,19 @@ pub async fn spawn_web(
     cwd: &Path,
     projects: &[PathBuf],
     version: &str,
+    password: Option<&str>,
 ) -> Result<(Group, Upstream), (&'static str, Option<Box<Group>>)> {
     configure_environment(config, projects).map_err(|_| ("无法配置项目隔离环境", None))?;
     let mut command = config.command().map_err(|_| ("尚未安装 Kimi 引擎", None))?;
+    if let Some(password) = password {
+        command
+            .env("KIMI_CODE_PASSWORD", password)
+            .args(["web", "--port", "0", "--no-open"]);
+    } else {
+        command.args(["web", "--port", "0", "--json"]);
+    }
     let mut group = Group::spawn(
         command
-            .args(["web", "--port", "0", "--json"])
             .env("KIMI_CODE_GLOBAL_SEARCH", "1")
             .current_dir(cwd)
             .stdout(Stdio::piped())
@@ -600,11 +639,16 @@ pub async fn spawn_web(
     )
     .map_err(|_| ("无法启动 Kimi 进程", None))?;
     let mut stdout = BufReader::new(group.child().stdout.take().expect("piped stdout"));
-    let boot = timeout(Duration::from_secs(10), read_line(&mut stdout, 8192)).await;
-    let upstream = match boot {
-        Ok(Ok(Some(line))) => Upstream::read_boot(&line, &group),
-        _ => None,
-    };
+    let boot = timeout(Duration::from_secs(10), async {
+        loop {
+            let line = read_line(&mut stdout, 8192).await.ok()??;
+            if let Some(upstream) = Upstream::read_boot(&line, &group) {
+                return Some(upstream);
+            }
+        }
+    })
+    .await;
+    let upstream = boot.unwrap_or_default();
     let Some(mut upstream) = upstream else {
         return Err(("Kimi 未提供有效的本地启动信息", Some(Box::new(group))));
     };
@@ -682,6 +726,30 @@ pub async fn read_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_native_password_mode_boot_line() {
+        let boot = parse_boot("Kimi server: http://127.0.0.1:58627/#token=persistent-token_123")
+            .expect("native boot line");
+        assert_eq!(boot.0, "http://127.0.0.1:58627");
+        assert_eq!(boot.1, "ws://127.0.0.1:58627/api/v1/ws");
+        assert_eq!(boot.2, "persistent-token_123");
+        let banner = parse_boot("  Local:    http://127.0.0.1:58627/#token=persistent-token_123")
+            .expect("native banner boot line");
+        assert_eq!(banner, boot);
+    }
+
+    #[test]
+    fn rejects_native_boot_lines_without_a_valid_loopback_token() {
+        for line in [
+            "Kimi server: http://127.0.0.1:58627/",
+            "Kimi server: http://127.0.0.1:58627/sessions/#token=persistent-token_123",
+            "Kimi server: http://192.0.2.1:58627/#token=persistent-token_123",
+            "Kimi server: https://127.0.0.1:58627/#token=persistent-token_123",
+        ] {
+            assert!(parse_boot(line).is_none(), "{line}");
+        }
+    }
 
     struct KillOnDrop(i32);
 

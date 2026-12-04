@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  ApiError, WORKSPACE_URL, errorMessage, getDevice, getLogs, getStatus, removeProject, setProject, setService, startDevice,
+  ApiError, WORKSPACE_URL, clearWorkspacePassword, errorMessage, generateWorkspacePassword, getDevice, getLogs,
+  getStatus, removeProject, setProject, setService, setWorkspacePassword, startDevice,
   type DeviceStatus, type ServiceState, type Status,
 } from './api'
 import SectionNav from './views/SectionNav.vue'
@@ -11,7 +12,7 @@ import KimiIcon from './views/KimiIcon.vue'
 import { authorizeProject, readProjectAuthorization } from './projectPicker'
 
 type View = 'engines' | 'overview' | 'device' | 'project' | 'providers' | 'logs' | 'waiting' | 'unavailable'
-type Action = 'device' | 'project' | 'remove' | 'start' | 'stop'
+type Action = 'device' | 'project' | 'remove' | 'auth' | 'start' | 'stop'
 type EngineIntent = 'check' | 'manage'
 type NavSection = 'overview' | 'configuration' | 'providers' | 'authorization' | 'logs'
 type RequestedView = 'overview' | 'device' | 'project' | 'providers' | 'logs' | 'engines'
@@ -53,11 +54,17 @@ const removalDialog = ref<HTMLDialogElement>()
 const removalPath = ref('')
 const removalError = ref('')
 const pathInput = ref<HTMLInputElement>()
+const passwordInput = ref<HTMLInputElement>()
 const codeElement = ref<HTMLElement>()
+const passwordElement = ref<HTMLElement>()
 const projectPath = ref('')
 const confirmedPath = ref('')
 const pickedPaths = ref<string[]>([])
 const projectError = ref('')
+const workspacePassword = ref('')
+const generatedPassword = ref('')
+const showPassword = ref(false)
+const authError = ref('')
 const dialogError = ref('')
 const logs = ref<string | null>(null)
 const logsError = ref('')
@@ -87,6 +94,7 @@ const service = computed(() => status.value?.service)
 const existingWorkspace = computed(() => !!status.value?.projects.some(project => project.path === confirmedPath.value))
 const serviceChanging = computed(() => service.value === 'starting' || service.value === 'stopping')
 const canUseProject = computed(() => !!status.value?.projects.length && status.value.projects.every(project => project.authorized && project.writable))
+const canEditAuth = computed(() => !action.value && !statusError.value && service.value === 'stopped')
 const canOpen = computed(() => !action.value && !statusError.value && status.value?.workspace_available && canUseProject.value && service.value === 'running')
 const currentAdmin = computed(() => status.value?.current_user)
 const deviceCode = computed(() => device.value?.code ?? null)
@@ -236,27 +244,61 @@ async function checkLogin(): Promise<void> {
   if (view.value === 'device') await refreshDevice()
 }
 
-async function copyCode(): Promise<void> {
-  const code = deviceCode.value?.userCode
-  if (!code || expired.value) return
+async function updateWorkspaceAuth(generate: boolean): Promise<void> {
+  authError.value = ''
+  const length = Array.from(workspacePassword.value).length
+  if (!generate && (length < 8 || length > 128 || !/^[\x20-\x7E]+$/.test(workspacePassword.value))) {
+    authError.value = '访问密码须为 8 到 128 个字符，只能包含可见 ASCII 字符和空格。'
+    passwordInput.value?.focus()
+    return
+  }
+  const saved = await mutate('auth', async () => {
+    if (generate) {
+      generatedPassword.value = await generateWorkspacePassword()
+    } else {
+      await setWorkspacePassword(workspacePassword.value)
+      generatedPassword.value = ''
+    }
+  }, generate ? '已生成新密码。请复制保存，再启动服务。' : '访问密码已保存，重启服务后生效。')
+  if (saved && !generate) workspacePassword.value = ''
+}
+
+async function removeWorkspacePassword(): Promise<void> {
+  authError.value = ''
+  const removed = await mutate('auth', clearWorkspacePassword, '访问密码已移除，下次启动将使用临时内部令牌。')
+  if (removed) generatedPassword.value = ''
+}
+
+async function copySecret(value: string, element: HTMLElement | undefined, label: string): Promise<void> {
+  if (!value) return
   try {
-    await navigator.clipboard.writeText(code)
-    notice.value = '已复制用户码。'
+    await navigator.clipboard.writeText(value)
+    notice.value = `已复制${label}。`
   } catch {
     const selection = getSelection()
-    if (!selection || !codeElement.value) return
+    if (!selection || !element) return
     const range = document.createRange()
-    range.selectNodeContents(codeElement.value)
+    range.selectNodeContents(element)
     selection.removeAllRanges()
     selection.addRange(range)
     // The legacy copy command can work when fnOS is opened over plain HTTP.
     if (document.execCommand('copy')) {
       selection.removeAllRanges()
-      notice.value = '已复制用户码。'
+      notice.value = `已复制${label}。`
     } else {
-      notice.value = '已选中用户码，请使用浏览器快捷方式复制。'
+      notice.value = `已选中${label}，请使用浏览器快捷方式复制。`
     }
   }
+}
+
+async function copyCode(): Promise<void> {
+  const code = deviceCode.value?.userCode
+  if (!code || expired.value) return
+  await copySecret(code, codeElement.value, '用户码')
+}
+
+async function copyGeneratedPassword(): Promise<void> {
+  await copySecret(generatedPassword.value, passwordElement.value, '访问密码')
 }
 
 function editProject(): void {
@@ -560,6 +602,36 @@ onUnmounted(() => {
               {{ action === 'stop' ? '停止中…' : '停止服务' }}
             </button>
           </div>
+        </section>
+
+        <section class="card workspace-auth" aria-labelledby="workspace-auth-title">
+          <div class="card-title">
+            <h2 class="card-title-left" id="workspace-auth-title">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+              工作台访问密码
+            </h2>
+            <span class="status-head" :data-state="status.workspace_password_configured ? 'running' : 'stopped'">{{ status.workspace_password_configured ? '已设置' : '未设置' }}</span>
+          </div>
+          <form class="card-body" action="#overview" method="post" aria-labelledby="workspace-auth-title" @submit.prevent="updateWorkspaceAuth(false)">
+            <p class="card-note">密码用于原生工作台登录框，飞牛管理员身份校验始终保留。</p>
+            <div class="field">
+              <label class="field-label" for="workspace-password">自定义访问密码</label>
+              <input id="workspace-password" ref="passwordInput" v-model="workspacePassword" name="workspace_password" :type="showPassword ? 'text' : 'password'" required minlength="8" maxlength="128" autocomplete="new-password" autocapitalize="off" spellcheck="false" aria-describedby="workspace-password-help" :aria-invalid="authError ? 'true' : undefined" @input="authError = ''" />
+              <p id="workspace-password-help" class="card-note">8–128 个字符，仅限可见 ASCII 字符和空格；保存后重启服务生效。</p>
+            </div>
+            <div v-if="authError" class="notice notice-danger" role="alert"><span>{{ authError }}</span></div>
+            <div class="card-actions">
+              <button class="btn-primary btn-sm" type="submit" :disabled="!canEditAuth">{{ action === 'auth' ? '正在保存…' : '保存自定义密码' }}</button>
+              <button class="btn-outline btn-sm" type="button" :disabled="!canEditAuth" @click="updateWorkspaceAuth(true)">自动生成密码</button>
+              <button class="btn-outline btn-sm" type="button" :aria-pressed="showPassword" @click="showPassword = !showPassword">{{ showPassword ? '隐藏输入' : '显示输入' }}</button>
+              <button v-if="status.workspace_password_configured" class="btn-outline btn-sm" type="button" :disabled="!canEditAuth" @click="removeWorkspacePassword">移除密码</button>
+            </div>
+            <p v-if="service !== 'stopped'" class="card-note" role="status">请先停止服务，再修改访问密码。</p>
+            <div v-if="generatedPassword" class="code-strip generated-password">
+              <div><span class="field-label">新生成的访问密码（仅此一次显示）</span><code ref="passwordElement" class="user-code">{{ generatedPassword }}</code></div>
+              <button class="btn-outline btn-sm" type="button" @click="copyGeneratedPassword">复制访问密码</button>
+            </div>
+          </form>
         </section>
 
         <section class="card" aria-labelledby="deploy-title">

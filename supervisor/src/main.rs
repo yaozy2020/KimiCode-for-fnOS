@@ -10,6 +10,7 @@ mod process;
 mod proxy;
 mod static_files;
 mod storage;
+mod workspace_auth;
 
 use std::{io, net::SocketAddr};
 
