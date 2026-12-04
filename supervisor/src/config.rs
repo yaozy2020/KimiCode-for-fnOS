@@ -8,16 +8,18 @@ use std::{
 use tokio::process::Command;
 use url::Url;
 
+#[derive(Clone)]
 pub enum Listen {
     Gateway(PathBuf),
     Development(SocketAddr),
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub listen: Listen,
     pub data: PathBuf,
     pub kimi_home: PathBuf,
-    pub binary: PathBuf,
+    pub binary: Option<PathBuf>,
     pub static_root: Option<PathBuf>,
     pub workspace_root: Option<PathBuf>,
     pub sandbox: Option<PathBuf>,
@@ -64,8 +66,8 @@ impl Config {
             ));
         }
         let binary = env_path(&["KIMI_CODE_BINARY"])?
-            .ok_or_else(|| invalid("KIMI_CODE_BINARY is required"))?;
-        let binary = fs::canonicalize(binary)?;
+            .map(fs::canonicalize)
+            .transpose()?;
         let package_root =
             env_path(&["TRIM_APPDEST"])?.and_then(|root| fs::canonicalize(root).ok());
         let static_root = env_path(&["KIMICODE_WEB_ROOT", "KIMICODE_STATIC_DIR"])?
@@ -114,10 +116,20 @@ impl Config {
         self.isolated() && env::var("KIMICODE_WORKSPACE_CANDIDATE").is_ok_and(|value| value == "1")
     }
 
-    pub fn command(&self) -> Command {
-        let mut command = Command::new(&self.binary);
+    pub fn command(&self) -> io::Result<Command> {
+        let binary = self
+            .binary
+            .as_deref()
+            .ok_or_else(|| invalid("no Kimi engine is selected"))?;
+        let mut command = Command::new(binary);
+        command.env_clear();
+        if let Some(cache) = env::var_os("KIMI_CODE_CACHE_DIR") {
+            command
+                .env("TMPDIR", Path::new(&cache).join("tmp"))
+                .env("XDG_CACHE_HOME", &cache)
+                .env("KIMI_CODE_CACHE_DIR", cache);
+        }
         command
-            .env_clear()
             .env("KIMI_CODE_HOME", &self.kimi_home)
             .env("HOME", &self.kimi_home)
             .env("KIMI_CODE_NO_AUTO_UPDATE", "1")
@@ -129,7 +141,7 @@ impl Config {
             )
             .stdin(Stdio::null())
             .kill_on_drop(true);
-        command
+        Ok(command)
     }
 }
 

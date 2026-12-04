@@ -10,18 +10,11 @@ fail() {
     exit 1
 }
 
-[[ ${FPK_SIGN:-0} != 1 ]] || fail '当前为统一网关候选模式，完成真机验收并移除候选开关后才能签名发布。'
-[[ $(uname -m) == x86_64 && $(uname -s) == Linux ]] || fail 'Kimi Code 2.7.3 FPK 需要 Linux x86_64 构建环境。'
-for command in bash python3 cargo npm node corepack git fnpack zstd sha256sum timeout; do
+[[ $(uname -m) == x86_64 && $(uname -s) == Linux ]] || fail 'Kimi Code FPK 需要 Linux x86_64 构建环境。'
+for command in bash python3 cargo npm node corepack git fnpack sha256sum; do
     command -v "$command" >/dev/null || fail "找不到构建命令 $command。"
 done
 "$script_dir/audit.sh" --static
-while IFS='=' read -r name value; do
-    case $name in
-        KIMI_VERSION|KIMI_PLATFORM|KIMI_ARTIFACT_URL|KIMI_ARCHIVE_SHA256|KIMI_BINARY_SHA256)
-            printf -v "$name" '%s' "$value" ;;
-    esac
-done < "$script_dir/kimi-2.7.3.lock"
 
 umask 022
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
@@ -30,28 +23,19 @@ trap 'rm -rf -- "$work"' EXIT
 stage="$work/stage"
 mkdir -p -- "$stage" "$work/web" "$work/package"
 
-printf '获取 Kimi Code %s 官方 %s 制品 …\n' "$KIMI_VERSION" "$KIMI_PLATFORM"
-if [[ -n ${KIMI_ARTIFACT_FILE:-} ]]; then
-    [[ -f $KIMI_ARTIFACT_FILE && -r $KIMI_ARTIFACT_FILE ]] || fail '指定的 Kimi 官方制品文件不可读。'
-    cp -- "$KIMI_ARTIFACT_FILE" "$work/kimi.zst"
-else
-    command -v curl >/dev/null || fail '下载 Kimi 官方制品需要 curl。'
-    curl --disable --fail --silent --show-error --location --retry 2 --retry-all-errors \
-        --max-time 120 --proto '=https' --proto-redir '=https' \
-        --output "$work/kimi.zst" "$KIMI_ARTIFACT_URL" || fail '无法取得锁定版本的 Kimi 官方制品。'
-fi
-printf '%s  %s\n' "$KIMI_ARCHIVE_SHA256" "$work/kimi.zst" | sha256sum --check --status ||
-    fail 'Kimi 官方压缩制品 SHA-256 不符。'
-zstd -q -d -o "$work/kimi-code" -- "$work/kimi.zst" || fail '无法解压 Kimi 官方制品。'
-printf '%s  %s\n' "$KIMI_BINARY_SHA256" "$work/kimi-code" | sha256sum --check --status ||
-    fail 'Kimi 官方二进制 SHA-256 不符。'
-mkdir -m 700 -- "$work/kimi-home"
-chmod 0555 -- "$work/kimi-code"
-version=$(env -i PATH=/usr/bin:/bin HOME="$work/kimi-home" KIMI_CODE_HOME="$work/kimi-home" \
-    KIMI_CODE_NO_AUTO_UPDATE=1 timeout 10 "$work/kimi-code" --version) || fail 'Kimi 官方制品无法运行。'
-[[ $version == "$KIMI_VERSION" ]] || fail 'Kimi 程序报告的版本与锁定版本不符。'
-
 printf '%s\n' '构建 Rust supervisor …'
+# reqwest 的 TLS 后端 ring 需要 musl C 编译器。这里只提供 CC，保持 rustc 自带的 musl
+# 自包含链接；覆盖链接器（例如 musl-gcc 的 specs）会产出无法启动的非 PIE 二进制。
+if [[ -z ${CC_x86_64_unknown_linux_musl:-} ]]; then
+    for candidate in x86_64-linux-musl-gcc musl-gcc; do
+        if command -v "$candidate" >/dev/null; then
+            export CC_x86_64_unknown_linux_musl=$candidate
+            break
+        fi
+    done
+fi
+[[ -n ${CC_x86_64_unknown_linux_musl:-} ]] ||
+    fail '缺少 musl C 编译器（x86_64-linux-musl-gcc 或 musl-gcc），无法编译 ring。'
 cp -- "$project/supervisor/"{Cargo.toml,Cargo.lock} "$work/"
 cp -a -- "$project/supervisor/src" "$work/src"
 CARGO_TARGET_DIR="$work/target" cargo build --manifest-path "$work/Cargo.toml" --locked --release \
@@ -74,31 +58,69 @@ fi
 ) || fail '管理页构建失败。'
 [[ -s $work/web/dist/index.html ]] || fail 'web/dist/index.html 未生成。'
 
-printf '%s\n' '构建 fnOS 子路径 Kimi Web …'
-kimi_commit=a8f643ad2e7f197d6ec4409b7cdad8a544afad86
-kimi_source=${KIMI_SOURCE_DIR:-$script_dir/out/kimi-code-src}
+printf '%s\n' '构建 fnOS 子路径 Kimi 基线 Web …'
+kimi_commit=''
+while IFS='=' read -r name value; do
+    case $name in
+        KIMI_SOURCE_COMMIT) kimi_commit=$value ;;
+    esac
+done < "$script_dir/kimi-2.9.0.lock"
+[[ $kimi_commit =~ ^[0-9a-f]{40}$ ]] || fail '锁定文件缺少合法的 KIMI_SOURCE_COMMIT。'
+kimi_source=${KIMI_SOURCE_DIR:-$script_dir/out/kimi-code-src-2.9.0}
 if [[ ! -d $kimi_source/.git ]]; then
     mkdir -p -- "${kimi_source%/*}"
     git clone --filter=blob:none --no-checkout https://github.com/MoonshotAI/kimi-code.git "$kimi_source" || fail '无法取得 Kimi 上游源码。'
     git -C "$kimi_source" checkout --detach "$kimi_commit" || fail '无法检出锁定的 Kimi 源码。'
 fi
 [[ $(git -C "$kimi_source" rev-parse HEAD) == "$kimi_commit" ]] || fail 'Kimi 源码工作区不是锁定提交。'
-patches=("$project/patches/kimi-code-2.7.3-fnos-web.patch" "$project/patches/kimi-code-2.7.3-fnos-web-tests.patch")
-if ! git -C "$kimi_source" apply --check --reverse "${patches[@]}" 2>/dev/null; then
+patched() {
+    grep -q 'function webBasePath' -- "$kimi_source/apps/desktop/src/renderer/api/config.ts" \
+        && grep -q 'fnos-instance' -- "$kimi_source/apps/desktop/src/renderer/api/config.ts" \
+        && grep -q 'fnOS base path' -- "$kimi_source/apps/desktop/src/renderer/api/config.test.ts" \
+        && grep -q 'KIMI_CODE_BASE_PATH' -- "$kimi_source/apps/desktop/vite.web.config.ts" \
+        && grep -q '/app/kimicode/web' -- "$kimi_source/packages/app-client/src/client/sessionRoute.ts" \
+        && grep -q 'SOURCE_DATE_EPOCH' -- "$kimi_source/packages/vite-preset/src/index.ts" \
+        && [[ -f $kimi_source/packages/vite-preset/vitest.config.ts ]]
+}
+patch_fingerprint=$(sha256sum -- "$project/patches/kimi-code-2.7.3-fnos-web.patch" \
+    "$project/patches/kimi-code-2.7.3-fnos-web-tests.patch" \
+    "$project/patches/kimi-code-fnos-instance.patch" | sha256sum)
+patch_fingerprint=${patch_fingerprint%% *}
+patch_marker="$kimi_source/.git/fnos-patch-fingerprint"
+cached_fingerprint=''
+if [[ -f $patch_marker ]]; then
+    read -r cached_fingerprint < "$patch_marker"
+fi
+if patched; then
+    [[ $cached_fingerprint == "$patch_fingerprint" ]] ||
+        fail 'fnOS Web 补丁已变化或缓存缺少指纹；请使用新的 KIMI_SOURCE_DIR，避免复用旧实现。'
+else
     git -C "$kimi_source" diff --quiet || fail 'Kimi 源码存在未审查的本地修改。'
     [[ ! -e $kimi_source/packages/app-client/test/sessionRoute.test.ts ]] || fail 'Kimi 测试补丁处于不完整状态。'
-    git -C "$kimi_source" apply "${patches[@]}" || fail '无法应用 fnOS Web 补丁。'
+    for patch in kimi-code-2.7.3-fnos-web.patch kimi-code-2.7.3-fnos-web-tests.patch \
+        kimi-code-fnos-instance.patch; do
+        git -C "$kimi_source" apply -- "$project/patches/$patch" || fail "无法应用 fnOS Web 补丁 $patch。"
+    done
+    patched || fail 'fnOS Web 补丁未完整生效。'
+    printf '%s\n' "$patch_fingerprint" > "$patch_marker"
 fi
 (
     set -e
     cd -- "$kimi_source"
     corepack pnpm@10.33.0 install --frozen-lockfile --ignore-scripts
-    esbuild=node_modules/.pnpm/@esbuild+linux-x64@0.25.12/node_modules/@esbuild/linux-x64/bin/esbuild
-    tsgolint=node_modules/.pnpm/@oxlint-tsgolint+linux-x64@7.0.2007/node_modules/@oxlint-tsgolint/linux-x64/tsgolint
-    [[ ! -f $esbuild ]] || chmod u+x "$esbuild"
-    [[ ! -f $tsgolint ]] || chmod u+x "$tsgolint"
-    corepack pnpm@10.33.0 exec vitest run --reporter=agent \
-        apps/desktop/src/renderer/api/config.test.ts packages/app-client/test/sessionRoute.test.ts \
+    shopt -s nullglob
+    executables=(node_modules/.pnpm/@esbuild+linux-x64@*/node_modules/@esbuild/linux-x64/bin/esbuild \
+        node_modules/.pnpm/@oxlint-tsgolint+linux-x64@*/node_modules/@oxlint-tsgolint/linux-x64/tsgolint)
+    [[ ${#executables[@]} -ge 2 ]] || fail '上游 Linux 构建工具不完整。'
+    chmod u+x -- "${executables[@]}"
+    corepack pnpm@10.33.0 exec vitest run --config apps/desktop/vite.web.config.ts --reporter=agent \
+        apps/desktop/src/renderer/api/config.test.ts
+    (
+        cd packages/app-client
+        corepack pnpm@10.33.0 exec vitest run --config vitest.config.ts --reporter=agent \
+            test/sessionRoute.test.ts
+    )
+    corepack pnpm@10.33.0 exec vitest run --config packages/vite-preset/vitest.config.ts --reporter=agent \
         packages/vite-preset/test/preset.test.ts
     corepack pnpm@10.33.0 --filter kimi-code-app run typecheck
     corepack pnpm@10.33.0 lint
@@ -132,23 +154,17 @@ for name in main install_init install_callback upgrade_init upgrade_callback uni
     uninstall_callback config_init config_callback kimi-code-managed kimi-code-sandbox; do
     install -D -m 0755 -- "$project/cmd/$name" "$stage/cmd/$name"
 done
-install -m 0644 -- "$project/cmd/lifecycle" "$stage/cmd/lifecycle"
+install -m 0644 -- "$project/cmd/lifecycle" "$project/cmd/engine-store.py" "$stage/cmd/"
 install -m 0755 -- "$rust_binary" "$stage/cmd/kimicode-supervisor"
-install -m 0755 -- "$work/kimi-code" "$stage/cmd/kimi-code"
 cp -a -- "$work/web/dist" "$stage/app/www"
 cp -a -- "$kimi_source/apps/desktop/web-dist" "$stage/app/kimi-web"
 find "$stage" -type d -exec chmod '=0755' -- {} +
 find "$stage/app/www" "$stage/app/kimi-web" -type f -exec chmod 0644 -- {} +
 "$script_dir/audit.sh" --stage "$stage"
 
-case ${FPK_SIGN:-0} in
-    0) pack_args=(--nosign) ;;
-    1) fail '当前为统一网关候选模式，完成真机验收并移除候选开关后才能签名发布。' ;;
-    *) fail 'FPK_SIGN 须为 0（本地调试包）或 1（开发者证书签名）。' ;;
-esac
 (
     cd -- "$work/package"
-    fnpack build --directory "$stage" "${pack_args[@]}"
+    fnpack build --directory "$stage" --nosign
 ) || fail 'fnpack 打包失败。'
 shopt -s nullglob
 packages=("$work/package/"*.fpk "$stage/"*.fpk)

@@ -31,20 +31,20 @@ export function readProjectAuthorization(): { paths: string[]; error: string } |
     const pending = raw ? JSON.parse(raw) : null
     if (!pending || Date.now() - pending.time > 10 * 60_000 || !pending.state || pending.state !== params.get('state')
       || pending.method !== method || params.get('appName') !== 'kimicode') {
-      throw new Error('无法核对飞牛目录授权结果。请重新打开选择器，或手动输入路径。')
+      throw new Error('无法校验飞牛目录授权结果，请重新选择目录或手动输入路径。')
     }
     if (params.get('status') !== 'success') {
       throw new Error(params.get('error') === 'access_denied'
-        ? '飞牛拒绝了目录授权。请检查管理员身份和应用目录权限。'
-        : '飞牛目录授权未完成。请重新选择，或手动输入路径。')
+        ? '目录授权被拒绝，请确认飞牛管理员身份与应用目录访问权限。'
+        : '目录授权未完成，请重新选择目录或手动输入路径。')
     }
     const result: unknown = JSON.parse(params.get('path') || JSON.stringify(pending.path ? [pending.path] : []))
     const paths = Array.isArray(result) ? result.filter((path): path is string => typeof path === 'string' && path.startsWith('/')) : []
-    if (!paths.length) throw new Error('未收到飞牛目录路径。请手动输入绝对路径。')
+    if (!paths.length) throw new Error('未获取到有效目录路径，请手动输入 NAS 绝对路径。')
     return { paths, error: '' }
   } catch (error) {
     return { paths: [], error: error instanceof SyntaxError || !(error instanceof Error)
-      ? '无法读取飞牛目录授权结果。请手动输入绝对路径。'
+      ? '无法解析目录授权结果，请手动输入 NAS 绝对路径。'
       : error.message }
   }
 }

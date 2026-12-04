@@ -20,7 +20,9 @@ export interface Status {
   authenticated: boolean
   service: ServiceState
   project: Project | null
+  projects: Project[]
   kimi_version: string
+  engine_installed: boolean
   error: string | null
   workspace_available: boolean
   workspace_message: string | null
@@ -39,8 +41,30 @@ export interface DeviceStatus {
   error: string
 }
 
+export type DiscoverErrorCategory =
+  | 'auth'
+  | 'validation'
+  | 'unsupported'
+  | 'not_found'
+  | 'timeout'
+  | 'network'
+  | 'upstream'
+  | 'format'
+  | 'unknown'
+
+export interface DiscoverErrorInfo {
+  category: DiscoverErrorCategory
+  label: string
+  message: string
+}
+
 export class ApiError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly code?: string,
+    readonly category?: DiscoverErrorCategory,
+  ) {
     super(message)
     this.name = 'ApiError'
   }
@@ -58,13 +82,124 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '请稍后重试。'
 }
 
-async function request(path: string, body?: object): Promise<{ body: unknown; headers: Headers }> {
-  const signal = AbortSignal.timeout(15_000)
+interface RequestOptions {
+  timeoutMs?: number
+  sanitizeError?: boolean
+}
+
+const DISCOVER_CATEGORY_LABELS: Record<DiscoverErrorCategory, string> = {
+  auth: '密钥或鉴权失败',
+  validation: '连接参数有误',
+  unsupported: '协议暂不支持',
+  not_found: '拉取接口不可用',
+  timeout: '请求超时',
+  network: '网络连接失败',
+  upstream: '上游服务异常',
+  format: '返回格式无效',
+  unknown: '拉取模型失败',
+}
+
+function classifyDiscoverPayload(status: number, data: unknown): DiscoverErrorInfo & { code?: string } {
+  const result = object(data)
+  const code = text(result.code) || (typeof result.code === 'number' ? String(result.code) : '')
+    || text(result.error_code) || text(result.category)
+  const hint = [
+    code,
+    text(result.category),
+    text(result.error),
+    text(result.message),
+    text(result.msg),
+    text(result.detail),
+  ].join(' ').toLowerCase()
+
+  const info = (category: DiscoverErrorCategory, label: string, message: string) => ({
+    category,
+    label,
+    message,
+    ...(code ? { code } : {}),
+  })
+
+  if (/飞牛|身份头|管理员|请求来源|登录状态/.test(hint)) {
+    return info('auth', '权限或会话校验失败', '飞牛登录状态或管理员权限校验未通过，请从飞牛桌面重新打开应用后再试；您仍可在下方手动填写模型。')
+  }
+  if (status === 408 || status === 504 || code === 'timeout' || /timeout|timed out|超时/.test(hint)) {
+    return info('timeout', DISCOVER_CATEGORY_LABELS.timeout, '连接供应商模型接口超时，请检查网络连通性或地址是否正确后重试；您仍可在下方手动填写模型。')
+  }
+  if (
+    status === 401 || status === 403
+    || ['auth', 'unauthorized', 'forbidden', 'invalid_api_key', 'missing_api_key'].includes(code.toLowerCase())
+    || /api_key|api key|密钥|鉴权|认证|unauthorized|forbidden|invalid_key/.test(hint)
+  ) {
+    return info('auth', DISCOVER_CATEGORY_LABELS.auth, 'API Key 无效、已过期或未提供（编辑留空时请确认已保存密钥），请核对后重试；您仍可在下方手动填写模型。')
+  }
+  if (status === 501 || code.toLowerCase() === 'unsupported' || /vertexai|不支持|unsupported|not_implemented/.test(hint)) {
+    return info('unsupported', DISCOVER_CATEGORY_LABELS.unsupported, '当前协议类型或目标接口暂不支持自动拉取模型，请在下方手动填写模型。')
+  }
+  if (
+    status === 400 || status === 422
+    || ['validation', 'invalid_argument', 'bad_request', 'invalid_url', 'invalid_provider'].includes(code.toLowerCase())
+  ) {
+    if (/base_url|base url|\burl\b|地址/.test(hint)) {
+      return info('validation', '连接地址有误', 'Base URL 格式无效或未填写，请检查地址后重试；您仍可在下方手动填写模型。')
+    }
+    if (/provider|供应商/.test(hint)) {
+      return info('validation', '供应商配置有误', '供应商标识或配置无效，请检查后重试；您仍可在下方手动填写模型。')
+    }
+    return info('validation', DISCOVER_CATEGORY_LABELS.validation, '连接参数校验未通过，请检查协议类型、Base URL 与密钥配置后重试；您仍可在下方手动填写模型。')
+  }
+  if (status === 404 || status === 405) {
+    return info('not_found', DISCOVER_CATEGORY_LABELS.not_found, '未找到可用的模型发现接口，请检查 Base URL 或确认管理服务已更新；您仍可在下方手动填写模型。')
+  }
+  if (status === 503 && /引擎/.test(hint)) {
+    return info('upstream', '引擎尚未就绪', 'Kimi 引擎尚未安装或未选择版本，请先在“服务版本”安装后再试；或先在下方手动填写模型。')
+  }
+  if (status === 503 && /未运行|工作区|停止/.test(hint)) {
+    return info('upstream', '服务尚未就绪', '管理接口或工作区尚未就绪，请稍后重试；或先在下方手动填写模型。')
+  }
+  if (status === 502 || status === 503 || status >= 500) {
+    return info('upstream', DISCOVER_CATEGORY_LABELS.upstream, '供应商接口返回异常或上游服务暂不可用，请稍后重试；您仍可在下方手动填写模型。')
+  }
+  if (status === 0) {
+    return info('network', DISCOVER_CATEGORY_LABELS.network, '无法连接管理服务或目标接口，请检查网络运行状态后重试；您仍可在下方手动填写模型。')
+  }
+  return info('unknown', DISCOVER_CATEGORY_LABELS.unknown, '自动拉取模型未成功，请检查连接配置后重试；您仍可在下方手动填写模型。')
+}
+
+export function classifyDiscoverError(error: unknown): DiscoverErrorInfo {
+  if (error instanceof ApiError) {
+    if (error.category) {
+      return {
+        category: error.category,
+        label: DISCOVER_CATEGORY_LABELS[error.category],
+        message: error.message,
+      }
+    }
+    const classified = classifyDiscoverPayload(error.status, error.code ? { code: error.code } : null)
+    return {
+      category: classified.category,
+      label: classified.label,
+      message: classified.message,
+    }
+  }
+  return {
+    category: 'unknown',
+    label: DISCOVER_CATEGORY_LABELS.unknown,
+    message: '自动拉取模型未成功，请检查连接配置后重试；您仍可在下方手动填写模型。',
+  }
+}
+
+async function request(
+  path: string,
+  body?: object,
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE',
+  options?: RequestOptions,
+): Promise<{ body: unknown; headers: Headers }> {
+  const signal = AbortSignal.timeout(options?.timeoutMs ?? 15_000)
   let response: Response
   let raw: string
   try {
     response = await fetch(`${API}${path}`, {
-      method: body === undefined ? 'GET' : 'POST',
+      method: method ?? (body === undefined ? 'GET' : 'POST'),
       mode: 'same-origin',
       credentials: 'same-origin',
       cache: 'no-store',
@@ -76,32 +211,51 @@ async function request(path: string, body?: object): Promise<{ body: unknown; he
     })
     raw = await response.text()
   } catch {
+    if (options?.sanitizeError) {
+      const category: DiscoverErrorCategory = signal.aborted ? 'timeout' : 'network'
+      const info = classifyDiscoverPayload(0, { code: category })
+      throw new ApiError(0, info.message, category, category)
+    }
     throw new ApiError(0, signal.aborted
-      ? '管理服务响应超时。请刷新状态，确认上一次操作结果后重试。'
-      : '无法连接管理服务。请从飞牛桌面重新打开应用，或检查 NAS 网络和应用状态。')
+      ? '管理服务响应超时，请刷新状态确认上次操作结果后再试。'
+      : '无法连接管理服务，请检查 NAS 网络与运行状态，或从飞牛桌面重新打开应用。')
   }
 
   let data: unknown = null
   if (raw && response.headers.get('content-type')?.includes('json')) {
     try { data = JSON.parse(raw) } catch { /* Invalid bodies are handled below. */ }
-  } else if (response.headers.get('content-type')?.includes('text/plain')) {
+  } else if (!options?.sanitizeError && response.headers.get('content-type')?.includes('text/plain')) {
     data = raw
   }
 
   if (!response.ok) {
+    if (options?.sanitizeError) {
+      const info = classifyDiscoverPayload(response.status, data)
+      throw new ApiError(response.status, info.message, info.code, info.category)
+    }
     const result = object(data)
-    const detail = text(result.message) || text(result.error) || text(result.detail) || text(data)
+    const nativeDetails = Array.isArray(result.details)
+      ? result.details.slice(0, 2).map(item => {
+          const detail = object(item)
+          return `${text(detail.path)} ${text(detail.message)}`.trim()
+        }).filter(Boolean).join('；')
+      : ''
+    const nativeMessage = text(result.msg)
+    const detail = [text(result.message) || text(result.error) || text(result.detail) || nativeMessage || text(data), nativeDetails].filter(Boolean).join('：')
     const hint = response.status === 401
-      ? '请登录飞牛并从飞牛桌面重新打开应用。'
+      ? '登录状态已失效，请重新登录飞牛并从桌面打开应用。'
       : response.status === 403
-        ? '请检查飞牛管理员、应用所有者权限，并从飞牛桌面打开应用。'
+        ? '无权访问此页面，请确认飞牛管理员及应用权限后从桌面重新打开。'
         : response.status === 404
-          ? '请确认应用已启动，并从飞牛桌面打开管理页。'
-          : '请刷新状态后重试，或查看管理日志。'
+          ? '未找到管理接口，请确认应用已启动并从飞牛桌面重新打开。'
+          : '请刷新状态后重试，或前往“管理日志”排查原因。'
     throw new ApiError(response.status, detail ? `${detail}（HTTP ${response.status}）。${hint}` : `请求失败（HTTP ${response.status}）。${hint}`)
   }
   if (raw && data === null && raw.trim() !== 'null') {
-    throw new ApiError(response.status, '管理 API 返回了无法识别的内容。请从飞牛桌面重新打开应用。')
+    if (options?.sanitizeError) {
+      throw new ApiError(response.status, '供应商模型接口返回了无法解析的响应内容，请改用下方手动填写模型。', 'invalid_format', 'format')
+    }
+    throw new ApiError(response.status, '管理服务返回了无法解析的响应内容，请从飞牛桌面重新打开应用。')
   }
   return { body: data, headers: response.headers }
 }
@@ -120,16 +274,16 @@ const serviceStates: readonly unknown[] = ['stopped', 'starting', 'running', 'st
 
 export async function getStatus(): Promise<Status> {
   const { body, headers } = await request('/status')
-  const { owner, current_user, authenticated, service, project, kimi_version, error, workspace_available, workspace_message } = object(body)
+  const { owner, current_user, authenticated, service, project, projects, kimi_version, engine_installed, error, workspace_available, workspace_message } = object(body)
   if ((owner !== null && !isAccount(owner)) || typeof authenticated !== 'boolean' || !serviceStates.includes(service)
-    || (project !== null && !isProject(project)) || typeof kimi_version !== 'string' || (error !== null && typeof error !== 'string')
+    || (project !== null && !isProject(project)) || !Array.isArray(projects) || !projects.every(isProject) || typeof kimi_version !== 'string' || typeof engine_installed !== 'boolean' || (error !== null && typeof error !== 'string')
     || typeof workspace_available !== 'boolean' || (workspace_message !== null && typeof workspace_message !== 'string')) {
     throw new Error('管理 API 返回了无效状态。请检查应用版本后刷新。')
   }
   const username = headers.get('X-Trim-Username')
   const uid = headers.get('X-Trim-Userid')
   const account = isAccount(current_user) ? current_user : uid && username ? { uid, username: decodeHeader(username) } : undefined
-  return { owner, current_user: account, authenticated, service: service as ServiceState, project, kimi_version, error, workspace_available, workspace_message }
+  return { owner, current_user: account, authenticated, service: service as ServiceState, project, projects, kimi_version, engine_installed, error, workspace_available, workspace_message }
 }
 
 function decodeHeader(value: string): string {
@@ -173,6 +327,10 @@ export async function setProject(path: string): Promise<void> {
   await request('/project', { path })
 }
 
+export async function removeProject(path: string): Promise<void> {
+  await request('/project', { path }, 'DELETE')
+}
+
 export async function setService(action: 'start' | 'stop'): Promise<void> {
   await request(`/service/${action}`, {})
 }
@@ -185,4 +343,178 @@ export async function getLogs(): Promise<string> {
   if (typeof logs === 'string') return logs
   if (Array.isArray(logs) && logs.every(line => typeof line === 'string')) return logs.join('\n')
   throw new Error('日志格式无法读取。请检查应用版本后重试。')
+}
+
+export interface Provider {
+  id: string
+  type: string
+  base_url?: string
+  default_model?: string
+  has_api_key: boolean
+  status?: string
+  models?: string[]
+}
+
+export interface ProviderModel {
+  provider: string
+  model: string
+  display_name?: string
+  max_context_size: number
+  capabilities?: string[]
+  support_efforts?: string[]
+  default_effort?: string
+  max_output_size?: number
+  adaptive_thinking?: boolean
+}
+
+export interface ProviderModelInput {
+  model: string
+  max_context_size: number
+  display_name?: string
+  capabilities?: string[]
+  max_output_size?: number
+  support_efforts?: string[]
+  adaptive_thinking?: boolean
+  default_effort?: string
+}
+
+export interface ProviderInput {
+  id: string
+  type: string
+  api_key?: string
+  base_url?: string
+  default_model?: string
+  models: ProviderModelInput[]
+}
+
+export interface DiscoverProviderModelsInput {
+  provider_id?: string
+  type: string
+  base_url: string
+  api_key?: string
+}
+
+export interface DiscoveredModel {
+  id: string
+  owned_by?: string
+}
+
+export interface DiscoverProviderModelsResult {
+  items: DiscoveredModel[]
+}
+
+function envelopeData(body: unknown): unknown {
+  const result = object(body)
+  if (typeof result.code !== 'number' || !('data' in result)) {
+    throw new Error('供应商接口返回了无法识别的内容，请刷新后重试。')
+  }
+  if (result.code !== 0) {
+    const details = Array.isArray(result.details)
+      ? result.details.slice(0, 2).map(item => {
+          const detail = object(item)
+          return `${text(detail.path)} ${text(detail.message)}`.trim()
+        }).filter(Boolean).join('；')
+      : ''
+    const message = [text(result.msg) || `供应商操作失败（错误码 ${result.code}）`, details].filter(Boolean).join('：')
+    throw new ApiError(200, message)
+  }
+  return result.data
+}
+
+function provider(value: unknown): Provider {
+  const result = object(value)
+  if (typeof result.id !== 'string' || typeof result.type !== 'string' || typeof result.has_api_key !== 'boolean') {
+    throw new Error('供应商列表格式无效，请刷新后重试。')
+  }
+  return {
+    id: result.id,
+    type: result.type,
+    has_api_key: result.has_api_key,
+    ...(typeof result.base_url === 'string' ? { base_url: result.base_url } : {}),
+    ...(typeof result.default_model === 'string' ? { default_model: result.default_model } : {}),
+    ...(typeof result.status === 'string' ? { status: result.status } : {}),
+    ...(Array.isArray(result.models) && result.models.every(item => typeof item === 'string') ? { models: result.models } : {}),
+  }
+}
+
+function providerModel(value: unknown): ProviderModel {
+  const result = object(value)
+  if (typeof result.provider !== 'string' || typeof result.model !== 'string'
+    || typeof result.max_context_size !== 'number' || !Number.isInteger(result.max_context_size)) {
+    throw new Error('模型列表格式无效，请刷新后重试。')
+  }
+  const strings = (input: unknown): string[] | undefined => Array.isArray(input) && input.every(item => typeof item === 'string') ? input : undefined
+  const capabilities = strings(result.capabilities)
+  const supportEfforts = strings(result.support_efforts)
+  return {
+    provider: result.provider,
+    model: result.model,
+    max_context_size: result.max_context_size,
+    ...(typeof result.display_name === 'string' ? { display_name: result.display_name } : {}),
+    ...(capabilities ? { capabilities } : {}),
+    ...(supportEfforts ? { support_efforts: supportEfforts } : {}),
+    ...(typeof result.default_effort === 'string' ? { default_effort: result.default_effort } : {}),
+    ...(typeof result.max_output_size === 'number' ? { max_output_size: result.max_output_size } : {}),
+    ...(typeof result.adaptive_thinking === 'boolean' ? { adaptive_thinking: result.adaptive_thinking } : {}),
+  }
+}
+
+export async function getProviders(): Promise<Provider[]> {
+  const data = object(envelopeData((await request('/providers')).body))
+  if (!Array.isArray(data.items)) throw new Error('供应商列表格式无效，请刷新后重试。')
+  return data.items.map(provider)
+}
+
+export async function getProvider(id: string): Promise<Provider> {
+  return provider(envelopeData((await request(`/providers/${encodeURIComponent(id)}`)).body))
+}
+
+export async function getProviderModels(): Promise<ProviderModel[]> {
+  const data = object(envelopeData((await request('/models')).body))
+  if (!Array.isArray(data.items)) throw new Error('模型列表格式无效，请刷新后重试。')
+  return data.items.map(providerModel)
+}
+
+export async function createProvider(input: ProviderInput): Promise<void> {
+  envelopeData((await request('/providers', input)).body)
+}
+
+export async function updateProvider(id: string, input: ProviderInput): Promise<void> {
+  envelopeData((await request(`/providers/${encodeURIComponent(id)}`, input, 'PUT')).body)
+}
+
+function discoveredModel(value: unknown): DiscoveredModel {
+  const result = object(value)
+  const id = text(result.id).trim()
+  if (!id || (result.owned_by !== undefined && result.owned_by !== null && typeof result.owned_by !== 'string')) {
+    throw new ApiError(200, '供应商返回的模型列表格式无效，请改用下方手动填写模型。', 'invalid_format', 'format')
+  }
+  const ownedBy = text(result.owned_by).trim()
+  return ownedBy ? { id, owned_by: ownedBy } : { id }
+}
+
+export async function discoverProviderModels(input: DiscoverProviderModelsInput): Promise<DiscoverProviderModelsResult> {
+  const { body } = await request('/providers:discover', input, 'POST', {
+    timeoutMs: 20_000,
+    sanitizeError: true,
+  })
+  const root = object(body)
+  let payload: Record<string, unknown> = root
+  if ('code' in root && typeof root.code === 'number') {
+    if (root.code !== 0) {
+      const info = classifyDiscoverPayload(200, root)
+      throw new ApiError(200, info.message, info.code, info.category)
+    }
+    payload = object(root.data)
+  }
+  if (!Array.isArray(payload.items)) {
+    throw new ApiError(200, '供应商返回的模型列表格式无效，请改用下方手动填写模型。', 'invalid_format', 'format')
+  }
+  return {
+    items: payload.items.map(discoveredModel),
+  }
+}
+
+export async function deleteProvider(id: string): Promise<void> {
+  await request(`/providers/${encodeURIComponent(id)}`, undefined, 'DELETE')
 }

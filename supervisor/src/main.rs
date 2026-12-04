@@ -1,7 +1,10 @@
 mod api;
 mod config;
 mod device;
+mod discovery;
+mod engines;
 mod gateway_socket;
+mod offline_providers;
 mod policy;
 mod process;
 mod proxy;

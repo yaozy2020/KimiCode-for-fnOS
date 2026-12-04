@@ -1,0 +1,1110 @@
+"""Exercise an audited FPK through the official online engine scenario via the management API and Chromium."""
+import argparse
+from contextlib import closing, contextmanager
+import http.client
+import http.server
+import json
+from pathlib import Path
+import re
+import selectors
+import socket
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import tomllib
+from urllib.parse import urlencode, urlsplit
+from playwright.sync_api import sync_playwright
+import websocket
+
+HEADERS = {'X-Trim-Userid':'1000','X-Trim-Isadmin':'true','X-Trim-Username':'candidate'}
+HOLD_SECONDS = 40
+
+# The welcome-page hold mirrors the device-reported failure: after opening the
+# workbench the page must keep exactly one persistent daemon WebSocket alive
+# for the whole hold, answer every heartbeat ping with a pong, and show no
+# connection warning toast, socket error, abnormal close, or failed REST call.
+# Chromium does not apply extra HTTP headers to WebSocket handshakes, so the
+# page runs behind a loopback proxy that injects the test X-Trim-* identity
+# headers into both HTTP requests and the upgrade, standing in for the fnOS
+# unified gateway without touching production auth.
+WELCOME_WARNING_JS=("() => (document.body ? document.body.innerText : '')"
+                    ".split('\\n').filter(line => ['实时连接出错','WebSocket error',"
+                    "'Realtime connection error'].some(word => line.includes(word))).slice(0, 4)")
+
+
+def sanitize(text):
+    # Assertion messages must never carry credential-shaped material or full
+    # URL queries; long opaque strings and bearer values are redacted first.
+    if not isinstance(text,str):return str(text)
+    text=re.sub('bearer\\.[A-Za-z0-9._\\-]+','bearer.<redacted>',text,flags=re.I)
+    return re.sub('[A-Za-z0-9_\\-]{28,}','<redacted>',text)[:240]
+
+
+class InjectProxy:
+    def __init__(self,upstream_netloc):
+        host,_,port=upstream_netloc.partition(':')
+        self.upstream=(host,int(port))
+        self.identity=''.join(f'{name}: {value}\r\n' for name,value in HEADERS.items())
+        self.faults=[]
+        proxy=self
+        class handler(http.server.BaseHTTPRequestHandler):
+            protocol_version='HTTP/1.1'
+            def log_message(self,*_):pass
+            def serve(self):proxy.serve(self)
+            do_GET=do_POST=do_PUT=do_DELETE=do_PATCH=do_HEAD=do_OPTIONS=serve
+        class server(http.server.ThreadingHTTPServer):
+            daemon_threads=True;request_queue_size=64
+        self.server=server(('127.0.0.1',0),handler)
+        threading.Thread(target=self.server.serve_forever,daemon=True).start()
+
+    def __enter__(self):return self
+
+    def __exit__(self,*_):self.close()
+
+    def close(self):
+        self.server.shutdown();self.server.server_close()
+
+    def origin(self):return f'http://127.0.0.1:{self.server.server_address[1]}'
+
+    def upstream_origin(self):return 'http://{}:{}'.format(*self.upstream)
+
+    def serve(self,handler):
+        handler.close_connection=True
+        try:
+            if (handler.headers.get('Upgrade') or '').lower()=='websocket':self.relay_upgrade(handler)
+            else:self.forward_http(handler)
+        except OSError as error:self.faults.append(sanitize(error))
+        finally:
+            try:handler.connection.close()
+            except OSError:pass
+
+    def forward_http(self,handler):
+        length=int(handler.headers.get('Content-Length') or 0)
+        body=handler.rfile.read(length) if length else None
+        headers={name:value for name,value in handler.headers.items()
+                 if name.lower() not in ('host','origin','content-length','connection','keep-alive','transfer-encoding')}
+        headers.update(HEADERS)
+        headers.update({'Host':'{}:{}'.format(*self.upstream),'Origin':self.upstream_origin(),'Connection':'close'})
+        conn=http.client.HTTPConnection(*self.upstream,timeout=30)
+        conn.request(handler.command,handler.path,body=body,headers=headers)
+        resp=conn.getresponse();data=resp.read();conn.close()
+        head=[f'HTTP/1.1 {resp.status} {resp.reason}\r\n']
+        head+=[f'{name}: {value}\r\n' for name,value in resp.getheaders()
+               if name.lower() not in ('transfer-encoding','connection','keep-alive','content-length')]
+        if resp.status not in (204,304):head.append(f'Content-Length: {len(data)}\r\n')
+        head.append('Connection: close\r\n\r\n')
+        handler.connection.sendall(''.join(head).encode()+data)
+
+    def relay_upgrade(self,handler):
+        head=''.join(f'{name}: {value}\r\n' for name,value in handler.headers.items()
+                     if name.lower() not in ('host','origin','content-length','proxy-connection'))
+        request=(f'{handler.command} {handler.path} HTTP/1.1\r\n'
+                 f'Host: {self.upstream[0]}:{self.upstream[1]}\r\n'
+                 f'Origin: {self.upstream_origin()}\r\n'+head+self.identity+'\r\n').encode()
+        upstream=socket.create_connection(self.upstream,timeout=10)
+        upstream.sendall(request)
+        raw=b''
+        while b'\r\n\r\n' not in raw:
+            chunk=upstream.recv(65536)
+            if not chunk:raise ConnectionError('supervisor closed before answering the upgrade')
+            raw+=chunk
+        answer,_,rest=raw.partition(b'\r\n\r\n')
+        lines=answer.decode(errors='replace').split('\r\n')
+        if lines[0].split()[1]!='101':raise ConnectionError('upgrade refused: '+lines[0])
+        handler.connection.sendall(('\r\n'.join(lines)+'\r\n\r\n').encode())
+        threading.Thread(target=self.pump,args=(upstream,handler.connection,rest),daemon=True).start()
+        self.pump(handler.connection,upstream)
+
+    @staticmethod
+    def pump(src,dst,initial=b''):
+        try:
+            if initial:dst.sendall(initial)
+            while True:
+                data=src.recv(65536)
+                if not data:break
+                dst.sendall(data)
+        except OSError:pass
+        finally:
+            for peer in (src,dst):
+                try:peer.close()
+                except OSError:pass
+
+
+class ModelProvider:
+    def __init__(self):
+        self.paths=[]
+        provider=self
+        class handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self,*_):pass
+            def do_GET(self):
+                provider.paths.append(self.path)
+                if self.path not in ('/v1/models','/v2/models'):
+                    self.send_response(404);self.end_headers();return
+                if self.headers.get('Authorization')!='Bearer fnos-synthetic-key':
+                    self.send_response(401);self.end_headers();return
+                body=json.dumps({'data':[{'id':'test-model','owned_by':'fnos-test'},{'id':'test-model'},{'id':'discovered-model'},{'slug':'third-model'}]}).encode()
+                self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+        self.server=http.server.ThreadingHTTPServer(('127.0.0.1',0),handler)
+        self.server.daemon_threads=True
+        threading.Thread(target=self.server.serve_forever,daemon=True).start()
+
+    @property
+    def base(self):return f'http://127.0.0.1:{self.server.server_address[1]}'
+
+    def close(self):
+        self.server.shutdown();self.server.server_close()
+
+
+def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
+    project=projects[0]
+    sockets=[];api_failures=[];console_errors=[];file_responses=[]
+
+    def track(ws):
+        state={'url':ws.url.split('?',1)[0],'query':'?' in ws.url,'pings':0,'pongs':0,'others':0,'errors':0,'closed':False}
+        sockets.append(state)
+        def received(frame):
+            if '"type":"ping"' in sanitize(frame):state['pings']+=1
+            else:state['others']+=1
+        def sent(frame):
+            if '"type":"pong"' in sanitize(frame):state['pongs']+=1
+        ws.on('framereceived',received);ws.on('framesent',sent)
+        ws.on('socketerror',lambda _:state.__setitem__('errors',state['errors']+1))
+        ws.on('close',lambda *_:state.__setitem__('closed',True))
+
+    page.on('websocket',track)
+    page.on('response',lambda resp:api_failures.append((resp.status,sanitize(resp.url)))
+            if '/api/v1/' in resp.url and resp.status>=400 else None)
+    page.on('response',lambda resp:file_responses.append(resp.status)
+            if '/api/v1/files' in resp.url else None)
+    page.on('console',lambda msg:console_errors.append(sanitize(msg.text))
+            if msg.type=='error' and 'WebSocket' in msg.text else None)
+    with page.expect_response(lambda resp:'/instance/' in resp.url and '/api/v1/meta' in resp.url and resp.status==200,timeout=15000):
+        page.goto(proxy.origin()+'/app/kimicode/web/')
+    skip=page.get_by_text('Skip',exact=True)
+    if skip.count() and skip.is_visible():
+        skip.click()
+    page.wait_for_function("!document.body.innerText.includes('No project')",timeout=15000)
+    workspace=page.locator('.fnos-workspace code')
+    assert workspace.all_inner_texts()==[str(item) for item in projects],'all fnOS workspace paths must be visible'
+    for item in projects:
+        page.get_by_text(item.name,exact=True).first.wait_for(state='visible',timeout=15000)
+    nas_button=page.get_by_role('button',name='从 NAS 选择',exact=True)
+    assert nas_button.is_visible(),'NAS upload entry must be visible'
+    page.evaluate('''() => {
+      window.__fnosStableButton = document.querySelector('.fnos-nas-button')
+      const unrelated = document.createElement('div')
+      unrelated.id = 'fnos-unrelated-mutation'
+      unrelated.textContent = 'observer probe'
+      document.body.appendChild(unrelated)
+    }''')
+    page.wait_for_timeout(150)
+    assert page.evaluate("document.querySelector('.fnos-nas-button') === window.__fnosStableButton && window.__fnosStableButton.isConnected"),'NAS button must preserve node identity across unrelated DOM updates'
+    page.evaluate("document.getElementById('fnos-unrelated-mutation').remove()")
+    assert page.locator('input.file-input-hidden[type="file"]').count()==1,'native upload input must remain available'
+    editor=page.locator('[contenteditable=true]').first
+    editor.fill('workspace visibility probe')
+    assert not page.get_by_text('Project host',exact=True).is_visible(),'editing must not open the new-project dialog'
+    editor.fill('')
+    deadline=time.monotonic()+seconds
+    toasts=[]
+    while time.monotonic()<deadline:
+        time.sleep(2)
+        found=page.evaluate(WELCOME_WARNING_JS)
+        if found and not toasts:toasts=found
+    assert not proxy.faults,proxy.faults
+    assert len(sockets)==1,sockets
+    socket=sockets[0]
+    assert not socket['query'],socket['url']
+    assert not socket['closed'] and not socket['errors'],socket
+    assert socket['pings']>=3 and socket['pongs']>=socket['pings'],socket
+    assert re.search('/app/kimicode/web/instance/[0-9a-f-]+/api/v1/ws$',socket['url']),socket['url']
+    assert not toasts,toasts
+    assert not console_errors,console_errors
+    assert not api_failures,api_failures
+    page.locator('input.file-input-hidden[type="file"]').set_input_files(str(project/'native.txt'))
+    page.locator('.attachment-pill[data-attachment-name="native.txt"]').wait_for(state='visible',timeout=15000)
+    state='local-plugin-callback'
+    page.evaluate('state => sessionStorage.setItem("kimicode.fnos-file-authorization",JSON.stringify({state,time:Date.now()}))',state)
+    query=urlencode({'method':'pickUserFile','state':state,'status':'success','appName':'kimicode','path':json.dumps([str(project/'sentinel')])})
+    def delay_session_boot(route):
+        time.sleep(2);route.continue_()
+    page.route('**/api/v1/sessions',delay_session_boot)
+    with page.expect_response(lambda resp:'/api/v1/files' in resp.url and resp.status==200,timeout=40000) as callback_upload:
+        page.goto(proxy.origin()+'/app/kimicode/web/?'+query)
+    attachment=page.locator('.attachment-pill[data-attachment-name="sentinel"]')
+    attachment.wait_for(state='visible',timeout=40000)
+    assert page.get_by_text('已将 sentinel 添加到当前消息。',exact=True).is_visible()
+    page.wait_for_timeout(2500)
+    assert attachment.is_visible(),'NAS attachment must survive initial session restoration'
+    assert callback_upload.value.status==200
+    assert file_responses.count(200)>=1,file_responses
+    overlay=page.locator('.ui-dialog__overlay')
+    if overlay.count():
+        assert 'Trust this project' in overlay.inner_text() or '信任此项目' in overlay.inner_text()
+        with page.expect_response(lambda resp:'/api/v1/workspaces/' in resp.url and resp.url.endswith('/trust') and resp.request.method=='POST' and resp.status==200,timeout=15000):
+            page.keyboard.press('Control+Enter')
+        page.locator('.ui-dialog__overlay').wait_for(state='detached',timeout=15000)
+    skip=page.get_by_role('button',name=re.compile('^(Skip|跳过)$'))
+    if skip.count() and skip.is_visible():
+        skip.click()
+        page.locator('.wizard').wait_for(state='detached',timeout=15000)
+    page.locator('.side-footer-settings').click()
+    page.get_by_role('tab',name=re.compile('^(Lab|实验室)$')).click()
+    progress=page.get_by_role('switch',name=re.compile('^(Progress updates|进展更新)$'))
+    progress.wait_for(state='visible',timeout=15000)
+    assert not progress.is_disabled(),'the native progress-update switch must be writable on Web'
+    for checked in ('true','false'):
+        with page.expect_response(lambda resp:'/api/v1/config' in resp.url and resp.request.method=='POST' and resp.status==200,timeout=15000) as pending:
+            progress.click()
+        payload=json.loads(pending.value.request.post_data or '{}')
+        assert 'notify_user' in json.dumps(payload),payload
+        page.wait_for_function('(args) => args.el.getAttribute("aria-checked") === args.checked',arg={'el':progress.element_handle(),'checked':checked})
+    assert not api_failures,api_failures
+    print('Native Lab progress-update switch saved on and off through the real 2.9 Web UI without HTTP 403.',flush=True)
+    assert not api_failures,api_failures
+    print('Native picker and fnOS authorization callback both produced visible composer attachments with successful file uploads.',flush=True)
+    print(f'Welcome page held {seconds}s through the loopback gateway: one persistent WebSocket, '
+          f"{socket['pings']} pings answered with {socket['pongs']} pongs, no socket errors, closes, or warning toasts.",flush=True)
+HOLD_SECONDS = 40
+
+
+@contextmanager
+def server(root, target):
+    cmd = root/'cmd'
+    env = dict(PATH='/usr/bin:/bin', HOME=str(root), TRIM_APPDEST=str(target),
+               KIMICODE_DEV_TCP='127.0.0.1:0', KIMICODE_DATA_DIR=str(root/'private'),
+               KIMICODE_ENGINE_HELPER=str(cmd/'engine-store.py'),
+               KIMICODE_SANDBOX=str(cmd/'kimi-code-sandbox'),KIMI_CODE_CACHE_DIR=str(root/'cache'))
+    if (cmd/'kimi-code').exists():
+        env.update(KIMI_CODE_BINARY=str(cmd/'kimi-code'),KIMICODE_EXECUTOR_BINARY=str(cmd/'kimi-code'))
+    proc=subprocess.Popen([cmd/'kimicode-supervisor'],env=env,stderr=subprocess.PIPE)
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(proc.stderr, selectors.EVENT_READ)
+            if not sel.select(15): raise AssertionError('supervisor readiness timeout')
+        line=proc.stderr.readline().decode(); match=re.search(r'development TCP at (127.0.0.1:\d+)',line)
+        if not match:
+            line+=f'\nsupervisor exit status: {proc.poll()}\n'
+            line+=proc.stderr.read().decode() if proc.poll() is not None else ''
+        assert match,line
+        yield 'http://'+match[1]
+    finally:
+        proc.terminate();proc.wait(timeout=16)
+
+
+# The single main scenario: from the empty panel, the official stable entry is
+# discovered through the helper catalog, downloaded from the official precise
+# manifest and verified locally (digest, checksum, real --version), then
+# selected, authorized on a temporary project and opened in the real Web.
+# There is no offline package path.
+def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=False):
+    project=root/'project';project.mkdir();(project/'sentinel').write_text('untouched');(project/'native.txt').write_text('native picker')
+    second=root/'project-two';second.mkdir();(second/'sentinel-two').write_text('second workspace')
+    projects=[project,second]
+    (root/'outside.txt').write_text('outside')
+    cache=root/'cache';cache.mkdir()
+    sandbox=subprocess.run([str(root/'cmd/kimi-code-sandbox'),'--project',str(project),'--project',str(second),'--','/bin/sh','-c',
+        'test "$(cat "$1")" = untouched && test "$(cat "$2")" = "second workspace" && ! test -e "$3" && ! test -e "/proc/1/root$3" && ! test -e "/proc/self/root$3"','probe',str(project/'sentinel'),str(second/'sentinel-two'),str(root/'outside.txt')],
+        env={'PATH':'/usr/bin:/bin','KIMI_CODE_CACHE_DIR':str(cache)},capture_output=True,text=True,timeout=20)
+    assert sandbox.returncode==0,sandbox.stderr[:500]
+    private=root/'private';probed=set()
+    with server(root,target) as origin:
+        def request(path, body=None, *, expected=200, raw=False, timeout=80, method=None, content_type=None):
+            headers={**HEADERS,'Origin':origin}; conn=http.client.HTTPConnection(urlsplit(origin).netloc, timeout=timeout)
+            if content_type: headers['Content-Type']=content_type
+            if isinstance(body,Path):
+                headers['Content-Length']=str(body.stat().st_size)
+                with body.open('rb') as file: conn.request(method or 'POST','/app/kimicode'+path,file,headers)
+            else:
+                data=body if isinstance(body,bytes) else None if body is None else json.dumps(body).encode()
+                if data is not None and not content_type: headers['Content-Type']='application/json'
+                conn.request(method or ('GET' if data is None else 'POST'),'/app/kimicode'+path,data,headers)
+            resp=conn.getresponse();data=resp.read();conn.close()
+            assert resp.status==expected,(path,resp.status,data[:220]);return data if raw else json.loads(data) if data else None
+
+        def start(expected_version,hold=True):
+            request('/api/service/start',{},expected=202)
+            deadline=time.monotonic()+15
+            while time.monotonic()<deadline:
+                state=request('/api/status')
+                if state['service']=='running':break
+                assert state['service']!='error',state['error'];time.sleep(.1)
+            assert state['service']=='running',state
+            html=request('/web/',raw=True).decode();tag=re.search('name="fnos-instance" content="([a-f0-9-]+)"',html)[1]
+            api='/web/instance/'+tag+'/api/v1'
+            assert request(api+'/meta')['data']['server_version']==expected_version
+            boundary(api)
+            plugin=request('/api/plugin/fnos/state')
+            assert plugin['authorized'] is True and plugin['paths']==[str(item) for item in projects],plugin
+            assert request('/api/plugin/fnos/file',{'path':str(project/'sentinel')},raw=True)==b'untouched'
+            assert request('/api/plugin/fnos/file',{'path':str(second/'sentinel-two')},raw=True)==b'second workspace'
+            request('/api/plugin/fnos/file',{'path':str(project.parent/'outside.txt')},expected=403)
+            multipart_boundary='----kimicode-fnOS-file-test'
+            multipart=(f'--{multipart_boundary}\r\nContent-Disposition: form-data; name="file"; filename="sentinel.txt"\r\n'
+                       'Content-Type: text/plain\r\n\r\n').encode()+b'native attachment\r\n'+f'\r\n--{multipart_boundary}--\r\n'.encode()
+            upload=request(api+'/files',multipart,content_type=f'multipart/form-data; boundary={multipart_boundary}')
+            uploaded=upload['data'];assert uploaded['name']=='sentinel.txt' and uploaded['size']==len(b'native attachment\r\n'),upload
+            assert request(api+'/files/'+uploaded['id'],raw=True)==b'native attachment\r\n'
+            assert request(api+'/files/'+uploaded['id'],method='DELETE')['data']['deleted'] is True
+            request(api+'/files/'+uploaded['id'],expected=404)
+            request(api+'/files',method='PUT',expected=403)
+            request(api+'/files/'+uploaded['id'],{},method='POST',expected=403)
+            if probe and expected_version not in probed:
+                probed.add(expected_version)
+                oauth_flow(api)
+            with closing(websocket.create_connection(origin.replace('http:', 'ws:')+'/app/kimicode'+api+'/ws',header=HEADERS,origin=origin,timeout=5)) as ws:
+                assert ws.getstatus()==101
+            # Logged-in browsers request the bearer subprotocol on every connect;
+            # the upgrade must still succeed while the client credential stays
+            # unrelayed: the supervisor neither forwards it upstream nor echoes
+            # it back. Expressed with a raw handshake because websocket-client
+            # insists on an echoed subprotocol, which browsers do not require.
+            conn=http.client.HTTPConnection(urlsplit(origin).netloc,timeout=5)
+            conn.request('GET','/app/kimicode'+api+'/ws',headers={**HEADERS,'Origin':origin,
+                'Upgrade':'websocket','Connection':'Upgrade',
+                'Sec-WebSocket-Key':'dGhlIHNhbXBsZSBub25jZQ==','Sec-WebSocket-Version':'13',
+                'Sec-WebSocket-Protocol':'kimi-code.bearer.probe-invalid'})
+            resp=conn.getresponse()
+            echo=resp.getheader('sec-websocket-protocol')
+            assert resp.status==101 and echo is None and resp.getheader('sec-websocket-accept'),(resp.status,echo)
+            conn.close()
+            # The workbench hold runs behind the loopback identity-injecting
+            # proxy: real Chromium, real welcome page, real heartbeat frames.
+            if not a2a_use_existing_key and hold:
+                with InjectProxy(urlsplit(origin).netloc) as proxy:
+                    with sync_playwright() as tool:
+                        browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+                        hold_welcome(browser.new_page(),proxy,projects)
+                        browser.close()
+            return api
+
+        def provider_ui(api):
+            model_provider=ModelProvider()
+            with sync_playwright() as tool:
+                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                context=browser.new_context(extra_http_headers=HEADERS,viewport={'width':1440,'height':900},color_scheme='light')
+                page=context.new_page();page.goto(origin+'/app/kimicode/#providers')
+                page.get_by_role('button',name='新增供应商',exact=True).first.click()
+                page.get_by_role('button',name='DeepSeek',exact=True).click()
+                assert page.locator('#provider-id').input_value()=='deepseek'
+                assert page.locator('#provider-base-url').input_value()=='https://api.deepseek.com/v1'
+                page.locator('#provider-type').select_option('kimi')
+                assert page.locator('#provider-base-url').input_value()=='https://api.moonshot.ai/v1'
+                page.locator('#provider-type').select_option('openai')
+                page.locator('#provider-id').fill('fnos-test-provider')
+                page.locator('#provider-api-key').fill('fnos-synthetic-key')
+                page.locator('#provider-base-url').fill(model_provider.base+'/v1')
+                page.locator('[id^="model-"][id$="-id"]').fill('test-model')
+                page.locator('[id^="model-"][id$="-context"]').fill('128000')
+                assert page.get_by_text('自动推断',exact=True).is_visible()
+                page.locator('.provider-advanced > summary').first.click()
+                page.get_by_role('button',name='获取模型',exact=True).click()
+                page.get_by_text('发现 2 个新模型',exact=True).wait_for()
+                assert page.locator('.provider-discover-item').count()==2
+                assert page.locator('.provider-discover-item').filter(has_text='test-model').count()==0
+                page.screenshot(path=str(shots/'providers-discovery-desktop.png'),full_page=True)
+                page.get_by_role('button',name='全不选',exact=True).click()
+                page.locator('.provider-discover-item').filter(has_text='discovered-model').locator('input').check()
+                page.get_by_role('button',name='添加所选（1）',exact=True).click()
+                assert page.locator('.provider-model').count()==2
+                manual=page.locator('.provider-model').first
+                manual.locator('[id$="-tool_use"]').check()
+                manual.locator('[id$="-thinking"]').uncheck()
+                manual.locator('[id$="-effort-low"]').check()
+                page.get_by_role('button',name='新增供应商',exact=True).click()
+                page.get_by_text('模型“test-model”已选择思考档位，请同时声明“思考”或“始终思考”。',exact=True).wait_for()
+                assert all(item['id']!='fnos-test-provider' for item in request('/api/providers')['data']['items'])
+                manual.locator('[id$="-thinking"]').check()
+                manual.locator('[id$="-dynamically_loaded_tools"]').check()
+                for effort in ('high','max'):manual.locator(f'[id$="-effort-{effort}"]').check()
+                page.get_by_role('button',name='新增供应商',exact=True).click()
+                page.get_by_text('供应商“fnos-test-provider”已新增。',exact=True).wait_for()
+                page.screenshot(path=str(shots/'providers-desktop-light.png'),full_page=True)
+                detail=request('/api/providers/fnos-test-provider')['data']
+                assert detail['base_url']==model_provider.base+'/v1' and detail['has_api_key'] is True and 'api_key' not in detail,detail
+                native_detail=request(api+'/providers/fnos-test-provider',raw=True)
+                assert b'fnos-synthetic-key' not in native_detail,native_detail
+                native_detail=json.loads(native_detail)['data']
+                assert native_detail['has_api_key'] is True and 'api_key' not in native_detail and 'apiKey' not in native_detail,native_detail
+                models=request('/api/models')['data']['items']
+                model=next(item for item in models if item['model']=='fnos-test-provider/test-model')
+                assert model['capabilities']==['tool_use','thinking','dynamically_loaded_tools'] and model['support_efforts']==['low','high','max'],model
+                discovered=next(item for item in models if item['model']=='fnos-test-provider/discovered-model')
+                assert discovered['max_context_size']==256000,discovered
+                page.get_by_role('button',name='配置',exact=True).click()
+                page.locator('#provider-base-url').fill(model_provider.base+'/v2')
+                assert page.locator('#provider-api-key').input_value()==''
+                page.get_by_role('button',name='获取模型',exact=True).click()
+                page.get_by_text('发现 1 个新模型',exact=True).wait_for()
+                page.get_by_role('button',name='添加所选（1）',exact=True).click()
+                assert page.locator('.provider-model').count()==3
+                manual=page.locator('.provider-model').first
+                assert manual.locator('[id$="-dynamically_loaded_tools"]').is_checked()
+                assert manual.locator('[id$="-effort-max"]').is_checked()
+                manual.locator('[id$="-dynamically_loaded_tools"]').uncheck()
+                manual.locator('[id$="-effort-max"]').uncheck()
+                page.get_by_role('button',name='保存更改',exact=True).click()
+                page.get_by_text('供应商“fnos-test-provider”已保存。',exact=True).wait_for()
+                detail=request('/api/providers/fnos-test-provider')['data']
+                assert detail['base_url']==model_provider.base+'/v2' and detail['has_api_key'] is True and 'api_key' not in detail,detail
+                models=request('/api/models')['data']['items']
+                model=next(item for item in models if item['model']=='fnos-test-provider/test-model')
+                assert model['capabilities']==['tool_use','thinking'] and model['support_efforts']==['low','high'],model
+                assert any(item['model']=='fnos-test-provider/third-model' for item in models),models
+                assert model_provider.paths==['/v1/models','/v2/models'],model_provider.paths
+                page.reload();page.get_by_role('button',name='配置',exact=True).click()
+                manual=page.locator('.provider-model').first
+                assert not manual.locator('[id$="-dynamically_loaded_tools"]').is_checked()
+                assert not manual.locator('[id$="-effort-max"]').is_checked()
+                assert manual.locator('[id$="-effort-low"]').is_checked() and manual.locator('[id$="-effort-high"]').is_checked()
+                assert page.locator('#provider-api-key').input_value()==''
+                refreshed=request(api+'/providers/fnos-test-provider:refresh',{})
+                assert refreshed['code']==0 and set(refreshed['data'])=={'changed','unchanged','failed'},refreshed
+                page.get_by_role('button',name='清除已存密钥',exact=True).click()
+                page.get_by_role('button',name='保存更改',exact=True).click()
+                page.get_by_text('供应商“fnos-test-provider”已保存。',exact=True).wait_for()
+                detail=request('/api/providers/fnos-test-provider')['data']
+                assert detail['has_api_key'] is False and 'api_key' not in detail,detail
+                context.close()
+                context=browser.new_context(extra_http_headers=HEADERS,viewport={'width':375,'height':812},color_scheme='dark',device_scale_factor=2,is_mobile=True,has_touch=True)
+                page=context.new_page();page.goto(origin+'/app/kimicode/#providers')
+                page.get_by_role('button',name='配置',exact=True).click()
+                page.locator('.provider-advanced > summary').first.wait_for()
+                assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'),'provider form must not overflow a 375px viewport'
+                assert page.evaluate("parseFloat(getComputedStyle(document.documentElement).scrollPaddingBottom) >= 80"),'mobile navigation must leave focus scroll space'
+                page.screenshot(path=str(shots/'providers-mobile-dark.png'),full_page=True)
+                page.set_viewport_size({'width':320,'height':812})
+                five_column_nav(page,'mobile320','dark')
+                page.locator('.section-nav').screenshot(path=str(shots/'providers-nav-320-dark.png'))
+                page.emulate_media(color_scheme='light')
+                five_column_nav(page,'mobile320','light')
+                page.locator('.section-nav').screenshot(path=str(shots/'providers-nav-320-light.png'))
+                page.emulate_media(color_scheme='dark')
+                page.get_by_role('button',name='删除供应商',exact=True).click()
+                page.get_by_role('button',name='确认删除',exact=True).click()
+                page.get_by_text('供应商“fnos-test-provider”及其模型别名已删除。',exact=True).wait_for()
+                assert request('/api/providers/fnos-test-provider')['code']==40412
+                context.close();browser.close();model_provider.close()
+
+        def plugin_focus_ui():
+            with sync_playwright() as tool:
+                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                page=browser.new_page()
+                html='<!doctype html><html><head><title>fnOS plugin focus probe</title></head><body><div class="sidebar-actions"></div><div class="toolbar-left"><input class="file-input-hidden" type="file"></div></body></html>'
+                page.route('**/__plugin-focus',lambda route:route.fulfill(status=200,content_type='text/html',body=html))
+                page.route('**/api/plugin/fnos/state',lambda route:route.fulfill(status=200,content_type='application/json',body=json.dumps({'authorized':True,'paths':[str(project)]})))
+                page.goto(origin+'/__plugin-focus')
+                page.add_script_tag(path=str(target/'www/plugins/fnos/client.js'))
+                button=page.get_by_role('button',name='从 NAS 选择',exact=True)
+                button.wait_for(state='visible');button.focus()
+                assert page.evaluate("document.activeElement === document.querySelector('.fnos-nas-button')")
+                page.evaluate('''() => {
+                  window.__pluginButton = document.querySelector('.fnos-nas-button')
+                  const unrelated = document.createElement('span')
+                  unrelated.id = 'plugin-unrelated'
+                  document.body.appendChild(unrelated)
+                }''')
+                page.wait_for_timeout(150)
+                assert page.evaluate("document.activeElement === window.__pluginButton && document.querySelector('.fnos-nas-button') === window.__pluginButton"),'plugin must retain the same focused button node'
+                browser.close()
+            print('Packaged fnOS plugin preserves keyboard focus across unrelated DOM mutations.',flush=True)
+
+        def provider_regression_ui(api):
+            model_provider=ModelProvider()
+            created=request('/api/providers',{
+                'id':'noop-provider','type':'openai','api_key':'fnos-synthetic-key','base_url':model_provider.base+'/v1',
+                'models':[{'model':'noop-model','max_context_size':128000,'capabilities':['thinking'],
+                           'support_efforts':['medium']}]
+            },expected=201)
+            assert created['code']==0,created
+            with sync_playwright() as tool:
+                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1280,'height':900})
+                page.goto(origin+'/app/kimicode/#providers')
+                pending_details=[]
+                def delay_detail(route):
+                    if route.request.method=='GET':pending_details.append(route)
+                    else:route.continue_()
+                page.route('**/api/providers/noop-provider',delay_detail)
+                row=page.locator('.provider-row').filter(has_text='noop-provider')
+                row.get_by_role('button',name='配置',exact=True).click()
+                page.get_by_role('button',name='新增供应商',exact=True).first.click()
+                page.locator('#provider-id').fill('draft-preserved')
+                pending_details.pop().continue_()
+                page.wait_for_timeout(500)
+                assert page.locator('#provider-id').input_value()=='draft-preserved','late edit response must not replace a new draft'
+                page.get_by_role('button',name='取消',exact=True).click()
+                page.unroute('**/api/providers/noop-provider',delay_detail)
+
+                page.get_by_role('button',name='新增供应商',exact=True).first.click()
+                page.locator('#provider-id').fill('stale-discovery')
+                page.locator('#provider-api-key').fill('fnos-synthetic-key')
+                page.locator('#provider-base-url').fill(model_provider.base+'/v1')
+                pending_discoveries=[]
+                def delay_first_discovery(route):
+                    pending_discoveries.append(route)
+                page.route('**/api/providers:discover',delay_first_discovery)
+                with page.expect_request('**/api/providers:discover'):
+                    page.get_by_role('button',name='获取模型',exact=True).click()
+                page.locator('#provider-base-url').fill(model_provider.base+'/v2')
+                pending_discoveries.pop().continue_()
+                page.wait_for_timeout(700)
+                assert page.locator('.provider-discover-panel').count()==0,'connection edit must invalidate old model results'
+                page.unroute('**/api/providers:discover',delay_first_discovery)
+                with page.expect_response('**/api/providers:discover'):
+                    page.get_by_role('button',name='获取模型',exact=True).click()
+                page.locator('.provider-discover-panel').wait_for(state='visible')
+                assert page.locator('.provider-discover-panel').get_by_text('third-model',exact=True).is_visible()
+                page.get_by_role('button',name='取消',exact=True).click()
+
+                row=page.locator('.provider-row').filter(has_text='noop-provider')
+                row.get_by_role('button',name='配置',exact=True).click()
+                page.get_by_role('button',name='删除供应商',exact=True).click()
+                deleted=[]
+                def delay_save(route):
+                    if route.request.method=='DELETE':deleted.append(route.request.url)
+                    if route.request.method=='PUT':time.sleep(.7)
+                    route.continue_()
+                page.route('**/api/providers/noop-provider',delay_save)
+                page.get_by_role('button',name='保存更改',exact=True).click()
+                confirm=page.get_by_role('button',name='确认删除',exact=True)
+                assert confirm.is_disabled(),'saving must disable delete confirmation'
+                confirm.evaluate('button => button.click()')
+                page.get_by_text('供应商“noop-provider”已保存。',exact=True).wait_for()
+                assert not deleted,deleted
+                page.unroute('**/api/providers/noop-provider',delay_save)
+                browser.close()
+            request('/api/providers/noop-provider',method='DELETE',expected=204)
+            model_provider.close()
+            print('Provider draft/discovery races and save-delete exclusion passed.',flush=True)
+
+        def a2a_chat(api, model):
+            alias='a2a-probe-provider/'+model
+            created=request(api+'/sessions',{'metadata':{'cwd':str(project)},'agent_config':{'model':alias,'thinking':'low','permission_mode':'manual'}})
+            assert created['code']==0,created
+            sid=created['data']['id']
+            submitted=request(api+f'/sessions/{sid}/prompts',{'content':[{'type':'text','text':'只回复两个字：收到'}],'thinking':'low','permission_mode':'manual'})
+            assert submitted['data']['status'] in ('running','queued','failed'),submitted
+            deadline=time.monotonic()+120
+            while time.monotonic()<deadline:
+                detail=request(api+'/sessions/'+sid)['data']
+                if detail.get('last_turn_outcome') in ('completed','failed','interrupted'):break
+                time.sleep(.25)
+            assert detail.get('last_turn_outcome')=='completed',detail
+            turns=request(api+f'/sessions/{sid}/agents/main/turns')['data']
+            text=json.dumps(turns,ensure_ascii=False)
+            assert '收到' in text,'Kimi session did not return the expected A2A reply'
+            request(api+'/sessions:archive',{'ids':[sid]})
+            print('Kimi session through the discovered A2A provider completed and returned 收到; test session archived.',flush=True)
+
+        def attachment_environment_roundtrip(api, model):
+            report=b'# Report\n\nFNOS_ATTACHMENT_READ_OK\n'
+            boundary='----kimicode-fnOS-markdown-test'
+            multipart=(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="report.md"\r\n'
+                       'Content-Type: text/markdown\r\n\r\n').encode()+report+f'\r\n--{boundary}--\r\n'.encode()
+            uploaded=request(api+'/files',multipart,content_type=f'multipart/form-data; boundary={boundary}')['data']
+            alias=model
+            created=request(api+'/sessions',{'metadata':{'cwd':str(project)},'agent_config':{'model':alias,'thinking':'low','permission_mode':'manual'}})
+            assert created['code']==0,created
+            sid=created['data']['id']
+            content=[
+                {'type':'file','file_id':uploaded['id'],'name':'report.md','media_type':'text/markdown','size':len(report)},
+                {'type':'text','text':'请用工具读取附件 report.md，然后只回复附件中的 FNOS_ 开头哨兵词。'},
+            ]
+            submitted=request(api+f'/sessions/{sid}/prompts',{'content':content,'thinking':'low','permission_mode':'manual'})
+            assert submitted['data']['status'] in ('running','queued','failed'),submitted
+            deadline=time.monotonic()+15
+            persisted=cache/'tmp'/'kimi-code'/'attachments'
+            stored=None
+            while time.monotonic()<deadline:
+                if persisted.is_dir():
+                    stored=next((item for item in persisted.iterdir() if item.is_file() and item.read_bytes()==report),None)
+                if stored is not None:break
+                time.sleep(.1)
+            assert stored is not None,'prompt attachment did not persist across environment leases'
+            reader=subprocess.run([root/'cmd/kimi-code-sandbox','--shared-tmp',cache/'tmp'/'kimi-code',
+                '--project',project,'--','/bin/sh','-c','cat "$1"','probe',f'/tmp/kimi-code/attachments/{stored.name}'],
+                env={'PATH':'/usr/bin:/bin','KIMI_CODE_CACHE_DIR':str(cache)},capture_output=True,timeout=20)
+            assert reader.returncode==0 and reader.stdout==report,(reader.returncode,reader.stdout,reader.stderr)
+            detail=request(api+'/sessions/'+sid)['data']
+            if detail.get('last_turn_outcome') is None:
+                request(api+f'/sessions/{sid}:cancel',{})
+            request(api+f'/sessions/{sid}:delete',{})
+            request(api+'/files/'+uploaded['id'],method='DELETE')
+            print('Real Kimi prompt persisted a Markdown attachment and a fresh fnOS executor read its exact body from the same path.',flush=True)
+
+        def native_management_roundtrip(api, sessions, ids):
+            search=request(api+'/search',{'query':'candidate'})
+            assert search['code']==0,search
+            assert all(item['session_id'] in sessions for item in search['data']['items']),search
+            request(api+'/search',{'query':'candidate','container':{'session_id':'missing'}},expected=403)
+
+            second_id=ids[str(second)];config_dir=second/'config-dir';config_dir.mkdir()
+            renamed=request(api+f'/workspaces/{second_id}',{'name':'Renamed project','additional_dirs':[str(config_dir)]},method='PATCH')
+            assert renamed['code']==0 and renamed['data']['name']=='Renamed project',renamed
+            primary=request(api+f'/workspaces/{second_id}/primary',{'path':str(second)})
+            assert primary['code']==0,primary
+            restored=request(api+f'/workspaces/{second_id}',{'name':'project-two','additional_dirs':[]},method='PATCH')
+            assert restored['code']==0,restored
+            added=request(api+'/workspaces',{'root':str(second),'idempotency_key':'candidate-native-add'})
+            assert added['code']==0,added
+            dirs=request(api+'/workspaces/project-config-dirs?'+urlencode({'root':str(second)}))
+            assert dirs['code']==0,dirs
+            request(api+'/workspaces/missing',{'name':'invalid'},method='PATCH',expected=403)
+
+            request(api+'/capabilities/not-a-capability:request-permissions',{})
+            host=request(api+'/hosts/candidate-host',{'host':'127.0.0.1','name':'Candidate','enabled':False},method='PUT')
+            assert host['code']==0,host
+            assert any(item['id']=='candidate-host' for item in request(api+'/hosts')['data']['hosts'])
+            request(api+'/hosts/candidate-host',method='DELETE')
+
+            server={'name':'candidate-stdio','transport':'stdio','command':'node','args':['server.js'],
+                    'cwd':str(project),'enabled':False}
+            added=request(api+'/mcp/servers',server)
+            assert added['code']==0,added
+            listed=request(api+'/mcp/servers')['data']
+            saved=next(item for item in listed if item['name']=='candidate-stdio')
+            assert saved['config']['command']==str(root/'cmd/kimi-code-sandbox'),saved
+            assert saved['config']['args'][-2:]==['node','server.js'],saved
+            request(api+'/mcp/servers/candidate-stdio',method='DELETE')
+            request(api+'/mcp/servers',server|{'cwd':'/outside'},expected=403)
+
+            assert request(api+'/remote-control')['code']==0
+            assert request(api+'/remote-control',{'enabled':False})['code']==0
+            request(api+'/remote-control',{'enabled':'yes'},expected=403)
+            request(api+'/feedback/1/attachments/session',{'session_id':'missing'},expected=403)
+
+            global_agents=root/'private'/'kimi'/'AGENTS.md'
+            query=urlencode({'path':str(global_agents),'revision':'missing'})
+            written=request(api+'/fs:content?'+query,b'# Candidate global agents\n',method='PUT',content_type='text/plain')
+            assert written['code']==0,written
+            assert request(api+'/fs:content?'+urlencode({'path':str(global_agents)}),raw=True)==b'# Candidate global agents\n'
+            query=urlencode({'path':str(global_agents),'revision':written['data']['revision']})
+            request(api+'/fs:content?'+query,b'',method='PUT',content_type='text/plain')
+            request(api+'/fs:content?path=%2Foutside%2Fsecret',raw=True,expected=403)
+            print('Native search, workspace CRUD, capabilities, SSH, sandboxed MCP, remote-control default-off and scoped global AGENTS.md passed.',flush=True)
+
+        def a2a_ui(api,base,use_existing_key=False):
+            with sync_playwright() as tool:
+                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1440,'height':900})
+                page.goto(origin+'/app/kimicode/#providers')
+                page.get_by_role('button',name='新增供应商',exact=True).first.click()
+                page.locator('#provider-id').fill('a2a-probe-provider')
+                page.locator('#provider-base-url').fill(base)
+                page.get_by_role('button',name='获取模型',exact=True).click()
+                page.locator('.provider-discover-item').first.wait_for(timeout=20000)
+                ids=page.locator('.provider-discover-id').all_inner_texts()
+                assert ids,'A2A must return models'
+                page.screenshot(path=str(shots/'a2a-discovery.png'),full_page=True)
+                page.get_by_role('button',name='全不选',exact=True).click()
+                page.locator('.provider-discover-item').first.locator('input').check()
+                page.get_by_role('button',name='添加所选（1）',exact=True).click()
+                if use_existing_key:
+                    with open(Path.home()/'.kimi-code/config.toml','rb') as file:
+                        api_key=tomllib.load(file)['providers']['agent2api']['api_key']
+                else:
+                    api_key='a2a-no-auth'
+                page.locator('#provider-api-key').fill(api_key)
+                page.get_by_role('button',name='新增供应商',exact=True).click()
+                page.get_by_text('供应商“a2a-probe-provider”已新增。',exact=True).wait_for()
+                models=request('/api/models')['data']['items']
+                assert any(item['model']=='a2a-probe-provider/'+ids[0] for item in models),(ids[0],models)
+                if use_existing_key:a2a_chat(api,ids[0])
+                else:request('/api/providers/a2a-probe-provider',method='DELETE',expected=204)
+                browser.close()
+            print(f'A2A model discovery passed with {len(ids)} new choices; added {ids[0]} for the subsequent native checks.',flush=True)
+
+        # Native settings use constrained field allowlists; generic config and
+        # custom plugin sources stay rejected. Keys are synthetic.
+        def boundary(api):
+            assert request(api+'/oauth/region')['data'].get('region'),api
+            config=request(api+'/config')
+            assert config['code']==0,api
+            auto_title=config['data'].get('auto_session_title',True)
+            saved=request(api+'/config',{'auto_session_title':not auto_title})
+            assert saved['code']==0 and saved['data']['auto_session_title'] is (not auto_title),saved
+            request(api+'/config',{'auto_session_title':auto_title})
+            meta=request(api+'/meta')['data']
+            profile=meta.get('experimental_beta',{}).get('profile')
+            experimental={'notify_user':True} if profile is None else {profile:{'notify_user':True}}
+            assert request(api+'/config',{'experimental':experimental})['code']==0
+            experimental={'notify_user':False} if profile is None else {profile:{'notify_user':False}}
+            request(api+'/config',{'experimental':experimental})
+            preferences=request(api+'/ui-preferences')['data']
+            key='sidebar.pinned_collapsed';original=preferences['values'].get(key,False)
+            changed=request(api+'/ui-preferences',{'ops':[{'op':'set','key':key,'value':not original}],'client_id':'candidate'},method='PATCH')
+            assert changed['code']==0 and changed['data']['changed'][key] is (not original),changed
+            restore={'op':'set','key':key,'value':original} if key in preferences['values'] else {'op':'unset','key':key}
+            request(api+'/ui-preferences',{'ops':[restore],'client_id':'candidate'},method='PATCH')
+            imported=request(api+'/ui-preferences:import',{'values':{},'client_id':'candidate'})
+            assert imported['code']==0,imported
+            for body in ({'default_permission_mode':'auto'},{'default_permission_mode':'yolo'},
+                         {'experimental':{'cli':{'wait_for':False}}},
+                         {'experimental':{'desktop':{'beta':False}}},{'hooks':[]}):
+                assert request(api+'/config',body)['code']==0,body
+            request(api+'/config',{'default_permission_mode':'manual'})
+            for body in ({},{'raw':{'yolo':True}},{'default_permission_mode':'bypass'},
+                         {'extra_skill_dirs':['/tmp']},{'experimental':{'other':{'tower':True}}},
+                         {'auto_session_title':True,'raw':{'hooks':[]}}):
+                request(api+'/config',body,expected=403)
+            request(api+'/ui-preferences',{},method='DELETE',expected=403)
+            for route in ('/providers','/plugins','/plugins/marketplace','/capabilities'):
+                assert request(api+route)['code']==0,route
+            provider_ui(api)
+            provider_regression_ui(api)
+            if a2a_url:a2a_ui(api,a2a_url,a2a_use_existing_key)
+            entries=request(api+'/plugins/marketplace')['data']['entries']
+            entry=next(item for item in entries if not item.get('capability_id') and isinstance(item.get('sha256sum'),str))
+            choice={'marketplace_id':entry['id'],'expected_version':entry['version'],'expected_sha256':entry['sha256sum']}
+            assert request(api+'/plugins/preview',choice,timeout=240)['code']==0
+            installed=request(api+'/plugins',choice,timeout=240)
+            assert installed['code']==0 and installed['data']['id']==entry['id'],installed
+            for action in ('disable','enable','remove'):
+                assert request(api+f"/plugins/{entry['id']}:{action}",{})['data']['ok'] is True
+            assert all(item['id']!=entry['id'] for item in request(api+'/plugins')['data']['plugins'])
+            request(api+'/plugins',{'source':'/tmp/custom-plugin'},expected=403)
+            request(api+'/plugins/preview',{'source':'http://example.test/custom.zip','marketplace_id':'word'},expected=403)
+            request(api+'/plugins',{'expected_version':'1.0.0'},expected=403)
+            assert request(api+'/capabilities/not-a-capability:install',{})['code']!=0
+            assert request(api+'/capabilities/not-a-capability:request-permissions',{})['code']!=0
+
+        def offline_provider_boundary():
+            assert request('/api/status')['service']=='stopped'
+            model_provider=ModelProvider()
+            with sync_playwright() as tool:
+                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1280,'height':800})
+                page.goto(origin+'/app/kimicode/#providers')
+                page.get_by_role('button',name='新增供应商',exact=True).first.wait_for()
+                assert not page.get_by_text('请先启动 Kimi 服务',exact=False).count()
+                page.get_by_role('button',name='新增供应商',exact=True).first.click()
+                page.locator('#provider-id').fill('offline-test-provider')
+                page.locator('#provider-api-key').fill('fnos-synthetic-key')
+                page.locator('#provider-base-url').fill(model_provider.base+'/v1')
+                page.locator('[id^="model-"][id$="-id"]').fill('offline-model')
+                page.locator('[id^="model-"][id$="-context"]').fill('128000')
+                page.get_by_role('button',name='新增供应商',exact=True).click()
+                page.get_by_text('供应商“offline-test-provider”已新增。',exact=True).wait_for()
+                page.screenshot(path=str(shots/'providers-offline-stopped.png'),full_page=True)
+                browser.close()
+            detail=request('/api/providers/offline-test-provider')['data']
+            assert detail['has_api_key'] is True and 'api_key' not in detail,detail
+            update={'id':'offline-test-provider','type':'openai','base_url':model_provider.base+'/v1','default_model':'offline-model','models':[{'model':'offline-model','max_context_size':256000,'capabilities':['thinking','tool_use'],'support_efforts':['low','high']}]}
+            updated=request('/api/providers/offline-test-provider',update,method='PUT')
+            assert updated['data']['provider']['has_api_key'] is True,updated
+            discovered=request('/api/providers:discover',{'provider_id':'offline-test-provider','type':'openai','base_url':model_provider.base+'/v1'})
+            assert any(item['id']=='discovered-model' for item in discovered['items']),discovered
+            model=next(item for item in request('/api/models')['data']['items'] if item['model']=='offline-test-provider/offline-model')
+            assert model['capabilities']==['thinking','tool_use'] and model['support_efforts']==['low','high'],model
+            request('/api/providers/offline-test-provider',method='DELETE',expected=204)
+            request('/api/providers',{
+                'id':'offline-noop-provider','type':'openai','api_key':'fnos-synthetic-key','base_url':model_provider.base+'/v1',
+                'models':[{'model':'offline-noop-model','max_context_size':128000,'capabilities':['thinking'],
+                           'support_efforts':['medium'],'default_effort':'medium','max_output_size':8192,'adaptive_thinking':True}]
+            },expected=201)
+            with sync_playwright() as tool:
+                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1280,'height':800})
+                page.goto(origin+'/app/kimicode/#providers')
+                row=page.locator('.provider-row').filter(has_text='offline-noop-provider')
+                row.get_by_role('button',name='配置',exact=True).click()
+                page.get_by_role('button',name='保存更改',exact=True).click()
+                page.get_by_text('供应商“offline-noop-provider”已保存。',exact=True).wait_for()
+                browser.close()
+            model=next(item for item in request('/api/models')['data']['items'] if item['model']=='offline-noop-provider/offline-noop-model')
+            assert model['default_effort']=='medium' and model['max_output_size']==8192 and model['adaptive_thinking'] is True,model
+            request('/api/providers/offline-noop-provider',method='DELETE',expected=204)
+            model_provider.close()
+            print('Stopped-service provider UI/API CRUD and stored-key discovery passed without starting Kimi.',flush=True)
+
+        def workspace_removal_ui():
+            moved=root/'project-two-moved';second.rename(moved)
+            with sync_playwright() as tool:
+                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':375,'height':812})
+                page.goto(origin+'/app/kimicode/#authorization')
+                row=page.locator('.info-row').filter(has_text=str(second))
+                row.get_by_role('button',name='移除授权',exact=True).click()
+                dialog=page.get_by_role('dialog',name='确认移除工作区授权',exact=True)
+                dialog.get_by_text('此操作不会删除 NAS 上的目录或文件。',exact=False).wait_for()
+                page.screenshot(path=str(shots/'workspace-removal-375-light.png'),full_page=True)
+                dialog.get_by_role('button',name='确认移除授权',exact=True).click()
+                page.get_by_text('已移除工作区授权，目录及文件均未改动。',exact=True).wait_for()
+                assert page.evaluate("document.activeElement === document.querySelector('h1')"),'removed workspace must return focus to the page heading'
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'),'workspace removal must not overflow mobile viewport'
+                browser.close()
+            state=request('/api/status')
+            assert [item['path'] for item in state['projects']]==[str(project)],state
+            assert (moved/'sentinel-two').read_text()=='second workspace'
+            plugin=request('/api/plugin/fnos/state')
+            assert plugin['authorized'] is True and plugin['paths']==[str(project)],plugin
+            assert request('/api/plugin/fnos/file',{'path':str(project/'sentinel')},raw=True)==b'untouched'
+            print('Invalid workspace removal preserved files, restored the remaining workspace, and managed mobile focus.',flush=True)
+
+        def pagination_boundary():
+            for number in range(1,24):
+                version=f'0.0.{number:02d}'
+                engine_id=version+'-o1'
+                directory=private/'engines'/engine_id
+                directory.mkdir(parents=True)
+                (directory/'engine.json').write_text(json.dumps({'id':engine_id,'version':version,'device_login':False,'source':'official'}))
+            first=request('/api/engines?offset=0&limit=10')
+            second=request('/api/engines?offset=10&limit=10')
+            third=request('/api/engines?offset=20&limit=10')
+            assert first['total']==second['total']==third['total']==24
+            assert len(first['items'])==len(second['items'])==10 and len(third['items'])==4,(first,second,third)
+            assert first['items'][0]['id']=='0.0.01-o1' and second['items'][0]['id']=='0.0.11-o1' and third['items'][-1]['id']==entry['id']
+            with sync_playwright() as tool:
+                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1280,'height':800})
+                selected=[]
+                def select(route):
+                    selected.append(json.loads(route.request.post_data)['id'])
+                    route.fulfill(status=204,body='')
+                page.route('**/api/engines/select',select)
+                page.goto(origin+'/app/kimicode/')
+                page.get_by_role('button',name='管理',exact=True).click()
+                assert page.locator('dialog[open]').count()==0,'service versions must stay inline'
+                page.locator('.engine-row').first.wait_for()
+                assert page.locator('.engine-row').count()==10
+                assert page.get_by_text('第 1 / 3 页 · 共 24 个版本',exact=True).is_visible()
+                page.get_by_role('button',name='下一页',exact=True).click()
+                page.get_by_text('第 2 / 3 页 · 共 24 个版本',exact=True).wait_for()
+                assert page.locator('.engine-row').count()==10
+                page.screenshot(path=str(shots/'engines-page-2.png'),full_page=True)
+                page.get_by_role('button',name='下一页',exact=True).click()
+                page.get_by_text('第 3 / 3 页 · 共 24 个版本',exact=True).wait_for()
+                assert page.locator('.engine-row').count()==4
+                page.get_by_role('button',name='上一页',exact=True).click()
+                page.get_by_text('第 2 / 3 页 · 共 24 个版本',exact=True).wait_for()
+                row=page.locator('.engine-row').filter(has_text='0.0.12-o1')
+                row.get_by_role('button',name='切换到此版本',exact=True).click()
+                page.get_by_text('已切换，启动服务后即可打开工作台。',exact=True).wait_for()
+                assert selected==['0.0.12-o1'],selected
+                browser.close()
+            print('Engine pagination passed 24 entries over three real API pages; the page-two switch targeted 0.0.12-o1.',flush=True)
+
+        def home_state():
+            home=private/'kimi'
+            return sorted((str(p.relative_to(home)),p.stat().st_size) for p in home.rglob('*') if p.is_file())
+
+        # Starts the real native device-code flow through the proxy, checks the
+        # verification URL and user code, then cancels. Never completes
+        # authorization and never reads or prints credentials.
+        def oauth_flow(api):
+            data=request(api+'/oauth/login',{})['data'];url=urlsplit(data['verification_uri'])
+            code=data['user_code']
+            assert data['status']=='pending' and data['flow_id'],data
+            assert 4<=len(code)<=32 and all(c.isalnum() or c=='-' for c in code),code
+            assert 15<=data.get('expires_in',0)<=3600,data
+            assert url.scheme=='https' and url.hostname in ('www.kimi.com','www.kimi.ai') and url.path=='/code/authorize_device' and not url.query,data['verification_uri']
+            if data.get('verification_uri_complete'): assert code in data['verification_uri_complete'],data
+            # A fresh flow becomes cancellable shortly after it is created; an
+            # immediate DELETE may land before that and be ignored, while a
+            # repeated DELETE stays idempotent. Confirm the cancellation by
+            # polling rather than trusting the DELETE response body.
+            poll={'status':None}
+            for _ in range(5):
+                time.sleep(.3)
+                request(api+'/oauth/login',method='DELETE')
+                poll=request(api+'/oauth/login')['data']
+                if poll.get('status')=='cancelled': break
+            assert poll.get('status')=='cancelled',poll
+            # Engine logs and cache locks change during any run; credentials
+            # must not.
+            assert not any(entry.startswith('credentials') for entry,_ in home_state()),'oauth probe must not write credentials'
+            assert request(api+'/oauth/usage')['data']['kind']=='error'
+            assert request('/api/status')['authenticated'] is False
+            print('Native OAuth device-code flow answered with a verification URL and user code, then was cancelled; no credentials written.',flush=True)
+
+        assert request('/api/status')['engine_installed'] is False
+        empty_engines=request('/api/engines')
+        assert empty_engines['items']==[] and empty_engines['current'] is None and empty_engines['bundled'] is None,empty_engines
+        assert empty_engines['total']==0 and empty_engines['offset']==0 and empty_engines['limit']==10,empty_engines
+        request('/api/engines?limit=11',expected=400)
+        request('/api/engines/catalog?limit=0',expected=400)
+        catalog=request('/api/engines/catalog')
+        assert isinstance(catalog,dict) and len(catalog['items'])==1 and catalog['total']==1,catalog
+        assert catalog['offset']==0 and catalog['limit']==10 and catalog['items'][0]['installed'] is False,catalog
+        entry=catalog['items'][0]
+        assert entry['id']==f"{entry['version']}-o1" and entry['source']=='official',entry
+        assert entry['device_login'] is False and 'verified' not in entry,entry
+        shots=Path(__file__).resolve().parent.parent/'.local-dev';shots.mkdir(exist_ok=True)
+
+        # Empty-panel acceptance over the four shipped viewport/theme
+        # combinations: the engine picker and enable action stay hidden while
+        # nothing is installed, content never overflows horizontally, exactly
+        # the service-version entry carries aria-current, and on mobile the
+        # floating bottom navigation stays within the safe area at most 24px
+        # above the bottom without covering scrolled content behind touch
+        # targets of at least 44px. An open engine dialog renders in the top
+        # layer above the navigation, so it is validated separately for
+        # viewport fit and unclipped content, and the bottom-navigation
+        # occlusion check runs only when no dialog is open. One screenshot per
+        # combination is saved to .local-dev for review.
+        def five_column_nav(page,label,scheme):
+            layout=page.evaluate('''() => { const nav=document.querySelector('.section-nav'); const links=Array.from(nav.querySelectorAll('a')).map(a=>{const r=a.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,width:r.width,height:r.height}}); return {links,scroll:nav.scrollWidth,client:nav.clientWidth}; }''')
+            links=layout['links']
+            assert len(links)==5,(label,scheme,'bottom navigation must contain five links',layout)
+            assert len({round(item['top']) for item in links})==1,(label,scheme,'five navigation links must share one row',layout)
+            widths=[item['width'] for item in links]
+            assert max(widths)-min(widths)<=1,(label,scheme,'five navigation columns must be equal width',layout)
+            assert all(item['height']>=44 for item in links),(label,scheme,'navigation touch targets must remain at least 44px',layout)
+            assert layout['scroll']<=layout['client']+1,(label,scheme,'five-column navigation must not overflow',layout)
+
+        def panel_checks(page,label,scheme):
+            assert not page.get_by_text('启用选中版本').is_visible(),(label,scheme,'enable action must stay hidden without engines')
+            assert not page.get_by_text('选择版本',exact=True).is_visible() and not page.get_by_text('暂无已安装版本').is_visible(),(label,scheme,'version picker must stay hidden without engines')
+            overflow=page.evaluate('() => ({inner:window.innerWidth,doc:document.documentElement.scrollWidth,body:document.body.scrollWidth})')
+            width=page.viewport_size['width']+1
+            assert overflow['doc']<=width and overflow['body']<=width,(label,scheme,'horizontal overflow',overflow)
+            marks=page.evaluate('''() => Array.from(document.querySelectorAll('nav a')).map(a => [a.textContent.trim(),a.getAttribute('aria-current')||''])''')
+            assert [mark for mark in marks if mark[1]]==[['服务版本','page']],(label,scheme,'exactly the service-version entry must be marked current',marks)
+            # A native dialog renders in the top layer above the navigation, so
+            # its content is validated against its own scroll region instead of
+            # the bottom-navigation occlusion check.
+            modal=page.evaluate('''() => { const dialog=document.querySelector('dialog[open]'); if (!dialog) return null; const box=dialog.querySelector('.modal-box')||dialog; const candidates=[dialog.querySelector('.modal-box'),dialog.querySelector('.dialog-body'),dialog].filter(Boolean); const scrollable=el => { const s=getComputedStyle(el); return (s.overflowY==='auto'||s.overflowY==='scroll')&&el.scrollHeight>el.clientHeight+1; }; const scroller=candidates.find(scrollable)||dialog; scroller.scrollTo({top:scroller.scrollHeight,behavior:'instant'}); let lowest=null; for (const el of box.querySelectorAll('*')) { const r=el.getBoundingClientRect(), s=getComputedStyle(el); const interactive=/^(BUTTON|A|INPUT|SELECT|TEXTAREA)$/.test(el.tagName); if (s.visibility==='hidden'||r.width<=0||r.height<=0) continue; if (!interactive&&(el.children.length||!el.textContent.trim())) continue; if (!lowest||r.bottom>lowest.bottom) lowest={bottom:r.bottom,tag:el.tagName,text:(el.textContent||'').trim().slice(0,30),el:el}; } if (!lowest) return {box:null}; let clipBottom=scroller.getBoundingClientRect().bottom; for (let p=lowest.el.parentElement; p; p=p.parentElement) { const s=getComputedStyle(p); if (s.overflowY!=='visible') { clipBottom=Math.min(clipBottom,p.getBoundingClientRect().bottom); break; } if (p===box) break; } const br=box.getBoundingClientRect(); return {box:{top:br.top,bottom:br.bottom,left:br.left,right:br.right},scroller:{bottom:scroller.getBoundingClientRect().bottom,scrollTop:scroller.scrollTop,scrollHeight:scroller.scrollHeight,clientHeight:scroller.clientHeight},lowest:{bottom:lowest.bottom,clipBottom:clipBottom,tag:lowest.tag,text:lowest.text},inner:window.innerHeight,innerWidth:window.innerWidth}; }''')
+            if modal is not None:
+                assert modal['box'] is not None,(label,scheme,'open dialog must expose visible content',modal)
+                assert -1<=modal['box']['top'] and modal['box']['bottom']<=modal['inner']+1 and modal['box']['left']>=-1 and modal['box']['right']<=modal['innerWidth']+1,(label,scheme,'engine dialog must stay within the viewport',modal)
+                assert modal['lowest']['bottom']<=modal['lowest']['clipBottom']+1 and modal['scroller']['scrollTop']>=modal['scroller']['scrollHeight']-modal['scroller']['clientHeight']-1,(label,scheme,'dialog content must stay reachable without clipping',modal)
+            if label!='mobile': return
+            five_column_nav(page,label,scheme)
+            nav=page.evaluate('''() => { let nav=null; for (const el of document.querySelectorAll('nav')) { const r=el.getBoundingClientRect(); if (r.width>0&&r.height>0&&(!nav||r.top>nav.top)) nav={top:r.top,bottom:r.bottom}; } return {nav:nav,inner:window.innerHeight}; }''')
+            assert nav['nav'] and -1<=nav['inner']-nav['nav']['bottom']<=24,(label,scheme,'bottom navigation must stay within the safe area at most 24px above the bottom',nav)
+            small=page.evaluate('''() => Array.from(document.querySelectorAll('button, nav a')).flatMap(el => { const r=el.getBoundingClientRect(), s=getComputedStyle(el); if (s.visibility==='hidden'||r.width<=0||r.height<=0) return []; return r.width<44||r.height<44 ? [[el.tagName,(el.textContent||'').trim().slice(0,24),r.width,r.height]] : []; })''')
+            assert not small,(label,scheme,'touch targets must stay at least 44px',small)
+            if modal is None:
+                covered=page.evaluate('''() => { let navTop=null; for (const el of document.querySelectorAll('nav')) { const r=el.getBoundingClientRect(); if (r.width>0&&r.height>0&&r.top>innerHeight/2&&(navTop===null||r.top>navTop)) navTop=r.top; } window.scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'}); let lowest=null; for (const el of document.querySelector('main').querySelectorAll('*')) { const r=el.getBoundingClientRect(); if (r.width<=0||r.height<=0||getComputedStyle(el).visibility==='hidden'||el.children.length||!el.textContent.trim()) continue; if (!lowest||r.bottom>lowest.bottom) lowest={bottom:r.bottom,tag:el.tagName,text:el.textContent.trim().slice(0,30)}; } return {navTop:navTop,lowest:lowest}; }''')
+                assert covered['navTop'] is not None and covered['lowest'] and covered['lowest']['bottom']<=covered['navTop']+1,(label,scheme,'bottom navigation must not cover scrolled content',covered)
+        with sync_playwright() as tool:
+            browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+            kept=None
+            for label,viewport in (('desktop',{'width':1440,'height':900}),('mobile',{'width':375,'height':812})):
+                for scheme in ('light','dark'):
+                    context=browser.new_context(extra_http_headers=HEADERS,viewport=viewport,color_scheme=scheme,device_scale_factor=2 if label=='mobile' else 1,is_mobile=label=='mobile',has_touch=label=='mobile')
+                    page=context.new_page()
+                    page.goto(origin+'/app/kimicode/')
+                    page.get_by_text('尚未安装引擎',exact=True).wait_for()
+                    # Surfaces key off html[data-theme]; mirror the emulated scheme onto the attribute so both mechanisms agree.
+                    page.evaluate('scheme => { document.documentElement.dataset.theme = scheme }',scheme)
+                    panel_checks(page,label,scheme)
+                    page.screenshot(path=str(shots/f'panel-0.5.0-{scheme}-{label}.png'),full_page=True)
+                    if kept is None: kept=page
+                    else: context.close()
+            page=kept
+            page.get_by_role('button',name='检查官方更新').last.click()
+            page.get_by_role('button',name=f"下载 {entry['id']}").wait_for(timeout=30000)
+            page.get_by_text('官方 · 下载后本地校验',exact=True).wait_for()
+            assert page.get_by_text('导入离线包').count()==0,'offline import entry must stay removed'
+            page.context.close()
+            for size in ('desktop','mobile'):
+                light=(shots/f'panel-0.5.0-light-{size}.png').read_bytes()
+                assert light!=(shots/f'panel-0.5.0-dark-{size}.png').read_bytes(),f'light and dark panel screenshots must differ for {size}'
+            browser.close()
+        print('Empty panel passed desktop/mobile light/dark acceptance; four screenshots saved to .local-dev for review.',flush=True)
+        print(f'Official stable {entry["id"]} is listed as official; content is verified locally after download.',flush=True)
+        meta=request('/api/engines/download',{'id':entry['id']},timeout=600);assert meta['id']==entry['id'],meta
+        assert {entry['id']}<={item['id'] for item in request('/api/engines')['items']}
+        request('/api/engines/select',{'id':entry['id']},expected=204)
+        assert request('/api/status')['kimi_version']==entry['version']
+        assert request('/api/engines/catalog')['items'][0]['installed'] is True
+        request('/api/project',{'path':str(project)},expected=204)
+        request('/api/project',{'path':str(second)},expected=204)
+        state=request('/api/status')
+        assert [item['path'] for item in state['projects']]==[str(item) for item in projects],state
+        with sync_playwright() as tool:
+            browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+            page=browser.new_page(extra_http_headers=HEADERS)
+            page.goto(origin+'/app/kimicode/')
+            page.get_by_text('项目授权',exact=True).click()
+            page.get_by_text('已授权工作区',exact=True).wait_for()
+            for item in projects: page.get_by_text(str(item),exact=True).wait_for(state='visible')
+            assert page.get_by_role('button',name='核对并新增工作区',exact=True).is_visible()
+            assert page.get_by_text('确认切换项目').count()==0 and page.get_by_role('button',name='切换').count()==0
+            page.screenshot(path=str(shots/'workspaces-0.5.0.png'),full_page=True)
+            browser.close()
+        plugin_focus_ui()
+        api=start(entry['version'])
+        workspaces=request(api+'/workspaces')['data']['items']
+        ids={item['root']:item['id'] for item in workspaces}
+        assert len(ids)==len(projects) and set(ids)=={str(item) for item in projects},workspaces
+        attachment_provider=ModelProvider()
+        created_provider=request(api+'/providers',{'id':'attachment-probe-provider','type':'openai','api_key':'fnos-synthetic-key',
+            'base_url':attachment_provider.base+'/v1','default_model':'attachment-model',
+            'models':[{'model':'attachment-model','max_context_size':128000,'capabilities':['tool_use']}]},expected=201)
+        assert created_provider['code']==0,created_provider
+        attachment_environment_roundtrip(api,'attachment-probe-provider/attachment-model')
+        request(api+'/providers/attachment-probe-provider',method='DELETE',expected=204)
+        attachment_provider.close()
+        sessions=[]
+        for item in projects:
+            reply=request(api+'/sessions',{'workspace_id':ids[str(item)],'metadata':{'cwd':str(item)}});assert reply['code']==0,reply
+            sid=reply['data']['id'];sessions.append(sid)
+            detail=request(api+'/sessions/'+sid)['data'];assert detail['workspace_root']==str(item),detail
+        assert {item['id'] for item in request(api+'/sessions')['data']['items']}>={*sessions}
+        forked=request(api+f'/sessions/{sessions[0]}:fork',{'title':'candidate-fork'})
+        assert forked['code']==0 and forked['data']['workspace_root']==str(project),forked
+        forked_id=forked['data']['id']
+        deleted=request(api+f'/sessions/{forked_id}:delete',{})
+        assert deleted['code']==0,deleted
+        compacted=request(api+f'/sessions/{sessions[0]}:compact',{})
+        assert compacted['code'] in (0,40910),compacted
+        request(api+'/sessions',{'metadata':{'cwd':str(project)},'worktree':{'mode':'isolated'}},expected=403)
+        request(api+f'/sessions/{sessions[0]}/worktree:retry',{'mode':'isolated'},expected=403)
+        request(api+f'/sessions/{sessions[0]}:delete',{'remove_worktree':True},expected=403)
+        request(api+f'/sessions/{sessions[0]}/profile',{'metadata':{'cwd':str(second)}},expected=403)
+        initial=request(api+f'/sessions/{sessions[0]}/profile',{})
+        assert initial['data']['agent']['permission_mode']=='manual',initial
+        for mode in ('auto','yolo','manual'):
+            changed=request(api+f'/sessions/{sessions[0]}/profile',{'agent_config':{'permission_mode':mode}})
+            assert changed['code']==0 and changed['data']['agent']['permission_mode']==mode,changed
+        meta=request(api+'/meta')['data'];profile=meta.get('experimental_beta',{}).get('profile')
+        experimental={'tower':True} if profile is None else {profile:{'tower':True}}
+        assert request(api+'/config',{'experimental':experimental})['code']==0
+        request('/api/service/stop',{},expected=204)
+        api=start(entry['version'],hold=False)
+        tower=request(api+f'/sessions/{sessions[0]}/profile',{'agent_config':{'tower_mode':True}})
+        assert tower['code']==0 and tower['data']['agent']['tower_mode'] is True,tower
+        tower=request(api+f'/sessions/{sessions[0]}/profile',{'agent_config':{'tower_mode':False}})
+        assert tower['code']==0 and tower['data']['agent']['tower_mode'] is False,tower
+        experimental={'tower':False} if profile is None else {profile:{'tower':False}}
+        request(api+'/config',{'experimental':experimental})
+        request(api+f'/sessions/{sessions[0]}/profile',{'agent_config':{'permission_mode':'bypass'}},expected=403)
+        request(api+f'/sessions/{sessions[0]}/steer',{'content':[],'permission_mode':'bypass'},expected=403)
+        request(api+'/sessions',{'metadata':{'cwd':str(root/'outside')}},expected=403)
+        request(api+'/sessions',{'metadata':{'cwd':str(project)},'workspace_root':str(second)},expected=403)
+        request(api+'/sessions',{'agent_config':{'permission_mode':'manual'}},expected=403)
+        assert (project/'sentinel').read_text()=='untouched'
+        native_management_roundtrip(api,sessions,ids)
+        if a2a_use_existing_key:request('/api/providers/a2a-probe-provider',method='DELETE',expected=204)
+        request('/api/service/stop',{},expected=204)
+        pagination_boundary()
+        offline_provider_boundary()
+        workspace_removal_ui()
+        print('Two native workspaces, workspace-bound sessions, controlled NAS files, and read-only provider/plugin APIs passed.',flush=True)
+        print('Official download with local verification, selection, project authorization, workbench /meta and WS 101 passed.',flush=True)
+
+
+def main():
+    parser=argparse.ArgumentParser(description='Run the audited FPK through the official online engine scenario.')
+    parser.add_argument('fpk',type=Path)
+    parser.add_argument('--oauth-probe',action='store_true',help='also start the real native OAuth device-code flow through the proxy once after the official engine starts, verify the verification URL and user code, then cancel; needs network, stays off by default, and never completes authorization or reads credentials')
+    parser.add_argument('--a2a-url',help='optional real OpenAI-compatible base URL for a click-to-discover UI probe; the test provider is deleted afterwards')
+    parser.add_argument('--a2a-use-existing-key',action='store_true',help='with --a2a-url, use the existing agent2api credential in memory for a real Kimi chat probe; never print or persist it in the test record')
+    args=parser.parse_args()
+    # The sandbox mounts a private tmpfs at /tmp. Exercise the installed layout on a NAS volume.
+    with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent/'out') as tmp:
+        root=Path(tmp);target=root/'target';target.mkdir()
+        # audit FPK before extracting files that will execute.
+        subprocess.run(['bash',Path(__file__).with_name('audit.sh'),args.fpk],check=True)
+        with tarfile.open(args.fpk) as outer:
+            outer.extractall(root);
+        with tarfile.open(root/'app.tgz') as inner: inner.extractall(target)
+        official_flow(root,target,args.oauth_probe,args.a2a_url,args.a2a_use_existing_key)
+
+
+if __name__=='__main__': main()

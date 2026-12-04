@@ -1,0 +1,18 @@
+diff --git a/apps/desktop/src/renderer/api/config.ts b/apps/desktop/src/renderer/api/config.ts
+--- a/apps/desktop/src/renderer/api/config.ts
++++ b/apps/desktop/src/renderer/api/config.ts
+@@ -28,7 +28,13 @@ export function readKimiApiConfig(): KimiApiConfig {
+ }
+ 
+ function webBasePath(): string {
+-  return desktopVariant ? '' : import.meta.env.BASE_URL.replace(/\/$/, '');
++  if (desktopVariant) return '';
++  const base = import.meta.env.BASE_URL.replace(/\/$/, '');
++  const instance = base && typeof document !== 'undefined'
++    ? document.querySelector<HTMLMetaElement>('meta[name="fnos-instance"]')?.content
++    : undefined;
++  if (instance && /^[0-9a-f-]+$/.test(instance)) return `${base}/instance/${instance}`;
++  return base;
+ }
+ 
+ function defaultServerOrigin(): string {

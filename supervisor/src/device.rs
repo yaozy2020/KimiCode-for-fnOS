@@ -39,7 +39,7 @@ pub struct Code {
 }
 
 pub fn supported(version: &str) -> bool {
-    version == "2.7.3"
+    matches!(version, "2.7.3" | "2.8.1")
 }
 
 pub fn authenticated(home: &Path) -> bool {
@@ -83,9 +83,9 @@ pub struct Login {
 
 impl Login {
     pub fn start(config: &Config) -> std::io::Result<Self> {
+        let mut command = config.command()?;
         let mut group = Group::spawn(
-            config
-                .command()
+            command
                 .arg("login")
                 .current_dir(&config.kimi_home)
                 .stdout(Stdio::null())
@@ -125,6 +125,15 @@ impl Login {
     }
 }
 
+/// Failure lines written by the upstream login flow: `Login cancelled.` on
+/// abort, `Login cancelled: <message>` when authorization is denied and
+/// `Login failed: <message>` for other errors.
+fn login_failure(line: &str) -> bool {
+    line.starts_with("Login cancelled.")
+        || line.starts_with("Login cancelled:")
+        || line.starts_with("Login failed:")
+}
+
 async fn read_status(
     group: &mut Group,
     stderr: &mut BufReader<tokio::process::ChildStderr>,
@@ -152,7 +161,7 @@ async fn read_status(
             }
         };
         let line = line.trim_end_matches(['\n', '\r']);
-        if line.starts_with("Login cancelled:") || line.starts_with("Login failed:") {
+        if login_failure(line) {
             return Status::Error {
                 error: "Kimi 设备授权失败或被拒绝，请重新获取设备码",
             };
@@ -229,4 +238,118 @@ fn verified_code(url: Option<Url>, code: Option<String>, seconds: u64) -> Option
         expires_at: SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() + seconds,
         interval: 3,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USER_CODE: &str = "ABCD-1234";
+
+    fn device_url(user_code: &str) -> Url {
+        Url::parse(&format!(
+            "https://www.kimi.com/code/authorize_device?user_code={user_code}"
+        ))
+        .unwrap()
+    }
+
+    fn device() -> Option<Url> {
+        Some(device_url(USER_CODE))
+    }
+
+    fn code() -> Option<String> {
+        Some(USER_CODE.to_owned())
+    }
+
+    #[test]
+    fn accepts_valid_device_code() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let device = verified_code(device(), code(), 300).expect("valid device code");
+        assert_eq!(device.user_code, USER_CODE);
+        assert_eq!(
+            device.verification_uri,
+            "https://www.kimi.com/code/authorize_device?user_code=ABCD-1234"
+        );
+        assert_eq!(device.interval, 3);
+        assert!(device.expires_at > now);
+    }
+
+    #[test]
+    fn accepts_alternate_host_and_range_boundaries() {
+        let url = Url::parse("https://www.kimi.ai/code/authorize_device?user_code=A1-2").unwrap();
+        assert!(verified_code(Some(url), Some("A1-2".to_owned()), 15).is_some());
+        let longest = "A".repeat(32);
+        assert!(verified_code(Some(device_url(&longest)), Some(longest), 3600).is_some());
+    }
+
+    #[test]
+    fn rejects_missing_url_or_code() {
+        assert!(verified_code(None, code(), 300).is_none());
+        assert!(verified_code(device(), None, 300).is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_verification_urls() {
+        for url in [
+            "http://www.kimi.com/code/authorize_device?user_code=ABCD-1234",
+            "https://evil.example.com/code/authorize_device?user_code=ABCD-1234",
+            "https://kimi.com/code/authorize_device?user_code=ABCD-1234",
+            "https://www.kimi.com:8443/code/authorize_device?user_code=ABCD-1234",
+            "https://user:secret@www.kimi.com/code/authorize_device?user_code=ABCD-1234",
+            "https://www.kimi.com/code/authorize_device?user_code=ABCD-1234#top",
+            "https://www.kimi.com/oauth/authorize?user_code=ABCD-1234",
+            "https://www.kimi.com/code/authorize_device",
+            "https://www.kimi.com/code/authorize_device?code=ABCD-1234",
+            "https://www.kimi.com/code/authorize_device?user_code=DIFFERENT",
+            "https://www.kimi.com/code/authorize_device?user_code=ABCD-1234&region=global",
+        ] {
+            assert!(
+                verified_code(Url::parse(url).ok(), code(), 300).is_none(),
+                "should reject {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_user_codes() {
+        for code in ["AB1", &"A".repeat(33), "ABCD_1234", "ABCD 1234"] {
+            assert!(
+                verified_code(Some(device_url(code)), Some(code.to_owned()), 300).is_none(),
+                "should reject {code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_expiry_outside_supported_range() {
+        for seconds in [0, 14, 3601] {
+            assert!(
+                verified_code(device(), code(), seconds).is_none(),
+                "should reject expires in {seconds}s"
+            );
+        }
+    }
+
+    #[test]
+    fn recognises_login_failure_prefixes() {
+        for line in [
+            "Login cancelled.",
+            "Login cancelled: Authorization denied: The resource owner denied the request",
+            "Login failed: connect ECONNREFUSED",
+        ] {
+            assert!(login_failure(line), "should detect {line}");
+        }
+        for line in [
+            "Logged in to Kimi.",
+            "Login cancelled",
+            "Login failed.",
+            "Opening browser for Kimi device login: https://www.kimi.com/code/authorize_device",
+            "Waiting for authorization to complete…",
+        ] {
+            assert!(!login_failure(line), "should ignore {line}");
+        }
+    }
 }

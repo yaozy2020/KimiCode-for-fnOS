@@ -39,8 +39,13 @@ pub struct Project {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Saved {
+    #[serde(default)]
+    pub engine: Option<String>,
     pub owner: Option<Account>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    #[serde(default)]
+    pub projects: Vec<Project>,
 }
 
 pub struct Store {
@@ -54,11 +59,16 @@ impl Store {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let saved = match read_private(&root.join("state.json"), 64 * 1024) {
+        let mut saved: Saved = match read_private(&root.join("state.json"), 64 * 1024) {
             Ok(data) => serde_json::from_slice(&data)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Saved::default(),
             Err(error) => return Err(error),
         };
+        if let Some(project) = saved.project.take()
+            && !saved.projects.iter().any(|item| item.path == project.path)
+        {
+            saved.projects.push(project);
+        }
         Ok((
             Self {
                 root: root.to_path_buf(),
@@ -241,7 +251,7 @@ fn forbidden(path: &Path, config: &Config) -> bool {
         || [
             Some(config.data.as_path()),
             Some(config.kimi_home.as_path()),
-            Some(config.binary.as_path()),
+            config.binary.as_deref(),
             config.package_root.as_deref(),
         ]
         .into_iter()

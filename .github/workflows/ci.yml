@@ -3,6 +3,9 @@ name: CI
 on:
   pull_request:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
@@ -24,37 +27,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
-      - name: Verify tracked executable modes
-        run: |
-          fail=0
-          for file in cmd/main cmd/install_init cmd/install_callback cmd/upgrade_init \
-                      cmd/upgrade_callback cmd/uninstall_init cmd/uninstall_callback \
-                      cmd/config_init cmd/config_callback cmd/kimi-code-managed \
-                      cmd/kimi-code-sandbox scripts/build.sh scripts/audit.sh \
-                      tools/resolve-fnpack.py; do
-            mode=$(git ls-files -s "$file" | awk '{print $1}')
-            if [ "$mode" != 100755 ]; then
-              echo "::error::$file must have git mode 100755, found ${mode:-missing}"
-              fail=1
-            fi
-          done
-          exit "$fail"
-      - name: Static source and package audit
-        run: bash scripts/audit.sh --static
-      - name: Upstream monitor regressions
-        run: python3 -B scripts/test-check-upstream.py
-      - name: Official fnpack resolver regressions
-        run: python3 -B tools/test-resolve-fnpack.py
-      - name: Rust checks
-        working-directory: supervisor
-        run: |
-          cargo fmt --check
-          cargo check --locked
-          cargo clippy --locked -- -D warnings
-      - name: Management web build
-        run: |
-          npm ci --prefix web --registry="${NPM_REGISTRY}" --no-audit --no-fund
-          npm run build --prefix web
+      - name: Run project checks
+        run: bash scripts/validate.sh
         env:
           NPM_REGISTRY: ${{ vars.NPM_REGISTRY || 'https://registry.npmjs.org' }}
 
@@ -75,7 +49,7 @@ jobs:
       - name: Install native build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools zstd
+          sudo apt-get install -y musl-tools
           rustup target add x86_64-unknown-linux-musl
           corepack enable
       - name: Resolve official fnpack
@@ -84,7 +58,7 @@ jobs:
           python3 tools/resolve-fnpack.py "$RUNNER_TEMP/fnpack"
       - name: Build twice and audit unsigned candidate FPK
         run: |
-          export PATH="$RUNNER_TEMP/fnpack:$PATH" FPK_SIGN=0
+          export PATH="$RUNNER_TEMP/fnpack:$PATH"
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           mkdir -p "$RUNNER_TEMP/kimi-first" "$RUNNER_TEMP/kimi-second"
           FPK_OUT="$RUNNER_TEMP/kimi-first" bash scripts/build.sh
@@ -92,6 +66,7 @@ jobs:
           version=$(awk -F= '$1 ~ /^version[[:blank:]]*$/ {gsub(/[[:blank:]]/, "", $2); print $2}' app/manifest)
           package="kimicode-${version}-x86.fpk"
           cmp "$RUNNER_TEMP/kimi-first/$package" "$RUNNER_TEMP/kimi-second/$package"
+          mkdir -p scripts/out
           cp "$RUNNER_TEMP/kimi-first/$package" "scripts/out/$package"
       - name: Record candidate checksum and tool identity
         run: |

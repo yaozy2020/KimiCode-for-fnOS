@@ -63,12 +63,12 @@ prepare_data() {
 }
 
 check_programs() {
-    [[ -d $app_target && -f $app_target/www/index.html && -f $app_target/kimi-web/index.html && -x $supervisor &&
-        -x $cmd_dir/kimi-code-managed && -x $cmd_dir/kimi-code-sandbox && -x $cmd_dir/kimi-code ]] ||
-        fail '安装内容不完整，缺少 supervisor、Kimi 或管理页面。'
+    [[ -d $app_target && -f $app_target/www/index.html && -x $supervisor &&
+        -x $cmd_dir/kimi-code-managed && -x $cmd_dir/kimi-code-sandbox && -f $cmd_dir/engine-store.py ]] ||
+        fail '安装内容不完整，缺少 supervisor、引擎安装器或管理页面。'
     if [[ $cmd_dir == /var/apps/kimicode/cmd ]]; then
         local path
-        for path in "$cmd_dir" "$supervisor" "$cmd_dir/kimi-code-managed" "$cmd_dir/kimi-code-sandbox" "$cmd_dir/kimi-code"; do
+        for path in "$cmd_dir" "$supervisor" "$cmd_dir/kimi-code-managed" "$cmd_dir/kimi-code-sandbox"; do
             [[ ! -L $path && $(stat -c %u -- "$path") == 0 && ! -w $path ]] ||
                 fail 'Kimi Code 程序和其目录须由系统所有，对包账号只读。'
         done
@@ -188,9 +188,9 @@ start_supervisor() {
     gateway_socket="$app_target/app.sock"
     export TRIM_APPDEST="$app_target"
     export KIMICODE_GATEWAY_SOCKET="$gateway_socket" KIMICODE_WEB_ROOT="$app_target/www"
-    export KIMICODE_DATA_DIR="$private" KIMI_CODE_HOME="$private/kimi"
-    export KIMI_CODE_BINARY="$cmd_dir/kimi-code-managed"
-    export KIMICODE_SANDBOX="$cmd_dir/kimi-code-sandbox" KIMICODE_EXECUTOR_BINARY="$cmd_dir/kimi-code"
+    export KIMICODE_DATA_DIR="$private" KIMI_CODE_HOME="$private/kimi" KIMI_CODE_CACHE_DIR="$cache"
+    export KIMICODE_ENGINE_HELPER="$cmd_dir/engine-store.py"
+    export KIMICODE_SANDBOX="$cmd_dir/kimi-code-sandbox"
     export KIMICODE_WORKSPACE_CANDIDATE=1
     unset KIMICODE_DEV_TCP
     local temp attempt
@@ -254,6 +254,23 @@ snapshot_data() {
     fi
 }
 
+preserve_bundled_engine() {
+    local version id destination temp
+    [[ -x $cmd_dir/kimi-code ]] || return 0
+    version=$(KIMI_CODE_NO_AUTO_UPDATE=1 "$cmd_dir/kimi-code" --version) || fail '无法核对升级前的引擎。'
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '引擎版本无效。'
+    id="$version-r1"
+    private_directory "$private/engines"
+    destination="$private/engines/$id"
+    [[ ! -d $destination ]] || return 0
+    temp=$(mktemp -d -- "$private/engines/.bundled.XXXXXXXX") || fail '无法保留随包引擎。'
+    if ! cp -- "$cmd_dir/kimi-code" "$temp/kimi" || ! cp -R -- "$app_target/kimi-web" "$temp/web" ||
+       ! printf '{"id":"%s","version":"%s","device_login":true}\n' "$id" "$version" > "$temp/engine.json" ||
+       ! sync -f -- "$temp" || ! mv -T -- "$temp" "$destination"; then
+        rm -rf -- "$temp"; fail '保留旧引擎失败，升级已中止。'
+    fi
+}
+
 remove_data() {
     platform_data_root "$data_root" || fail '应用私有数据路径与飞牛安装位置不符。'
     local directory
@@ -280,7 +297,7 @@ lifecycle() {
             if read_identity && supervisor_alive && socket_ready; then return 0; fi
             return 3
             ;;
-        upgrade) stop_supervisor; snapshot_data ;;
+        upgrade) stop_supervisor; snapshot_data; preserve_bundled_engine ;;
         uninstall)
             stop_supervisor
             if [[ ${TRIM_APP_STATUS:-UNINSTALL} == UNINSTALL && ${wizard_keep_data:-keep} == remove ]]; then

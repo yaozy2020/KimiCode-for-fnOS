@@ -69,6 +69,21 @@ pub fn serve(root: &Path, relative: &str, head: bool) -> Result<Response, ApiErr
         HeaderValue::from_str(&length.to_string())
             .map_err(|_| resource_response(ResourceError::Internal))?,
     );
+    if matches!(
+        relative.rsplit_once('.').map(|(_, extension)| extension),
+        Some("html" | "htm")
+    ) {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
+            ),
+        );
+        response.headers_mut().insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("same-origin"),
+        );
+    }
     Ok(response)
 }
 
@@ -142,6 +157,40 @@ fn resource_response(error: ResourceError) -> ApiError {
 
 fn not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "静态资源不存在")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_has_csp_but_other_assets_do_not() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("index.html"), b"<html></html>").unwrap();
+        std::fs::write(root.path().join("app.js"), b"void 0").unwrap();
+
+        let html = serve(root.path(), "index.html", false)
+            .map_err(|_| "html serve failed")
+            .unwrap();
+        assert!(
+            html.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .contains("object-src 'none'")
+        );
+        assert_eq!(
+            html.headers()[header::REFERRER_POLICY],
+            HeaderValue::from_static("same-origin")
+        );
+        let asset = serve(root.path(), "app.js", false)
+            .map_err(|_| "asset serve failed")
+            .unwrap();
+        assert!(
+            !asset
+                .headers()
+                .contains_key(header::CONTENT_SECURITY_POLICY)
+        );
+    }
 }
 
 fn mime_type(path: &str) -> &'static str {

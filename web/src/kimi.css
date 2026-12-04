@@ -1,0 +1,410 @@
+/* Kimi Code 管理面板适配层：只覆盖 Kimi 特有的类名与布局，
+   视觉令牌、卡片、按钮、导航、弹窗、状态徽标全部复用 qwenpaw.css / miuix.css。
+   引入顺序：qwenpaw.css → miuix.css → 本文件。 */
+
+/* 字体栈与排版增强：西文优先系统几何/无衬线字体，中文平稳回退至各平台原生黑体 */
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui,
+    "PingFang SC", "Hiragino Sans GB", "HarmonyOS Sans SC", "MiSans",
+    "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", "Noto Sans CJK SC",
+    "Source Han Sans SC", sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", "Cascadia Mono",
+    Menlo, Monaco, Consolas, "Liberation Mono", "PingFang SC", "Microsoft YaHei UI",
+    "Noto Sans Mono CJK SC", "Noto Sans CJK SC", monospace;
+}
+
+html, body {
+  font-family: var(--font-sans);
+  font-kerning: normal;
+  text-rendering: optimizeLegibility;
+}
+
+code, kbd, pre, samp {
+  font-family: var(--mono);
+}
+
+button, .btn {
+  letter-spacing: 0.01em;
+}
+
+/* 与参考一致：挂载容器不参与布局，SectionNav/main-content 直接成为 body 网格项 */
+#consoleRoot { display: contents; }
+
+/* 页头（参考 PanelHeader 的信息层级，Kimi 无独立 header 组件） */
+.page-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
+}
+.page-header > p,
+.page-header > div > p {
+  margin: 4px 0 0;
+  color: var(--text-sub);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+h1 {
+  margin: 0;
+  font-size: var(--fs-2xl);
+  font-weight: 700;
+  letter-spacing: -0.005em;
+  line-height: 1.35;
+  color: var(--text-main);
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+}
+h2 { margin: 0; }
+.page-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-1);
+  color: var(--text-main);
+  font-size: var(--fs-md);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.page-brand-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--brand-icon-border);
+  background: var(--brand-icon-bg);
+  color: var(--primary-text);
+  font-size: var(--fs-md);
+  font-weight: 700;
+}
+@media (min-width: 769px) { .page-brand { display: none; } }
+
+/* 无障碍：跳转链接与屏幕阅读器文本 */
+.skip {
+  position: fixed;
+  z-index: 2147483000;
+  inset: var(--sp-2) auto auto var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--card-border);
+  border-radius: var(--r-sm);
+  background: var(--card-bg);
+  color: var(--text-main);
+  text-decoration: none;
+  transform: translateY(-160%);
+}
+.skip:focus { transform: none; box-shadow: var(--shadow-pop); }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* 通用操作行与次要文字 */
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); }
+.actions > * { max-width: 100%; }
+.muted { color: var(--text-muted); font-size: var(--fs-sm); line-height: 1.6; overflow-wrap: break-word; text-wrap: pretty; }
+.card-note, .notice, .modal-msg, .modal-subtitle { line-height: 1.6; overflow-wrap: break-word; text-wrap: pretty; }
+.card-title { letter-spacing: 0; line-height: 1.4; }
+.status-text { letter-spacing: -0.005em; line-height: 1.35; }
+.info-row code {
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  color: var(--text-main);
+  overflow-wrap: anywhere;
+}
+.info-val.is-text {
+  font-family: var(--font-sans);
+}
+
+/* 空状态（内联 SVG，非 emoji） */
+.empty { display: grid; justify-items: start; gap: var(--sp-2); padding-block: var(--sp-1); }
+.empty > svg { width: 34px; height: 34px; color: var(--text-muted); fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.empty-title { margin: 0; font-size: var(--fs-md); font-weight: 600; color: var(--text-main); }
+
+/* 表单：输入控件复用 .modal-input 视觉 */
+.field { display: grid; gap: 6px; width: min(100%, 34rem); }
+.field input, .field select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  min-height: 40px;
+  font-size: var(--fs-md);
+  font-family: inherit;
+  color: var(--text-main);
+  background: var(--token-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 10px;
+  outline: none;
+  transition: border-color .2s ease, box-shadow .2s ease;
+}
+.field input:focus, .field select:focus {
+  outline: none;
+  border-color: var(--primary-text);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+.field input[aria-invalid="true"] { border-color: var(--danger-text); }
+.field input::placeholder { color: var(--text-muted); }
+.section form > * + * { margin-block-start: var(--sp-3); }
+.project-path {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--fs-sm);
+  color: var(--text-main);
+  overflow-wrap: anywhere;
+}
+
+/* 服务版本卡片：DeploymentSection 的信息行结构，列表行用参考令牌 */
+.engine-list { display: grid; gap: var(--sp-2); margin: 0; padding: 0; list-style: none; }
+.engine-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
+  padding: 10px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+  background: var(--token-bg);
+}
+.engine-row-info { display: grid; gap: 4px; min-width: 0; }
+.engine-version {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  font-size: var(--fs-md);
+  color: var(--text-main);
+  overflow-wrap: anywhere;
+}
+.engine-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.release-meta { color: var(--text-muted); font-size: var(--fs-xs); }
+.engine-row button { flex: none; }
+.engine-pagination { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-2); }
+.engine-page-label { color: var(--text-sub); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; text-align: center; }
+
+/* 忙时不确定进度：只有阶段文字，没有伪造的百分比 */
+.busy-state { display: grid; gap: var(--sp-2); }
+.progress-track {
+  display: block;
+  height: 4px;
+  border-radius: var(--r-full);
+  background: var(--token-bg);
+  overflow: hidden;
+}
+.progress-bar {
+  display: block;
+  width: 36%;
+  height: 100%;
+  border-radius: var(--r-full);
+  background: var(--primary);
+  animation: kimi-progress 1.15s ease-in-out infinite;
+}
+@keyframes kimi-progress {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(300%); }
+}
+
+/* 确认项目弹窗（原生 dialog）复用 modal-* 结构 */
+.dialog-confirm {
+  width: min(440px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  margin: auto;
+  padding: var(--sp-6);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  border: 1px solid var(--card-border);
+  border-radius: var(--r-lg);
+  background: var(--card-bg);
+  color: var(--text-main);
+  box-shadow: var(--shadow-modal);
+}
+.dialog-confirm::backdrop { background: var(--overlay); backdrop-filter: blur(8px); }
+.dialog-confirm > * + * { margin-block-start: var(--sp-4); }
+.dialog-confirm .modal-msg { margin: 0; }
+.dialog-confirm .project-path {
+  padding: 10px 12px;
+  border: 1px solid var(--card-border);
+  border-radius: var(--r-sm);
+  background: var(--token-bg);
+}
+.dialog-confirm .modal-actions { margin-top: var(--sp-2); }
+.modal-actions > form { flex: 1; display: flex; }
+.modal-actions > form .btn { flex: 1; }
+.card-title .status-head { font-size: var(--fs-sm); font-weight: 600; gap: 8px; }
+
+/* 设备码登录 */
+.verification-url {
+  display: inline-block;
+  min-height: 44px;
+  padding-block: 10px;
+  color: var(--primary-text);
+  word-break: break-all;
+}
+.code-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2) var(--sp-4);
+  width: min(100%, 30rem);
+  padding: var(--sp-3);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+  background: var(--token-bg);
+}
+.code-strip > div { min-width: 0; }
+.user-code {
+  display: block;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--fs-2xl);
+  font-weight: 700;
+  letter-spacing: .16em;
+  color: var(--text-main);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+/* 管理日志 */
+pre {
+  max-height: 28rem;
+  width: 100%;
+  margin: 0;
+  padding: var(--sp-3);
+  border: 1px solid var(--terminal-border, var(--hairline));
+  border-radius: var(--r-sm);
+  background: var(--token-bg);
+  color: var(--text-main);
+  white-space: pre-wrap;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+}
+
+/* FPK 真机验收（2026-11-30）：移动端所有可见交互控件 ≥44px，必要时加 min-width。
+   仅提高触控目标尺寸；颜色、圆角、字体仍全部来自 Miuix 令牌。
+   选择器带 data-ui-style 前缀以覆盖 miuix.css 的 38/34/30px 按钮档。 */
+@media (max-width: 768px) {
+  html[data-ui-style="miuix"] {
+    scroll-padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+  }
+  html[data-ui-style="miuix"] button,
+  html[data-ui-style="miuix"] .btn,
+  html[data-ui-style="miuix"] .btn-sm,
+  html[data-ui-style="miuix"] .btn-xs,
+  html[data-ui-style="miuix"] .btn-block {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .field input, .field select { min-height: 44px; font-size: var(--fs-lg); }
+}
+
+/* 官方 Kimi UI 令牌覆盖（来源 packages/app-ui/src/style.css，Kimi 2.8.1 锁定源）：
+   布局仍来自 QwenPaw 复制层，品牌色/表面/文字/状态色全部以官方值为准。
+   覆盖放在 kimi.css 末尾，选择器与 miuix.css 同特异性、加载在后即生效。 */
+html[data-ui-style="miuix"][data-theme="light"] {
+  --bg: #f5f5f5;                       /* official background.secondary */
+  --card-bg: #ffffff;                  /* background.primary / raised */
+  --glass-bg: rgba(255, 255, 255, 0.84);
+  --sidebar-bg: rgba(249, 251, 252, 0.88);  /* official sidebar #f9fbfc */
+  --tabbar-bg: rgba(249, 251, 252, 0.88);
+  --card-border: rgba(0, 0, 0, 0.06);
+  --hairline: rgba(0, 0, 0, 0.08);
+  --divider: rgba(0, 0, 0, 0.06);
+  --line-strong: rgba(0, 0, 0, 0.2);   /* official separator.s1 */
+  --card-highlight: none;
+  --control-shadow: none;
+  --card-hover: #f5f5f5;
+  --nav-hover-bg: rgba(0, 0, 0, 0.05); /* official selected fills */
+  --brand-icon-bg: transparent;
+  --brand-icon-border: transparent;
+  --text-main: rgba(0, 0, 0, 0.9);     /* official labels.primary */
+  --text-sub: rgba(0, 0, 0, 0.65);     /* labels.secondary（强化中文小字可读性） */
+  --text-muted: rgba(0, 0, 0, 0.54);   /* labels.tertiary（满足浅底 ≥4.5:1 对比度） */
+  --token-bg: #f5f5f5;                 /* official well */
+  --primary: #1783ff;                  /* KMBlue */
+  --primary-hover: #167ff7;
+  --primary-text: #1783ff;
+  --primary-soft: #e8f3ff;             /* others.lightBlueBg */
+  --primary-border: rgba(23, 131, 255, 0.25);  /* official accent-bd */
+  --ok: #0e7a38;
+  --ok-wash: #e7f6ee;
+  --warn: #a9610a;
+  --warn-wash: #fbf1e0;
+  --err: #c0392b;
+  --err-wash: #fbeaea;
+  --success: #0e7a38;
+  --success-bg: #e7f6ee;
+  --warning: #a9610a;
+  --warning-bg: #fbf1e0;
+  --warning-border: #f0d9b8;
+  --danger: #c0392b;
+  --danger-text: #c0392b;
+  --danger-bg: #fbeaea;
+  --danger-border: #f0cccc;
+  --overlay: rgba(0, 0, 0, 0.4);       /* official scrim */
+  --scrollbar-thumb: rgba(0, 0, 0, 0.15);
+}
+
+html[data-ui-style="miuix"][data-theme="dark"] {
+  --bg: #121212;                       /* official background.primary */
+  --card-bg: #1f1f1f;                  /* background.secondary */
+  --glass-bg: rgba(31, 31, 31, 0.84);
+  --sidebar-bg: rgba(13, 13, 13, 0.85);     /* official sidebar #0d0d0d */
+  --tabbar-bg: rgba(13, 13, 13, 0.88);
+  --card-border: rgba(255, 255, 255, 0.07);
+  --hairline: rgba(255, 255, 255, 0.09);
+  --divider: rgba(255, 255, 255, 0.07);
+  --line-strong: rgba(255, 255, 255, 0.26); /* official separator.s1 (dark) */
+  --card-highlight: none;
+  --control-shadow: none;
+  --card-hover: #292929;               /* background.tertiary */
+  --nav-hover-bg: rgba(255, 255, 255, 0.06);
+  --brand-icon-bg: transparent;
+  --brand-icon-border: transparent;
+  --text-main: rgba(255, 255, 255, 0.88);   /* labels.primary（深底更清晰锐利） */
+  --text-sub: rgba(255, 255, 255, 0.65);    /* labels.secondary */
+  --text-muted: rgba(255, 255, 255, 0.52);  /* labels.tertiary（满足深底 ≥4.5:1 对比度） */
+  --token-bg: #292929;                 /* background.tertiary */
+  --primary: #1a88ff;                  /* status.kimiBlue (dark) */
+  --primary-hover: #258eff;
+  --primary-text: #1a88ff;
+  --primary-soft: rgba(26, 136, 255, 0.1);   /* others.kimiBlue10 */
+  --primary-border: rgba(26, 136, 255, 0.28);
+  --ok: #3fb950;
+  --ok-wash: rgba(63, 185, 80, 0.14);
+  --warn: #d29922;
+  --warn-wash: rgba(210, 153, 34, 0.14);
+  --err: #f85149;
+  --err-wash: rgba(248, 81, 73, 0.14);
+  --success: #3fb950;
+  --success-bg: rgba(63, 185, 80, 0.14);
+  --warning: #d29922;
+  --warning-bg: rgba(210, 153, 34, 0.14);
+  --warning-border: rgba(210, 153, 34, 0.28);
+  --danger: #f85149;
+  --danger-text: #f85149;
+  --danger-bg: rgba(248, 81, 73, 0.14);
+  --danger-border: rgba(248, 81, 73, 0.28);
+  --overlay: rgba(0, 0, 0, 0.6);       /* official scrim (dark) */
+  --scrollbar-thumb: rgba(255, 255, 255, 0.15);
+}
+
+/* 官方品牌图标：容器不再叠加品牌底色，图标自身即品牌位 */
+.rail-brand-icon, .page-brand-icon, .modal-icon-badge.primary {
+  background: transparent;
+  border-color: transparent;
+}
+.kimi-icon { display: block; user-select: none; }
+.empty .kimi-icon { margin-block-end: var(--sp-1); }

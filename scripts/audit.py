@@ -19,12 +19,17 @@ HOOKS = (
 ).split()
 SOURCE_FILES = {
     "manifest": "app/manifest",
+    "cmd/engine-store.py": "cmd/engine-store.py",
+    "app/www/licenses/QwenPaw.txt": "web/public/licenses/QwenPaw.txt",
     "LICENSE": "app/LICENSE.kimi-code",
     "config/privilege": "app/config/privilege",
     "config/resource": "app/config/resource",
     "app/ui/config": "app/ui/config",
     "app/ui/images/icon_64.png": "app/ui/images/icon_64.png",
     "app/ui/images/icon_256.png": "app/ui/images/icon_256.png",
+    "app/www/kimi-icon.png": "web/public/kimi-icon.png",
+    "app/www/plugins/fnos/client.js": "web/public/plugins/fnos/client.js",
+    "app/www/plugins/fnos/manifest.json": "web/public/plugins/fnos/manifest.json",
     "ICON.PNG": "app/ui/images/icon_64.png",
     "ICON_256.PNG": "app/ui/images/icon_256.png",
     **{f"wizard/{name}": f"wizard/{name}" for name in ("install", "upgrade", "uninstall")},
@@ -33,8 +38,8 @@ SOURCE_FILES = {
 APP_CONFIG_COPIES = {f"app/config/{name}": f"app/config/{name}" for name in ("privilege", "resource")}
 NATIVE = "cmd/kimi-code"
 SUPERVISOR = "cmd/kimicode-supervisor"
-EXECUTABLES = {f"cmd/{hook}" for hook in HOOKS} | {NATIVE, SUPERVISOR}
-ARTIFACT = "https://code.kimi.com/kimi-code/binaries/2.7.3/kimi-code-linux-x64.zst"
+EXECUTABLES = {f"cmd/{hook}" for hook in HOOKS} | {SUPERVISOR}
+ARTIFACT = "https://code.kimi.com/kimi-code/binaries/2.9.0/kimi-code-linux-x64.zst"
 WEB_ASSET = re.compile(r"app/www/assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8,}\.(?:js|css|png|gif|svg|webp|ico|woff2?)")
 KIMI_WEB_ASSET = re.compile(r"app/kimi-web/(?:index\.html|boot\.js|favicon\.ico|assets/[A-Za-z0-9_.-]+\.(?:js|css|png|ttf|woff2?))")
 SECRET_PATTERNS = [
@@ -68,8 +73,8 @@ def settings(contents):
 
 
 def locked_artifact():
-    lock = settings((SCRIPTS / "kimi-2.7.3.lock").read_bytes())
-    require(lock.get("KIMI_VERSION") == "2.7.3" and lock.get("KIMI_PLATFORM") == "linux-x64"
+    lock = settings((SCRIPTS / "kimi-2.9.0.lock").read_bytes())
+    require(lock.get("KIMI_VERSION") == "2.9.0" and lock.get("KIMI_PLATFORM") == "linux-x64"
             and lock.get("KIMI_ARTIFACT_URL") == ARTIFACT, "Kimi 官方制品地址、版本或平台不符")
     for key in ("KIMI_ARCHIVE_SHA256", "KIMI_BINARY_SHA256", "KIMI_LICENSE_SHA256"):
         require(re.fullmatch(r"[0-9a-f]{64}", lock.get(key, "")), f"缺少合法的官方校验字段 {key}")
@@ -107,6 +112,8 @@ def check_elf(stream, name, static=False):
     require(len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01"
             and int.from_bytes(header[18:20], "little") == 62, f"{name} 不是 Linux x86_64 ELF")
     if static:
+        require(int.from_bytes(header[16:18], "little") == 3,
+                f"{name} 必须是 static-pie（ELF 类型 DYN）；覆盖 rustc 自带 musl 链接会产出无法启动的二进制")
         phoff = struct.unpack_from("<Q", header, 32)[0]
         entry_size, count = struct.unpack_from("<HH", header, 54)
         require(0 < count <= 128 and 56 <= entry_size <= 128 and 64 <= phoff < MAX_SIZE,
@@ -154,7 +161,7 @@ def check_sources():
             scan_stream(stream, name, lock["KIMI_LICENSE_SHA256"] if name == "LICENSE" else None)
         if name.startswith("wizard/"):
             check_wizard(name, file.read_bytes())
-        if name.startswith("cmd/"):
+        if name in {f"cmd/{item}" for item in (*HOOKS, 'lifecycle')}:
             subprocess.run(["bash", "-n", file], check=True)
     for script in ("build.sh", "audit.sh"):
         subprocess.run(["bash", "-n", SCRIPTS / script], check=True)
@@ -162,8 +169,8 @@ def check_sources():
     check_desktop((ROOT / "app/ui/config").read_bytes())
     require(json.loads((ROOT / "app/config/privilege").read_bytes()) == {"defaults": {"run-as": "package"}},
             "FPK 必须使用默认的低权限包账号")
-    require(json.loads((ROOT / "app/config/resource").read_bytes()) == {"api-scope": ["trim.file.sharedAccess"]},
-            "共享目录授权资源配置不符")
+    require(json.loads((ROOT / "app/config/resource").read_bytes()) == {"api-scope": ["trim.file.sharedAccess", "trim.file.userAccess"]},
+            "共享目录与用户文件授权资源配置不符")
     for size in (64, 256):
         icon = (ROOT / f"app/ui/images/icon_{size}.png").read_bytes()
         require(icon.startswith(b"\x89PNG\r\n\x1a\n") and struct.unpack_from("!II", icon, 16) == (size, size),
@@ -177,6 +184,7 @@ def check_inventory(entries, required, web=False):
         require(name not in files and name not in directories, f"包内路径重复 {name!r}")
         require(not re.search(r"[\x00-\x1f\\]", name) and not name.startswith("/")
                 and all(part not in ("", ".", "..") for part in name.split("/")), f"包内路径无效 {name!r}")
+        require(name != NATIVE, "轻量 FPK 不得内置官方 cmd/kimi-code，引擎只随候选在 NAS 侧安装")
         if directory:
             require(mode == 0o755, f"目录 {name!r} 的权限须为 0755")
             directories.add(name)
@@ -200,15 +208,15 @@ def check_contents(files, open_file, lock, *, packed=False, supervisor_sha=None)
     for name in sorted(files):
         if name == "app.tgz" or (packed and name == "manifest"):
             continue
-        expected = lock["KIMI_BINARY_SHA256"] if name == NATIVE else None
+        expected = None
         if name == SUPERVISOR and supervisor_sha is not None:
             expected = supervisor_sha
         source = SOURCE_FILES.get(name) or APP_CONFIG_COPIES.get(name)
         if source:
             expected = hashlib.sha256((ROOT / source).read_bytes()).hexdigest()
         with open_file(name) as stream:
-            if name in (NATIVE, SUPERVISOR):
-                check_elf(stream, name, static=name == SUPERVISOR)
+            if name == SUPERVISOR:
+                check_elf(stream, name, static=True)
                 stream.seek(0)
             scan_stream(stream, name, expected)
         if name == "app/www/index.html":
@@ -237,7 +245,8 @@ def audit_stage(stage, lock):
             require(directory or (stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1),
                     f"预打包文件不能是链接或特殊文件 {path.relative_to(stage)!s}")
             entries.append((path.relative_to(stage).as_posix(), stat.S_IMODE(metadata.st_mode), directory, metadata.st_size))
-    required = set(SOURCE_FILES) | {NATIVE, SUPERVISOR, "app/www/index.html", "app/kimi-web/index.html", "app/kimi-web/boot.js", "app/kimi-web/favicon.ico"}
+    required = set(SOURCE_FILES) | {SUPERVISOR, "app/www/index.html",
+                                    "app/kimi-web/index.html", "app/kimi-web/boot.js", "app/kimi-web/favicon.ico"}
     files = check_inventory(entries, required, web=True)
     check_contents(files, lambda name: (stage / name).open("rb"), lock)
 
@@ -265,7 +274,7 @@ def audit_fpk(path, lock, source_manifest, supervisor_sha):
     with tarfile.open(path, "r:*") as outer:
         entries, outer_members = tar_entries(outer)
         check_inventory(entries, {name for name in SOURCE_FILES if not name.startswith("app/")}
-                        | {NATIVE, SUPERVISOR, "app.tgz"})
+                        | {SUPERVISOR, "app.tgz"})
         with outer.extractfile(outer_members["manifest"]) as stream:
             manifest = stream.read()
         require(SECRETS.search(manifest) is None, "FPK manifest 包含疑似凭证或令牌")
@@ -282,7 +291,8 @@ def audit_fpk(path, lock, source_manifest, supervisor_sha):
                 if "app" not in app_members:
                     app_entries.append(("app", 0o755, True, 0))
                 app_files = check_inventory(app_entries, {name for name in SOURCE_FILES if name.startswith("app/")}
-                                            | APP_CONFIG_COPIES.keys() | {"app/www/index.html", "app/kimi-web/index.html", "app/kimi-web/boot.js", "app/kimi-web/favicon.ico"}, web=True)
+                                            | APP_CONFIG_COPIES.keys() | {"app/www/index.html",
+                                            "app/kimi-web/index.html", "app/kimi-web/boot.js", "app/kimi-web/favicon.ico"}, web=True)
                 check_contents(app_files, lambda name: app.extractfile(app_members[name]), lock)
         check_contents({name for name, member in outer_members.items() if member.isfile()},
                        lambda name: outer.extractfile(outer_members[name]), lock,

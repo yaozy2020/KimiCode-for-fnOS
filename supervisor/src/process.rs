@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Write},
     net::SocketAddr,
@@ -32,6 +32,7 @@ pub struct Group {
     child: Child,
     pid: i32,
     started: u64,
+    members: HashMap<i32, u64>,
 }
 
 impl Group {
@@ -61,6 +62,7 @@ impl Group {
             child,
             pid,
             started,
+            members: HashMap::from([(pid, started)]),
         })
     }
 
@@ -81,25 +83,76 @@ impl Group {
         self.wait_tree(Duration::from_secs(2)).await
     }
 
-    fn signal(&self, signal: i32) {
-        if !stat(self.pid).is_some_and(|process| process.started == self.started) {
-            return;
-        }
-        let descendants = descendants(self.pid);
-        unsafe {
-            libc::kill(self.pid, signal);
-        }
-        for pid in descendants {
+    fn signal(&mut self, signal: i32) {
+        self.track_tree();
+        let mut members: Vec<i32> = self
+            .members
+            .iter()
+            .filter_map(|(pid, started)| {
+                stat(*pid)
+                    .is_some_and(|process| {
+                        process.started == *started && !matches!(process.state, 'Z' | 'X')
+                    })
+                    .then_some(*pid)
+            })
+            .collect();
+        members.sort_by_key(|pid| if *pid == self.pid { 0 } else { 1 });
+        for pid in members {
             unsafe {
                 libc::kill(pid, signal);
             }
         }
     }
 
+    fn track_tree(&mut self) {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return;
+        };
+        let processes: Vec<(i32, ProcessStat)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
+                Some((pid, stat(pid)?))
+            })
+            .collect();
+        let mut pending: Vec<i32> = self
+            .members
+            .iter()
+            .filter_map(|(pid, started)| {
+                stat(*pid)
+                    .is_some_and(|process| {
+                        process.started == *started && !matches!(process.state, 'Z' | 'X')
+                    })
+                    .then_some(*pid)
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some(parent) = pending.pop() {
+            if !seen.insert(parent) {
+                continue;
+            }
+            for (pid, process) in &processes {
+                if process.parent == parent && !self.members.contains_key(pid) {
+                    self.members.insert(*pid, process.started);
+                    pending.push(*pid);
+                }
+            }
+        }
+    }
+
+    fn has_live_member(&self) -> bool {
+        self.members.iter().any(|(pid, started)| {
+            stat(*pid).is_some_and(|process| {
+                process.started == *started && !matches!(process.state, 'Z' | 'X')
+            })
+        })
+    }
+
     async fn wait_tree(&mut self, duration: Duration) -> bool {
         let deadline = Instant::now() + duration;
         loop {
-            if self.exited().ok().flatten().is_some() && !tree_has_live_member(self.pid) {
+            self.track_tree();
+            if self.exited().ok().flatten().is_some() && !self.has_live_member() {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -158,38 +211,10 @@ fn stat(pid: i32) -> Option<ProcessStat> {
     })
 }
 
-fn descendants(root: i32) -> Vec<i32> {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    let processes: Vec<(i32, i32)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
-            Some((pid, stat(pid)?.parent))
-        })
-        .collect();
-    let mut result = Vec::new();
-    let mut pending = vec![root];
-    while let Some(parent) = pending.pop() {
-        for (pid, actual_parent) in &processes {
-            if *actual_parent == parent && !result.contains(pid) {
-                result.push(*pid);
-                pending.push(*pid);
-            }
-        }
-    }
-    result
-}
-
-fn tree_has_live_member(root: i32) -> bool {
-    std::iter::once(root)
-        .chain(descendants(root))
-        .any(|pid| stat(pid).is_some_and(|process| !matches!(process.state, 'Z' | 'X')))
-}
-
 #[derive(Clone)]
 pub struct Upstream {
+    pub instance: String,
+    pub workspace_root: Option<PathBuf>,
     pub addr: SocketAddr,
     pub host: String,
     pub ws_path: String,
@@ -202,6 +227,28 @@ pub struct Upstream {
 }
 
 impl Upstream {
+    #[cfg(test)]
+    pub fn test_loopback(addr: SocketAddr, token: &str) -> Self {
+        let pid = unsafe { libc::getpid() };
+        let started = stat(pid).expect("current process stat").started;
+        let executable = fs::read_link(format!("/proc/{pid}/exe")).expect("current exe");
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {token}")).expect("valid token");
+        bearer.set_sensitive(true);
+        Self {
+            instance: "test-instance".into(),
+            workspace_root: None,
+            addr,
+            host: addr.to_string(),
+            ws_path: "/api/v1/ws".into(),
+            executable,
+            bearer,
+            closed: CancellationToken::new(),
+            sessions: Arc::new(Mutex::new(HashSet::new())),
+            pid,
+            started,
+        }
+    }
+
     fn read_boot(line: &str, group: &Group) -> Option<Self> {
         #[derive(Deserialize)]
         struct Boot {
@@ -247,6 +294,16 @@ impl Upstream {
         bearer.set_sensitive(true);
         let executable = fs::read_link(format!("/proc/{}/exe", group.pid)).ok()?;
         Some(Self {
+            instance: format!(
+                "{:x}-{:x}-{:x}",
+                group.pid,
+                group.started,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_nanos()
+            ),
+            workspace_root: None,
             addr,
             host: addr.to_string(),
             ws_path: ws.path().into(),
@@ -345,6 +402,70 @@ impl Upstream {
         .map_err(|_| ())?
     }
 
+    async fn post_json(
+        &self,
+        path: &str,
+        value: serde_json::Value,
+    ) -> Result<serde_json::Value, ()> {
+        timeout(Duration::from_secs(4), async {
+            let stream = self.connect().await?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(|_| ())?;
+            let _connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+            let body = serde_json::to_vec(&value).map_err(|_| ())?;
+            let request = Request::post(path)
+                .header(header::HOST, &self.host)
+                .header(header::AUTHORIZATION, self.bearer.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONNECTION, "close")
+                .body(Body::from(body))
+                .map_err(|_| ())?;
+            let response = sender.send_request(request).await.map_err(|_| ())?;
+            if !response.status().is_success() {
+                return Err(());
+            }
+            let body = to_bytes(Body::new(response.into_body()), 1024 * 1024)
+                .await
+                .map_err(|_| ())?;
+            serde_json::from_slice(&body).map_err(|_| ())
+        })
+        .await
+        .map_err(|_| ())?
+    }
+
+    async fn ensure_workspace(&self, project: &Path, idempotency_key: &str) -> Result<(), ()> {
+        let present = |value: &serde_json::Value| {
+            value["data"]["items"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("root").and_then(serde_json::Value::as_str) == project.to_str()
+                })
+            })
+        };
+        if present(&self.get_json("/api/v1/workspaces").await?) {
+            return Ok(());
+        }
+        let value = self
+            .post_json(
+                "/api/v1/workspaces",
+                serde_json::json!({
+                    "root": project,
+                    "idempotency_key": idempotency_key,
+                }),
+            )
+            .await?;
+        if value.get("code") == Some(&serde_json::json!(0))
+            && value["data"]["root"].as_str() == project.to_str()
+        {
+            return Ok(());
+        }
+        if present(&self.get_json("/api/v1/workspaces").await?) {
+            return Ok(());
+        }
+        Err(())
+    }
+
     pub async fn health(&self, version: Option<&str>) -> bool {
         async fn get(
             upstream: &Upstream,
@@ -397,15 +518,20 @@ impl Upstream {
     }
 }
 
-fn configure_environment(config: &Config, project: &Path) -> io::Result<()> {
+fn configure_environment(config: &Config, projects: &[PathBuf]) -> io::Result<()> {
     let (Some(sandbox), Some(executor)) = (&config.sandbox, &config.executor) else {
         return Ok(());
     };
     let sandbox = fs::canonicalize(sandbox)?;
     let executor = fs::canonicalize(executor)?;
-    let project = project
-        .to_str()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "project path is not UTF-8"))?;
+    let projects = projects
+        .iter()
+        .map(|project| {
+            project.to_str().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "project path is not UTF-8")
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let sandbox = sandbox
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "sandbox path is not UTF-8"))?;
@@ -423,12 +549,29 @@ fn configure_environment(config: &Config, project: &Path) -> io::Result<()> {
         .parse::<toml_edit::DocumentMut>()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Kimi config"))?;
     let mut args = toml_edit::Array::new();
-    for argument in [project, executor, "exec-server", "--listen", "stdio"] {
+    let cache = std::env::var_os("KIMI_CODE_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config.data.join("cache"));
+    let temp_root = crate::storage::private_dir(&cache.join("tmp"))?;
+    let shared_tmp = crate::storage::private_dir(&temp_root.join("kimi-code"))?;
+    let shared_tmp = shared_tmp.to_str().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "shared tmp path is not UTF-8")
+    })?;
+    args.push("--shared-tmp");
+    args.push(shared_tmp);
+    for project in &projects {
+        args.push("--project");
+        args.push(*project);
+    }
+    for argument in ["--", executor, "exec-server", "--listen", "stdio"] {
         args.push(argument);
     }
+    let default_cwd = projects
+        .first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no authorized projects"))?;
     document["environments"]["fnos"]["command"] = toml_edit::value(sandbox);
     document["environments"]["fnos"]["args"] = toml_edit::value(args);
-    document["environments"]["fnos"]["defaultCwd"] = toml_edit::value(project);
+    document["environments"]["fnos"]["defaultCwd"] = toml_edit::value(*default_cwd);
     let directory = fs::File::open(&config.kimi_home)?;
     let mut temp = tempfile::NamedTempFile::new_in(&config.kimi_home)?;
     temp.as_file()
@@ -442,14 +585,15 @@ fn configure_environment(config: &Config, project: &Path) -> io::Result<()> {
 pub async fn spawn_web(
     config: &Config,
     cwd: &Path,
-    project: &Path,
+    projects: &[PathBuf],
     version: &str,
 ) -> Result<(Group, Upstream), (&'static str, Option<Box<Group>>)> {
-    configure_environment(config, project).map_err(|_| ("无法配置项目隔离环境", None))?;
+    configure_environment(config, projects).map_err(|_| ("无法配置项目隔离环境", None))?;
+    let mut command = config.command().map_err(|_| ("尚未安装 Kimi 引擎", None))?;
     let mut group = Group::spawn(
-        config
-            .command()
+        command
             .args(["web", "--port", "0", "--json"])
+            .env("KIMI_CODE_GLOBAL_SEARCH", "1")
             .current_dir(cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::null()),
@@ -461,23 +605,34 @@ pub async fn spawn_web(
         Ok(Ok(Some(line))) => Upstream::read_boot(&line, &group),
         _ => None,
     };
-    let Some(upstream) = upstream else {
+    let Some(mut upstream) = upstream else {
         return Err(("Kimi 未提供有效的本地启动信息", Some(Box::new(group))));
     };
     tokio::spawn(async move {
         let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
     });
+    upstream.workspace_root = config.workspace_root.clone();
     if !upstream.health(Some(version)).await {
         return Err(("Kimi 实例身份、版本或健康检查失败", Some(Box::new(group))));
+    }
+    for (index, project) in projects.iter().enumerate() {
+        let idempotency_key = format!("fnos-{}-{index}", upstream.instance);
+        if upstream
+            .ensure_workspace(project, &idempotency_key)
+            .await
+            .is_err()
+        {
+            return Err(("无法登记已授权的 Kimi 工作区", Some(Box::new(group))));
+        }
     }
     Ok((group, upstream))
 }
 
 pub async fn version(config: &Config) -> Option<String> {
     timeout(Duration::from_secs(5), async {
+        let mut command = config.command().ok()?;
         let mut group = Group::spawn(
-            config
-                .command()
+            command
                 .arg("--version")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
@@ -522,4 +677,50 @@ pub async fn read_line(
         ));
     }
     Ok(Some(line))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct KillOnDrop(i32);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_kills_tracked_children_after_the_root_exits() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let pid_file = directory.path().join("child.pid");
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(
+            r#"/bin/sh -c 'trap "" TERM; while :; do /bin/sleep 1; done' &
+echo $! > "$1"
+trap 'exit 0' TERM
+while :; do /bin/sleep 1; done
+"#,
+        );
+        command.arg("process-tree-test").arg(&pid_file);
+        let mut group = Group::spawn(&mut command).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let child = loop {
+            if let Ok(pid) = fs::read_to_string(&pid_file) {
+                break pid.trim().parse::<i32>().unwrap();
+            }
+            assert!(Instant::now() < deadline, "子进程 PID 文件未及时生成");
+            sleep(Duration::from_millis(20)).await;
+        };
+        let _cleanup = KillOnDrop(child);
+        assert!(stat(child).is_some_and(|process| !matches!(process.state, 'Z' | 'X')));
+        assert!(group.stop().await, "停止进程树应成功");
+        assert!(
+            !stat(child).is_some_and(|process| !matches!(process.state, 'Z' | 'X')),
+            "根进程退出后仍须回收已跟踪的子进程"
+        );
+    }
 }
