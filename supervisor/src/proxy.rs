@@ -272,6 +272,10 @@ fn allowed_api(path: &str) -> bool {
                 | "auth"
                 | "kap.md"
                 | "workspaces"
+                | "worktrees"
+                | "worktrees:inspect"
+                | "worktrees:lookup"
+                | "worktrees:remove"
                 | "workspace"
                 | "sessions"
                 | "sessions:archive"
@@ -569,7 +573,7 @@ mod tests {
     fn native_2_9_ui_preferences_are_available_on_transport() {
         assert!(allowed_api("/api/v1/ui-preferences"));
         assert!(allowed_api("/api/v1/ui-preferences:import"));
-        assert!(!allowed_api("/api/v1/worktrees"));
+        assert!(allowed_api("/api/v1/worktrees"));
         assert!(allowed_api("/api/v1/mcp/servers"));
         for path in [
             "/api/v1/fs:browse",

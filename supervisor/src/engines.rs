@@ -29,6 +29,17 @@ pub struct Release {
     // source in their engine.json.
     #[serde(default)]
     pub source: Source,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub adaptation: Option<String>,
+}
+
+impl Release {
+    pub fn worktrees_supported(&self) -> bool {
+        self.runtime.as_deref() == Some("node")
+            && self.adaptation.as_deref() == Some("fnos-worktree-v1")
+    }
 }
 
 #[derive(Clone)]

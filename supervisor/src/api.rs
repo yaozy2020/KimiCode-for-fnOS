@@ -119,6 +119,8 @@ impl App {
             device_login: device::supported(&version),
             version,
             source: Source::Release,
+            runtime: None,
+            adaptation: None,
         });
         let selected = saved
             .engine
@@ -336,7 +338,7 @@ impl App {
         debug_assert!(running);
         drop(operation);
         let upstream = self.upstream(caller).await?;
-        Ok(ProviderTarget::Upstream(upstream))
+        Ok(ProviderTarget::Upstream(Box::new(upstream)))
     }
 
     #[cfg(test)]
@@ -847,17 +849,22 @@ async fn select_engine(
                 let cwd = path.clone();
                 (vec![path], cwd)
             };
-            let (group, upstream) =
-                match process::spawn_web(&candidate, &cwd, &project_path, &next.release.version)
-                    .await
-                {
-                    Ok(instance) => instance,
-                    Err((message, group)) => {
-                        app.state.lock().await.group = group.map(|g| *g);
-                        app.stop(None).await?;
-                        return Err(unavailable(message));
-                    }
-                };
+            let (group, upstream) = match process::spawn_web(
+                &candidate,
+                &cwd,
+                &project_path,
+                &next.release.version,
+                next.release.worktrees_supported(),
+            )
+            .await
+            {
+                Ok(instance) => instance,
+                Err((message, group)) => {
+                    app.state.lock().await.group = group.map(|g| *g);
+                    app.stop(None).await?;
+                    return Err(unavailable(message));
+                }
+            };
             let websocket_ok = proxy::probe_websocket(&upstream).await;
             upstream.closed.cancel();
             app.state.lock().await.group = Some(group);
@@ -1064,6 +1071,7 @@ async fn start(
             &cwd,
             &project_paths,
             &engine.release.version,
+            engine.release.worktrees_supported(),
         )
         .await;
         drop(directories);
@@ -1207,7 +1215,7 @@ async fn static_file(State(app): State<App>, request: Request) -> Result<Respons
 }
 
 pub(crate) enum ProviderTarget {
-    Upstream(Upstream),
+    Upstream(Box<Upstream>),
     Offline {
         kimi_home: PathBuf,
         _operation: tokio::sync::OwnedMutexGuard<()>,

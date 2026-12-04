@@ -50,6 +50,14 @@ sandbox_inside() {
         break
     done
 
+    engine_root="${program%/*}"
+    if [[ -f "$engine_root/package/dist/main.mjs" ]]; then
+        target="$root$engine_root"
+        mkdir -p -- "$target"
+        mount --bind "$engine_root" "$target"
+        mount -o remount,bind,ro "$target"
+    fi
+
     for source in "${projects[@]}"; do
         mkdir -p -- "$root$source"
         mount --bind "$source" "$root$source"
