@@ -22,7 +22,11 @@ bash scripts/audit.sh --static
 python3 -B scripts/test-check-upstream.py
 python3 -B tools/test-resolve-fnpack.py
 python3 -B scripts/test-local-dev.py
-python3 -B scripts/test-sandbox.py
+if [[ ${KIMICODE_SANDBOX_VERIFIED:-0} == 1 ]]; then
+    printf '%s\n' '使用本次 CI 容器中已通过的 namespace 沙箱检查'
+else
+    python3 -B scripts/test-sandbox.py
+fi
 python3 -B scripts/test-engine-store.py
 
 printf '%s\n' '检查 Rust supervisor'
