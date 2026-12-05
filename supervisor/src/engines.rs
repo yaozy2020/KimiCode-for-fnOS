@@ -33,6 +33,8 @@ pub struct Release {
     pub runtime: Option<String>,
     #[serde(default)]
     pub adaptation: Option<String>,
+    #[serde(default)]
+    pub download_source: Option<String>,
 }
 
 impl Release {
@@ -63,13 +65,13 @@ fn numeric(value: &str) -> bool {
 }
 
 // Engine ids are `<numeric version>-r<revision>` for legacy entries, including
-// engines preserved from earlier bundled candidates, and `<numeric version>-o1`
-// for entries installed from the official stable feed.
+// engines preserved from earlier bundled candidates. Official entries use
+// `<version>-o1-node` or `<version>-o1-native`; the old `<version>-o1` remains valid.
 fn split_id(id: &str) -> Option<(&str, Kind)> {
     let (version, suffix) = id.split_once('-')?;
     let kind = match suffix.strip_prefix('r') {
         Some(revision) if numeric(revision) && !revision.starts_with('0') => Kind::Release,
-        _ if suffix == "o1" => Kind::Official,
+        _ if matches!(suffix, "o1" | "o1-node" | "o1-native") => Kind::Official,
         _ => return None,
     };
     (version.split('.').count() == 3 && version.split('.').all(numeric)).then_some((version, kind))
@@ -108,6 +110,8 @@ fn release(dir: &Path, id: &str) -> io::Result<Release> {
         // must say so, while legacy release entries carry no source field.
         || official != matches!(item.source, Source::Official)
         || (official && item.device_login)
+        || (id.ends_with("-o1-node") && item.runtime.as_deref() != Some("node"))
+        || (id.ends_with("-o1-native") && item.runtime.as_deref() != Some("native"))
     {
         return Err(io::Error::other("invalid installed release"));
     }
@@ -306,11 +310,7 @@ pub fn cleanup_temp_homes(data: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub async fn helper(
-    base: &Config,
-    action: &str,
-    arg: Option<&Path>,
-) -> io::Result<serde_json::Value> {
+pub async fn helper(base: &Config, action: &str, args: &[&str]) -> io::Result<serde_json::Value> {
     let tool = std::env::var_os("KIMICODE_ENGINE_HELPER")
         .ok_or_else(|| io::Error::other("missing engine installer"))?;
     let mut cmd = Command::new("/usr/bin/python3");
@@ -318,9 +318,7 @@ pub async fn helper(
         .arg(tool)
         .arg(action)
         .arg(root(base)?);
-    if let Some(arg) = arg {
-        cmd.arg(arg);
-    }
+    cmd.args(args);
     // Official engine installs copy the adapted baseline web shipped in the
     // package. The path always comes from this process's own configuration,
     // never from the caller's environment.
@@ -352,7 +350,7 @@ mod tests {
         let root = tempfile::TempDir::new()?;
         let data = root.path().join("private");
         let config = Config {
-            listen: Listen::Gateway(PathBuf::from("/tmp/kimicode-test.sock")),
+            listen: Listen::Gateway(PathBuf::from("/tmp/kimicode-fnos-test.sock")),
             data: data.clone(),
             kimi_home: data.join("kimi"),
             binary: None,
@@ -362,6 +360,7 @@ mod tests {
             executor: None,
             public_origin: None,
             package_root: None,
+            web_listen: None,
         };
         private_dir(&data)?;
         private_dir(&config.kimi_home)?;
@@ -682,6 +681,42 @@ mod tests {
             &release_json(id, &version, extra.is_empty(), extra),
         );
         Ok(dir)
+    }
+
+    #[test]
+    fn runtime_variants_coexist_and_reject_mismatched_metadata() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        for runtime in ["node", "native"] {
+            let id = format!("2.9.0-o1-{runtime}");
+            let dir = install_entry(
+                &config,
+                &id,
+                &format!(r#","source":"official","runtime":"{runtime}""#),
+            )?;
+            assert!(valid_id(&id));
+            assert_eq!(release(&dir, &id)?.runtime.as_deref(), Some(runtime));
+            write(
+                &dir.join("engine.json"),
+                &release_json(
+                    &id,
+                    "2.9.0",
+                    false,
+                    r#","source":"official","runtime":"other""#,
+                ),
+            );
+            assert!(release(&dir, &id).is_err());
+            write(
+                &dir.join("engine.json"),
+                &release_json(
+                    &id,
+                    "2.9.0",
+                    false,
+                    &format!(r#","source":"official","runtime":"{runtime}""#),
+                ),
+            );
+        }
+        assert_eq!(installed(&config, None)?.len(), 2);
+        Ok(())
     }
 
     #[test]

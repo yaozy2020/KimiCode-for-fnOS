@@ -47,6 +47,8 @@ def normalize_fpk(source, destination):
     epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
     outer = source.read_bytes()
     with tarfile.open(fileobj=io.BytesIO(outer), mode="r:gz") as archive:
+        if any(member.name.startswith('META-INF/') for member in archive):
+            raise ValueError('签名 FPK 不得归一化；修改内容后须用官方 fnpack 重新签名')
         app = archive.extractfile("app.tgz").read()
         manifest = archive.extractfile("manifest").read().decode("utf-8")
     normalized_app = normalize_tar(app, epoch, sort_entries=True)

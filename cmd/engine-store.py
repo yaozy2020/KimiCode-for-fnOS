@@ -22,7 +22,9 @@ MAX_DOWNLOAD = 160 * 1024 * 1024
 MAX_MANIFEST = 128 * 1024
 MAX_BINARY = 360 * 1024 * 1024
 STABLE = re.compile(r'[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}')
-OFFICIAL_ID = re.compile(r'(' + STABLE.pattern + r')-o1')
+OFFICIAL_ID = re.compile(r'(' + STABLE.pattern + r')-o1(?:-(node|native))?')
+NPM_HOSTS = {'registry.npmjs.org'}
+MIRROR_HOSTS = {'registry.npmmirror.com', 'cdn.npmmirror.com'}
 HEX = re.compile(r'[a-f0-9]{64}')
 ARTIFACT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,128}')
 WEB = re.compile(r'web/(?:index\.html|boot\.js|favicon\.ico|assets/[a-zA-Z0-9_.-]+\.(?:css|js|png|ttf|woff2?))')
@@ -272,11 +274,13 @@ def expand_zstd(source, dest, limit):
         lib.ZSTD_freeDCtx(context)
 
 
-def catalog(temp):
-    # The version catalog is the official stable feed. Its integrity comes from
-    # the official HTTPS origin, the exact per-version manifest digests and the
-    # checksum plus version precheck of the downloaded binary.
-    return [official_entry(temp)]
+def catalog(temp, runtime=None):
+    if runtime not in (None, 'node', 'native'):
+        raise ValueError('unknown runtime')
+    entry = official_entry(temp)
+    if runtime:
+        entry = dict(entry, id=entry['id'] + '-' + runtime, runtime=runtime)
+    return [entry]
 
 
 def official_entry(temp):
@@ -377,8 +381,15 @@ def copy_baseline_web(stage):
 def publish(stage, root, meta):
     target = root / meta['id']
     if target.exists():
-        if (target / 'engine.json').read_bytes() != (stage / 'engine.json').read_bytes():
+        installed = json.loads((target / 'engine.json').read_text())
+        # Transport is provenance, not engine identity. Never rewrite an
+        # existing install's origin when the same verified package is fetched
+        # through another source.
+        identity = {key: value for key, value in meta.items() if key != 'download_source'}
+        previous = {key: value for key, value in installed.items() if key != 'download_source'}
+        if previous != identity:
             raise ValueError('release already installed with another identity')
+        return installed
     else:
         subprocess.run(['sync','-f',str(stage)],check=True)
         stage.rename(target)
@@ -458,6 +469,8 @@ def install_native(engine_id, root, temp):
         'device_login': False,
         'id': engine_id,
         'platform': 'linux-x64',
+        'runtime': 'native',
+        'download_source': 'official',
         'source': 'official',
         'version': version,
     }
@@ -465,14 +478,25 @@ def install_native(engine_id, root, temp):
     return publish(stage, root, meta)
 
 
-def install_official(engine_id, root, temp):
-    version = OFFICIAL_ID.fullmatch(engine_id).group(1)
+def install_official(engine_id, root, temp, source=None):
+    match = OFFICIAL_ID.fullmatch(engine_id)
+    if not match:
+        raise ValueError('invalid official engine identity')
+    version, runtime = match.groups()
+    allowed = {'node': (None, 'npmjs', 'npmmirror'), 'native': (None, 'official'), None: (None,)}
+    if source not in allowed[runtime]:
+        raise ValueError('download source does not match runtime')
+    if runtime == 'native':
+        return install_native(engine_id, root, temp)
     baseline_root()
     try:
         node = node_program()
     except ValueError:
+        if runtime is not None:
+            raise
         return install_native(engine_id, root, temp)
-    hosts = {'registry.npmjs.org'}
+    source = source or 'npmjs'
+    hosts = NPM_HOSTS
     metadata_path = temp / 'package.json'
     download(f'https://registry.npmjs.org/@moonshot-ai/kimi-code/{version}', metadata_path, 16 * 1024 * 1024, hosts)
     metadata = json.loads(metadata_path.read_text())
@@ -487,6 +511,11 @@ def install_official(engine_id, root, temp):
     expected = base64.b64decode(encoded, validate=True)
     if len(expected) != 64:
         raise ValueError('invalid official npm package digest')
+    # Even with a mirror selected, official metadata remains the trust root.
+    validate_download_url(tarball, NPM_HOSTS)
+    if source == 'npmmirror':
+        tarball = f'https://registry.npmmirror.com/@moonshot-ai/kimi-code/-/kimi-code-{version}.tgz'
+        hosts = MIRROR_HOSTS
     payload = temp / 'kimi-code.tgz'
     download(tarball, payload, MAX_DOWNLOAD, hosts)
     if hashlib.sha512(payload.read_bytes()).digest() != expected:
@@ -514,6 +543,7 @@ exec "{node}" "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/package/dist/main.mj
         'package_integrity': integrity,
         'platform': 'linux-x64',
         'runtime': 'node',
+        'download_source': source,
         'source': 'official',
         'version': version,
     }
@@ -527,10 +557,10 @@ def main():
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir=root) as temporary:
         temp = Path(temporary)
-        if operation == 'catalog':
-            result = catalog(temp)
-        elif operation == 'download' and len(args)==1 and OFFICIAL_ID.fullmatch(args[0]):
-            result = install_official(args[0], root, temp)
+        if operation == 'catalog' and len(args) <= 1:
+            result = catalog(temp, args[0] if args else None)
+        elif operation == 'download' and 1 <= len(args) <= 2:
+            result = install_official(args[0], root, temp, args[1] if len(args) == 2 else None)
         else:
             raise ValueError('unknown action')
         print(json.dumps(result))

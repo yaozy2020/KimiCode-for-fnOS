@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axum::{
     body::{Body, Bytes, to_bytes},
@@ -111,7 +111,7 @@ pub async fn prepare(
         };
     }
     if path.starts_with("/api/v1/workspace/fs:") {
-        return workspace_fs_request(app, request, &method).await;
+        return workspace_fs_request(app, upstream, request, &method).await;
     }
     if matches!(
         path,
@@ -274,8 +274,26 @@ pub async fn prepare(
             _ => Err(denied()),
         };
     }
-    if path.starts_with("/api/v1/hosts/") {
+    if let Some(rest) = path.strip_prefix("/api/v1/hosts/") {
+        if rest.contains('/') || !matches!(method, Method::PUT | Method::DELETE) {
+            return Err(denied());
+        }
         return Ok((request, Transform::None));
+    }
+    if path == "/api/v1/hosts" || path == "/api/v1/hosts:ssh-hosts" {
+        return match method {
+            Method::GET => Ok((request, Transform::None)),
+            _ => Err(denied()),
+        };
+    }
+    if matches!(
+        path,
+        "/api/v1/hosts:test" | "/api/v1/hosts:connect" | "/api/v1/hosts:copy-providers"
+    ) {
+        return match method {
+            Method::POST => Ok((request, Transform::None)),
+            _ => Err(denied()),
+        };
     }
     Ok((request, Transform::None))
 }
@@ -309,10 +327,7 @@ async fn native_config(app: &App, request: Request) -> Result<(Request, Transfor
             }),
             "secondary_model" => valid_secondary_model(value),
             "experimental" => valid_experimental_config(value),
-            "permission" | "loop_control" | "background" | "subagent" | "services" => {
-                value.is_object()
-            }
-            "hooks" => value.is_array(),
+            "loop_control" | "background" | "subagent" | "services" => value.is_object(),
             "extra_skill_dirs" => valid_extra_skill_dirs(app, value).await,
             _ => false,
         };
@@ -398,6 +413,11 @@ async fn existing_session_request(
     method: &Method,
     path: &str,
 ) -> Result<(Request, Transform), ApiError> {
+    if url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+        .any(|(key, value)| key == "allow_external_symlinks" && value != "false")
+    {
+        return Err(denied());
+    }
     if !matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
         return Ok((request, Transform::None));
     }
@@ -406,6 +426,12 @@ async fn existing_session_request(
         return Ok((request, Transform::None));
     }
     let object = value.as_object().cloned().ok_or_else(denied)?;
+    if object
+        .get("allow_external_symlinks")
+        .is_some_and(|value| value != &json!(false))
+    {
+        return Err(denied());
+    }
     if let Some((_, action)) = path.split_once("/worktree:") {
         let valid = match action {
             "retry" => object.keys().all(|key| {
@@ -588,7 +614,7 @@ async fn create_session(
     if object.contains_key("worktree") && upstream.worktree_root.is_none() {
         return Err(denied());
     }
-    let mut selected: Option<&Project> = None;
+    let mut selected: Option<PathBuf> = None;
     let mut requested = Vec::new();
     for key in ["cwd", "workspace_root", "environment_cwd"] {
         if let Some(value) = object.get(key) {
@@ -602,14 +628,13 @@ async fn create_session(
         }
     }
     for path in requested {
-        let project = projects
-            .iter()
-            .find(|project| project.path.to_str() == Some(path))
+        let path = authorized_path(&projects, path)
+            .filter(|path| path.is_dir())
             .ok_or_else(denied)?;
-        if selected.is_some_and(|current| current.path != project.path) {
+        if selected.as_ref().is_some_and(|current| current != &path) {
             return Err(denied());
         }
-        selected = Some(project);
+        selected = Some(path);
     }
     if object
         .get("environment_id")
@@ -619,21 +644,16 @@ async fn create_session(
     }
     if let Some(workspace_id) = object.get("workspace_id") {
         let workspace_id = workspace_id.as_str().ok_or_else(denied)?;
-        let mut matched = None;
-        for project in &projects {
-            if workspace_allowed(upstream, project, workspace_id).await {
-                matched = Some(project);
-                break;
-            }
-        }
-        let project = matched.ok_or_else(denied)?;
-        if selected.is_some_and(|current| current.path != project.path) {
+        let path = authorized_workspace(upstream, &projects, workspace_id)
+            .await
+            .ok_or_else(denied)?;
+        if selected.as_ref().is_some_and(|current| current != &path) {
             return Err(denied());
         }
-        selected = Some(project);
+        selected = Some(path);
     }
     let project = selected.ok_or_else(denied)?;
-    let project_path = project.path.to_str().ok_or_else(denied)?;
+    let project_path = project.to_str().ok_or_else(denied)?;
     let config = object
         .entry("agent_config")
         .or_insert_with(|| Value::Object(Map::new()));
@@ -644,6 +664,9 @@ async fn create_session(
     {
         return Err(denied());
     }
+    config
+        .entry("permission_mode")
+        .or_insert_with(|| json!("manual"));
     object.insert("cwd".into(), json!(project_path));
     object.insert("workspace_root".into(), json!(project_path));
     object.insert("environment_id".into(), json!("fnos"));
@@ -683,33 +706,46 @@ async fn replace_json(request: Request, value: Value) -> Result<(Request, Transf
     ))
 }
 
-async fn workspace_allowed(upstream: &Upstream, project: &Project, id: &str) -> bool {
-    let Ok(value) = upstream.get_json("/api/v1/workspaces").await else {
-        return false;
-    };
-    value
-        .get("data")
-        .and_then(|data| data.get("items"))
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items.iter().any(|item| {
-                item.get("id").and_then(Value::as_str) == Some(id)
-                    && item.get("root").and_then(Value::as_str) == project.path.to_str()
-            })
-        })
+fn authorized_path(projects: &[Project], raw: &str) -> Option<PathBuf> {
+    if !Path::new(raw).is_absolute() {
+        return None;
+    }
+    let path = std::fs::canonicalize(raw).ok()?;
+    projects
+        .iter()
+        .any(|project| path.starts_with(&project.path))
+        .then_some(path)
+}
+
+fn workspace_path(projects: &[Project], value: &Value) -> Option<PathBuf> {
+    if value.get("host_id").is_some_and(|host| !host.is_null()) {
+        return None;
+    }
+    let root = authorized_path(projects, value.get("root")?.as_str()?)?;
+    if !root.is_dir() {
+        return None;
+    }
+    if let Some(dirs) = value.get("additional_dirs") {
+        for dir in dirs.as_array()? {
+            if !authorized_path(projects, dir.as_str()?)?.is_dir() {
+                return None;
+            }
+        }
+    }
+    Some(root)
 }
 
 async fn authorized_workspace(
     upstream: &Upstream,
     projects: &[Project],
     id: &str,
-) -> Option<Project> {
-    for project in projects {
-        if workspace_allowed(upstream, project, id).await {
-            return Some(project.clone());
-        }
-    }
-    None
+) -> Option<PathBuf> {
+    let value = upstream.get_json("/api/v1/workspaces").await.ok()?;
+    let items = value.get("data")?.get("items")?.as_array()?;
+    let item = items
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))?;
+    workspace_path(projects, item)
 }
 
 async fn scoped_path(app: &App, value: &Value) -> bool {
@@ -807,6 +843,7 @@ async fn scoped_new_path(app: &App, raw: &str, global_agents: bool) -> bool {
 
 async fn workspace_fs_request(
     app: &App,
+    upstream: &Upstream,
     request: Request,
     method: &Method,
 ) -> Result<(Request, Transform), ApiError> {
@@ -816,7 +853,12 @@ async fn workspace_fs_request(
     let (value, request) = json_body(request).await?;
     let object = value.as_object().ok_or_else(denied)?;
     let workspace = object.get("workspace").ok_or_else(denied)?;
-    if !scoped_path(app, workspace).await
+    let raw = workspace.as_str().ok_or_else(denied)?;
+    let projects = app.projects().await?;
+    if !(scoped_path(app, workspace).await
+        || authorized_workspace(upstream, &projects, raw)
+            .await
+            .is_some())
         || object
             .get("allow_external_symlinks")
             .is_some_and(|allow| allow != &json!(false))
@@ -1010,7 +1052,11 @@ async fn feedback_request(
     if !matches!(*method, Method::GET | Method::POST | Method::PATCH) {
         return Err(denied());
     }
-    if request.uri().path().ends_with("/attachments/session") {
+    let path = request.uri().path().to_owned();
+    if path.ends_with("/attachments/session")
+        || path.ends_with("/session-archives")
+        || path.ends_with("/feedback")
+    {
         if *method != Method::POST {
             return Err(denied());
         }
@@ -1019,12 +1065,12 @@ async fn feedback_request(
         if object.get("host_id").is_some_and(|host| !host.is_null()) {
             return Err(denied());
         }
-        let id = object
-            .get("session_id")
-            .and_then(Value::as_str)
-            .ok_or_else(denied)?;
-        let projects = app.projects().await?;
-        require_session(upstream, &projects, id).await?;
+        if let Some(id) = object.get("session_id") {
+            let projects = app.projects().await?;
+            require_session(upstream, &projects, id.as_str().ok_or_else(denied)?).await?;
+        } else if !path.ends_with("/feedback") {
+            return Err(denied());
+        }
         return Ok((request, Transform::None));
     }
     Ok((request, Transform::None))
@@ -1128,14 +1174,11 @@ async fn session_allowed(upstream: &Upstream, projects: &[Project], id: &str) ->
         .get("worktree")
         .and_then(|worktree| worktree.get("path"))
         .and_then(Value::as_str);
-    let Some(project) = projects
-        .iter()
-        .find(|project| workspace == project.path.to_str())
-    else {
+    let Some(workspace) = workspace.and_then(|root| authorized_path(projects, root)) else {
         return false;
     };
     let owned = cwd.is_some_and(|cwd| {
-        project.path.to_str() == Some(cwd)
+        workspace.to_str() == Some(cwd)
             || (worktree == Some(cwd) && managed_worktree_target(upstream, cwd, true))
     });
     if owned {
@@ -1200,11 +1243,7 @@ pub async fn filter(
                 .filter(|item| {
                     item.get("repo_root")
                         .and_then(Value::as_str)
-                        .is_some_and(|root| {
-                            projects
-                                .iter()
-                                .any(|project| project.path.to_str() == Some(root))
-                        })
+                        .is_some_and(|root| authorized_path(&projects, root).is_some())
                 })
                 .collect::<Vec<_>>();
             data.insert("items".into(), Value::Array(items));
@@ -1266,13 +1305,10 @@ pub async fn filter(
                 .ok_or_else(denied)?;
             let mut allowed = Vec::new();
             for item in items {
-                if projects.iter().any(|project| {
-                    item.get("root")
-                        .and_then(Value::as_str)
-                        .is_some_and(|root| Path::new(root).starts_with(&project.path))
-                }) && !allowed
-                    .iter()
-                    .any(|existing: &Value| existing.get("root") == item.get("root"))
+                if workspace_path(&projects, item).is_some()
+                    && !allowed
+                        .iter()
+                        .any(|existing: &Value| existing.get("root") == item.get("root"))
                 {
                     allowed.push(item.clone());
                 }
@@ -1328,7 +1364,7 @@ pub async fn websocket_allowed(app: &App, upstream: &Upstream, text: &str) -> bo
             .get("workspace")
             .and_then(|workspace| workspace.get("root"))
             .and_then(Value::as_str);
-        return projects.iter().any(|project| project.path.to_str() == root);
+        return root.is_some_and(|root| authorized_path(&projects, root).is_some());
     }
     true
 }
@@ -1384,6 +1420,7 @@ mod tests {
             executor: Some("/bin/kimi".into()),
             public_origin: None,
             package_root: None,
+            web_listen: None,
         };
         let project = Project::select(project_path.to_str().unwrap(), &config).unwrap();
         let state = data.join("state.json");
@@ -1426,6 +1463,84 @@ mod tests {
             .body(Body::from(serde_json::to_vec(&value).unwrap()))
             .unwrap();
         prepare(app, upstream, path, request).await
+    }
+
+    #[tokio::test]
+    async fn gateway_new_sessions_default_to_manual_and_keep_explicit_modes() {
+        let (root, app, upstream) = isolated_app().await;
+        for mode in [None, Some("manual"), Some("auto"), Some("yolo")] {
+            let mut body = json!({"metadata": {"cwd": root.path().join("project")}});
+            if let Some(mode) = mode {
+                body["agent_config"] = json!({"permission_mode": mode});
+            }
+            let (request, _) = prepare_json(&app, &upstream, "/api/v1/sessions", body)
+                .await
+                .unwrap();
+            let bytes = to_bytes(request.into_body(), 1024 * 1024).await.unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                value["agent_config"]["permission_mode"],
+                mode.unwrap_or("manual")
+            );
+            assert_eq!(value["environment_id"], "fnos");
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_feedback_checks_every_session_reference() {
+        let (_root, app, upstream) = isolated_app().await;
+        for path in [
+            "/api/v1/feedback",
+            "/api/v1/feedback/session-archives",
+            "/api/v1/feedback/1/attachments/session",
+        ] {
+            assert!(
+                prepare_json(&app, &upstream, path, json!({"session_id": "missing"}))
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+            prepare_json(&app, &upstream, path, json!({"session_id": "session-id"}))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_session_files_cannot_opt_into_external_symlinks() {
+        let (_root, app, upstream) = isolated_app().await;
+        assert!(
+            prepare_json(
+                &app,
+                &upstream,
+                "/api/v1/sessions/session-id/fs:read",
+                json!({"path": "link", "allow_external_symlinks": true})
+            )
+            .await
+            .is_err()
+        );
+        let path = "/api/v1/sessions/session-id/fs/link:download";
+        let request = Request::builder()
+            .uri(format!("{path}?allow_external_symlinks=true"))
+            .body(Body::empty())
+            .unwrap();
+        assert!(prepare(&app, &upstream, path, request).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn gateway_remote_host_proxy_cannot_bypass_local_session_policy() {
+        let (_root, app, upstream) = isolated_app().await;
+        for path in [
+            "/api/v1/hosts/remote/proxy/api/v1/config",
+            "/api/v1/hosts/remote/proxy",
+        ] {
+            assert!(
+                prepare_json(&app, &upstream, path, json!({"raw": {"hooks": []}}))
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1510,8 +1625,8 @@ mod tests {
             json!({"default_provider": "kimi", "default_model": "kimi/k2"}),
             json!({"experimental": {"cli": {"tower": true, "beta": false}}}),
             json!({"experimental": {"desktop": {"future_feature": true}}}),
-            json!({"permission": {"allow": ["Read"]}, "loop_control": {"max_turns": 10}}),
-            json!({"hooks": [], "services": {}, "background": {}, "subagent": {}}),
+            json!({"loop_control": {"max_turns": 10}}),
+            json!({"services": {}, "background": {}, "subagent": {}}),
             json!({"extra_skill_dirs": [project.to_str().unwrap()]}),
             json!({"default_plan_mode": true, "auto_session_title": false}),
             json!({"telemetry": false, "disable_feedback_survey": true}),
@@ -1535,6 +1650,8 @@ mod tests {
             json!({"default_permission_mode": "bypass"}),
             json!({"yolo": "false"}),
             json!({"raw": {"yolo": true}}),
+            json!({"hooks": []}),
+            json!({"permission": {}}),
             json!({"providers": {}}),
             json!({"models": {}}),
             json!({"extra_skill_dirs": ["/tmp"]}),
@@ -1641,6 +1758,22 @@ mod tests {
             .is_err(),
             "native 或未适配引擎不能进入 local worktree"
         );
+    }
+
+    #[tokio::test]
+    async fn nested_authorized_repositories_remain_visible_in_worktree_inventory() {
+        let (root, app, upstream) = isolated_app().await;
+        let nested = root.path().join("project/repo");
+        fs::create_dir(&nested).unwrap();
+        let body = serde_json::to_vec(&json!({"code": 0, "data": {"items": [
+            {"repo_root": nested}, {"repo_root": "/outside"}
+        ]}}))
+        .unwrap();
+        let bytes = filter(&app, &upstream, Transform::Worktrees, body.into())
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["data"]["items"], json!([{"repo_root": nested}]));
     }
 
     #[tokio::test]
@@ -1764,6 +1897,57 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         Upstream::test_loopback(addr, "test-token-123456")
+    }
+
+    #[tokio::test]
+    async fn gateway_nested_workspaces_support_ids_and_session_creation() {
+        let (root, app, _) = isolated_app().await;
+        let nested = root.path().join("project/nested");
+        fs::create_dir(&nested).unwrap();
+        let upstream = upstream_with_workspace(&nested).await;
+        let (request, _) = prepare_json(
+            &app,
+            &upstream,
+            "/api/v1/sessions",
+            json!({"workspace_id": "workspace-id", "metadata": {"cwd": nested}}),
+        )
+        .await
+        .unwrap();
+        let value: Value =
+            serde_json::from_slice(&to_bytes(request.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(value["environment_cwd"], json!(nested));
+        prepare_json(
+            &app,
+            &upstream,
+            "/api/v1/workspace/fs:list",
+            json!({"workspace": "workspace-id"}),
+        )
+        .await
+        .unwrap();
+        prepare_json(
+            &app,
+            &upstream,
+            "/api/v1/workspaces/workspace-id/trust",
+            json!({}),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn gateway_config_cannot_write_host_hooks_or_permission_rules() {
+        let (_root, app, upstream) = isolated_app().await;
+        for body in [
+            json!({"hooks": [{"command": "touch /outside"}]}),
+            json!({"permission": {"allow": ["*"]}}),
+        ] {
+            assert!(
+                prepare_json(&app, &upstream, "/api/v1/config", body)
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]
@@ -1933,7 +2117,7 @@ mod tests {
     async fn native_ssh_remote_control_and_feedback_routes_are_available() {
         let (_root, app, upstream) = isolated_app().await;
         for (path, body) in [
-            ("/api/v1/hosts/test", json!({"host": "example.test"})),
+            ("/api/v1/hosts:test", json!({"host": "example.test"})),
             ("/api/v1/remote-control", json!({"enabled": true})),
             ("/api/v1/feedback", json!({"client": "web"})),
             (

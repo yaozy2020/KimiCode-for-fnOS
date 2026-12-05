@@ -1,4 +1,5 @@
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -84,8 +86,8 @@ def locked_artifact():
 def manifest_info(contents):
     info = settings(contents)
     for key, expected in {
-        "appname": "kimicode", "platform": "x86", "desktop_uidir": "ui", "micro_app": "true",
-        "desktop_applaunchname": "kimicode.console", "checkport": "false", "ctl_stop": "true",
+        "appname": "kimicode-fnos", "platform": "x86", "desktop_uidir": "ui", "micro_app": "true",
+        "desktop_applaunchname": "kimicode-fnos.console", "checkport": "false", "ctl_stop": "true",
         "disable_authorization_path": "false", "os_min_version": "1.2.0401",
     }.items():
         require(info.get(key) == expected, f"manifest 的 {key} 不符合 FPK 入口契约")
@@ -127,15 +129,15 @@ def check_elf(stream, name, static=False):
 
 def check_desktop(contents):
     entries = json.loads(contents)[".url"]
-    paths = {"kimicode.console": "/app/kimicode/", "kimicode.main": "/app/kimicode/web/"}
+    paths = {"kimicode-fnos.console": "/app/kimicode-fnos/", "kimicode-fnos.main": "/app/kimicode-fnos/web/"}
     require(entries.keys() == paths.keys(), "桌面入口清单不符")
     for name, path in paths.items():
         entry = entries[name]
-        require(entry["url"] == path and entry["gatewayPrefix"] == "/app/kimicode"
+        require(entry["url"] == path and entry["gatewayPrefix"] == "/app/kimicode-fnos"
                 and entry["gatewaySocket"] == "app.sock" and entry["type"] == "iframe"
                 and entry["allUsers"] is False and entry["icon"] == "images/icon_{0}.png"
-                and entry["control"] == {"accessPerm": "editable"}
-                and entry.get("noDisplay", False) == (name == "kimicode.main"),
+                and entry["control"] == {"accessPerm": "readonly"}
+                and entry.get("noDisplay", False) == (name == "kimicode-fnos.main"),
                 f"桌面入口 {name} 的路径、网关、目录权限或显示规则不符")
 
 
@@ -169,8 +171,11 @@ def check_sources():
     check_desktop((ROOT / "app/ui/config").read_bytes())
     require(json.loads((ROOT / "app/config/privilege").read_bytes()) == {"defaults": {"run-as": "package"}},
             "FPK 必须使用默认的低权限包账号")
-    require(json.loads((ROOT / "app/config/resource").read_bytes()) == {"api-scope": ["trim.file.sharedAccess", "trim.file.userAccess"]},
+    resource = json.loads((ROOT / "app/config/resource").read_bytes())
+    require(resource.get("api-scope") == ["trim.file.sharedAccess", "trim.file.userAccess"],
             "共享目录与用户文件授权资源配置不符")
+    require(resource.get("data-share") == {"shares": [{"name": "kimicode-fnos"}]},
+            "应用文件共享目录必须与包标识一致")
     for size in (64, 256):
         icon = (ROOT / f"app/ui/images/icon_{size}.png").read_bytes()
         require(icon.startswith(b"\x89PNG\r\n\x1a\n") and struct.unpack_from("!II", icon, 16) == (size, size),
@@ -178,8 +183,10 @@ def check_sources():
     return lock, source_manifest
 
 
-def check_inventory(entries, required, web=False):
+def check_inventory(entries, required, web=False, signed=False):
     files, directories = set(), set()
+    if signed:
+        required = required | {"META-INF/checksums.json", "META-INF/developer.crt", "META-INF/signature.json"}
     for name, mode, directory, size in entries:
         require(name not in files and name not in directories, f"包内路径重复 {name!r}")
         require(not re.search(r"[\x00-\x1f\\]", name) and not name.startswith("/")
@@ -195,6 +202,9 @@ def check_inventory(entries, required, web=False):
         expected_mode = 0o755 if name in EXECUTABLES else 0o644
         require(mode == expected_mode, f"文件 {name!r} 的权限须为 {expected_mode:04o}")
         files.add(name)
+    if signed:
+        require({"META-INF/checksums.json", "META-INF/signature.json", "META-INF/developer.crt"} <= files,
+                "签名 FPK 缺少校验、签名或开发者证书")
     require(required <= files, f"包内缺少文件 {sorted(required - files)}")
     expected_dirs = {parent.as_posix() for path in files for parent in PurePosixPath(path).parents if parent.parts}
     require(directories == expected_dirs, "包内存在白名单外目录或目录条目缺失")
@@ -222,20 +232,20 @@ def check_contents(files, open_file, lock, *, packed=False, supervisor_sha=None)
         if name == "app/www/index.html":
             with open_file(name) as stream:
                 html = stream.read()
-            urls = re.findall(rb'''(?:src|href)=["'](/app/kimicode/assets/[^"']+)["']''', html)
-            require(urls and all("app/www/" + url.decode().removeprefix("/app/kimicode/") in files for url in urls),
+            urls = re.findall(rb'''(?:src|href)=["'](/app/kimicode-fnos/assets/[^"']+)["']''', html)
+            require(urls and all("app/www/" + url.decode().removeprefix("/app/kimicode-fnos/") in files for url in urls),
                     "管理页的 Vite 资源未使用网关子路径或资源缺失")
         if name == "app/kimi-web/index.html":
             with open_file(name) as stream:
                 html = stream.read()
-            require(b"/app/kimicode/web/boot.js" in html and b"/app/kimicode/web/favicon.ico" in html,
+            require(b"/app/kimicode-fnos/web/boot.js" in html and b"/app/kimicode-fnos/web/favicon.ico" in html,
                     "Kimi Web 入口未使用受控子路径")
-            urls = re.findall(rb'''(?:src|href)=["'](/app/kimicode/web/[^"']+)["']''', html)
-            require(urls and all("app/kimi-web/" + url.decode().removeprefix("/app/kimicode/web/") in files for url in urls),
+            urls = re.findall(rb'''(?:src|href)=["'](/app/kimicode-fnos/web/[^"']+)["']''', html)
+            require(urls and all("app/kimi-web/" + url.decode().removeprefix("/app/kimicode-fnos/web/") in files for url in urls),
                     "Kimi Web 的编译资源缺失")
 
 
-def audit_stage(stage, lock):
+def audit_stage(stage, lock, signed=False):
     entries = []
     for parent, directories, files in os.walk(stage, followlinks=False):
         for name in (*directories, *files):
@@ -247,11 +257,11 @@ def audit_stage(stage, lock):
             entries.append((path.relative_to(stage).as_posix(), stat.S_IMODE(metadata.st_mode), directory, metadata.st_size))
     required = set(SOURCE_FILES) | {SUPERVISOR, "app/www/index.html",
                                     "app/kimi-web/index.html", "app/kimi-web/boot.js", "app/kimi-web/favicon.ico"}
-    files = check_inventory(entries, required, web=True)
+    files = check_inventory(entries, required | (APP_CONFIG_COPIES.keys() if signed else set()), web=True)
     check_contents(files, lambda name: (stage / name).open("rb"), lock)
 
 
-def tar_entries(archive, prefix=""):
+def tar_entries(archive, prefix="", signed=False):
     entries, members = [], {}
     total = 0
     for member in archive:
@@ -263,18 +273,81 @@ def tar_entries(archive, prefix=""):
         name = prefix.rstrip("/") if prefix and path == "." else prefix + path
         require(member.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE),
                 f"包内包含链接或特殊文件 {name!r}")
+        if member.isfile() and not member.name.endswith(('.png', '.ico', '.tgz', '.ttf', '.woff', '.woff2', 'kimicode-supervisor')):
+            text = archive.extractfile(member).read()
+            require(b'PRIVATE KEY-----' not in text, f"包内包含私钥 {name!r}")
+            if b'-----BEGIN ' in text:
+                certificate = subprocess.run(['openssl', 'x509', '-noout', '-subject', '-issuer', '-enddate'],
+                                            input=text, capture_output=True)
+                require(certificate.returncode == 0, f"包内非密钥凭证格式无效 {name!r}")
+            if name.startswith('META-INF/') and name.endswith('.json'):
+                require(isinstance(json.loads(text), (dict, list)), f"签名元数据格式无效 {name!r}")
+            if name == 'META-INF/developer.crt':
+                require(hashlib.sha256(text).digest() == hashlib.sha256(Path(os.environ['FPK_CERT']).read_bytes()).digest(),
+                        "签名证书与本次构建输入不一致")
         total += member.size
-        require(len(entries) < 1024 and total <= MAX_SIZE, "包内条目数或解压尺寸过大")
+        require(len(entries) < 2048 and total <= MAX_SIZE, "包内条目数或解压尺寸过大")
         entries.append((name, member.mode, member.isdir(), member.size))
         members[name] = member
     return entries, members
 
 
+def verify_signature(archive, members):
+    # Format reference: fnnas/appstore.driver.hwmon.it87/scripts/sign_fpk.py
+    # c5abb9a93a015d336cd3dcceceb47a83cbd490b3 (FNPACK-SIGNATURE-V1).
+    metadata = {'META-INF/checksums.json', 'META-INF/signature.json', 'META-INF/developer.crt'}
+    require(metadata <= members.keys(), '签名 FPK 缺少元数据')
+    cert = archive.extractfile(members['META-INF/developer.crt']).read()
+    expected = os.environ.get('FPK_CERT')
+    require(expected and cert == Path(expected).read_bytes(), '签名证书与本次构建输入不一致')
+    checksums_bytes = archive.extractfile(members['META-INF/checksums.json']).read()
+    checksums = json.loads(checksums_bytes)
+    require(isinstance(checksums, dict) and checksums.get('version') == 1
+            and checksums.get('hash') == 'sha256' and isinstance(checksums.get('files'), list),
+            '签名摘要格式无效')
+    covered = set()
+    payload = {name for name, member in members.items() if member.isfile()} - metadata
+    for entry in checksums['files']:
+        require(isinstance(entry, dict), '签名文件摘要格式无效')
+        name, digest = entry.get('path'), entry.get('sha256')
+        require(isinstance(name, str) and name in payload and name not in covered
+                and isinstance(digest, str) and re.fullmatch(r'[a-f0-9]{64}', digest),
+                '签名文件清单包含未知、重复或无效条目')
+        with archive.extractfile(members[name]) as stream:
+            actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+        require(actual == digest, f'签名文件摘要不符 {name!r}')
+        covered.add(name)
+    require(covered == payload, '签名摘要未覆盖全部 FPK 内容')
+    signature = json.loads(archive.extractfile(members['META-INF/signature.json']).read())
+    require(isinstance(signature, dict) and signature.get('algorithm') == 'RSA-SHA256'
+            and signature.get('version') == 1, '签名算法无效')
+    der = subprocess.run(['openssl', 'x509', '-outform', 'DER'], input=cert, capture_output=True, check=True).stdout
+    fingerprint = hashlib.sha256(der).hexdigest()
+    require(signature.get('certificate_sha256') == fingerprint, '签名证书指纹不符')
+    require(isinstance(signature.get('signature'), str), '签名值无效')
+    raw = base64.b64decode(signature['signature'], validate=True)
+    public = subprocess.run(['openssl', 'x509', '-pubkey', '-noout'], input=cert, capture_output=True, check=True).stdout
+    with tempfile.TemporaryDirectory(prefix='.fpk-verify-', dir=SCRIPTS) as directory:
+        folder = Path(directory)
+        (folder / 'public.pem').write_bytes(public)
+        (folder / 'signature').write_bytes(raw)
+        message = f'FNPACK-SIGNATURE-V1\n{fingerprint}\n'.encode('ascii') + checksums_bytes
+        verified = subprocess.run(['openssl', 'dgst', '-sha256', '-verify', str(folder / 'public.pem'),
+                                   '-signature', str(folder / 'signature')], input=message, capture_output=True)
+    require(verified.returncode == 0, 'FPK RSA-SHA256 签名验证失败')
+    # This checks the configured certificate and local integrity. Platform
+    # issuance, revocation and application ownership are still verified by fnOS.
+
+
 def audit_fpk(path, lock, source_manifest, supervisor_sha):
     with tarfile.open(path, "r:*") as outer:
         entries, outer_members = tar_entries(outer)
+        signed = any(name.startswith('META-INF/') for name in outer_members)
+        require(os.environ.get('FPK_SIGN') != '1' or signed, '签名构建不得生成未签名 FPK')
         check_inventory(entries, {name for name in SOURCE_FILES if not name.startswith("app/")}
-                        | {SUPERVISOR, "app.tgz"})
+                        | {SUPERVISOR, "app.tgz"}, signed=signed)
+        if signed:
+            verify_signature(outer, outer_members)
         with outer.extractfile(outer_members["manifest"]) as stream:
             manifest = stream.read()
         require(SECRETS.search(manifest) is None, "FPK manifest 包含疑似凭证或令牌")

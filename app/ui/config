@@ -1,30 +1,30 @@
 {
     ".url": {
-        "kimicode.console": {
+        "kimicode-fnos.console": {
             "title": "Kimi Code 管理",
             "icon": "images/icon_{0}.png",
             "type": "iframe",
             "protocol": "",
-            "url": "/app/kimicode/",
-            "gatewayPrefix": "/app/kimicode",
+            "url": "/app/kimicode-fnos/",
+            "gatewayPrefix": "/app/kimicode-fnos",
             "gatewaySocket": "app.sock",
             "allUsers": false,
             "control": {
-                "accessPerm": "editable"
+                "accessPerm": "readonly"
             }
         },
-        "kimicode.main": {
+        "kimicode-fnos.main": {
             "title": "Kimi Code 工作台",
             "icon": "images/icon_{0}.png",
             "type": "iframe",
             "protocol": "",
-            "url": "/app/kimicode/web/",
-            "gatewayPrefix": "/app/kimicode",
+            "url": "/app/kimicode-fnos/web/",
+            "gatewayPrefix": "/app/kimicode-fnos",
             "gatewaySocket": "app.sock",
             "allUsers": false,
             "noDisplay": true,
             "control": {
-                "accessPerm": "editable"
+                "accessPerm": "readonly"
             }
         }
     }

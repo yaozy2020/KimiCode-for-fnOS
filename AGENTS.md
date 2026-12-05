@@ -4,14 +4,14 @@
 
 ## 交付边界
 
-- 面向 x86 fnOS 管理员的 `kimicode` 未签名候选，不是正式稳定版。版本以 `app/manifest` 为准，基线 Web 以 `scripts/kimi-2.9.0.lock` 为准；`workspace_available` / `workspace_message` 必须反映真实能力。
+- 面向 x86 fnOS 管理员的 `kimicode-fnos` FPK；当前 0.20.0 交付批次支持开发者签名，不自动宣称正式稳定版。版本以 `app/manifest` 为准，基线 Web 以 `scripts/kimi-2.9.0.lock` 为准；`workspace_available` / `workspace_message` 必须反映真实能力。
 - 轻量 FPK 不内置引擎，只携带适配基线 Web；官方 stable 在线首装是唯一主路径，不恢复离线包导入或项目签名体系。管理页无引擎也可用，Kimi 登录不是启动条件。
-- 安装使用电脑/手机浏览器 WebUI 或 CLI；APP 内安装未签名包不支持，安装后仍可通过 APP 使用。不要以取得签名、关闭平台校验或改包绕过 10900。
+- 安装使用电脑/手机浏览器 WebUI 或 CLI；签名包是否可在 APP 内安装须以新包真机结果为准，不沿用旧未签名包的 10900 结论。开发者证书和私钥保留在仓库外的受控路径，私钥不入库、不随包分发。
 - 控制台只维护授权列表，原生 Kimi Web 切换工作区；保留原生聊天、上传和编辑器，NAS 选择通过独立插件扩展。独立域名、多人共用和 ARM 不在首版范围。
 
 ## 按需导航
 
-- 产品行为、安装记录、发布验收：[设计方案](./KimiCode-for-fnOS-设计方案.md)。涉及会话、文件、配置、插件或代理时，先读[当前接口安全约束](./KimiCode-for-fnOS-设计方案.md#当前接口安全约束)，再查 `supervisor/src/policy.rs` 与回归测试。
+- 产品行为、安装记录、发布验收：[设计方案](./KimiCode-for-fnOS-设计方案.md)。原生 Web 的功能面与保留边界见[全量适配清单](./KimiCode-for-fnOS-设计方案.md#kimi-web-全量适配清单)。涉及会话、文件、配置、插件或代理时，先读[当前接口安全约束](./KimiCode-for-fnOS-设计方案.md#当前接口安全约束)，再查 `supervisor/src/policy.rs` 与回归测试。
 - 引擎下载、切换、迁移与恢复：[轻量安装设计](./KimiCode-for-fnOS-轻量安装与即时试用设计.md)、[多版本管理](./KimiCode-for-fnOS-设计方案.md#多版本管理)。文档中的目标、历史记录与当前实现须区分，不把旧版验收套给新版本。
 - `supervisor/src/`：`api.rs` 管理入口，`proxy.rs` 转发，`policy.rs` 授权策略，`process.rs` 进程，`engines.rs` 版本，`discovery.rs` / `offline_providers.rs` 供应商。
 - `web/src/`：Vue 3 / TypeScript 管理页；`web/public/plugins/fnos/`：NAS 文件插件；`patches/`：原生 Web 的子路径/实例适配，默认上游行为不变。
@@ -25,7 +25,7 @@
 ```bash
 bash scripts/validate.sh
 bash scripts/build.sh
-python3 -B scripts/test-engine-candidate.py scripts/out/kimicode-<版本>-x86.fpk
+python3 -B scripts/test-engine-candidate.py scripts/out/kimicode-fnos-<版本>-x86.fpk
 ```
 
 - `validate` 覆盖源码审计、Python/namespace 回归、Rust fmt/check/test/clippy 和 Vue 构建。候选脚本使用实际 FPK、官方引擎、隔离执行器和 Chromium；OAuth 设备码及实际模型调用是可选探测，未运行不得声称通过。
@@ -34,7 +34,7 @@ python3 -B scripts/test-engine-candidate.py scripts/out/kimicode-<版本>-x86.fp
 
 ## 不可放宽的安全与数据边界
 
-- 生产只接受可信飞牛网关的 Unix 连接，逐请求验证管理员，写请求和 WebSocket 校验来源。平台令牌、Kimi 凭证、内部令牌及已存 API Key 不进入浏览器、日志或导出。
+- 控制面板与管理 API 仅接受可信飞牛网关的 Unix 连接，逐请求验证管理员。独立 Kimi Web 反代默认端口 5494，仅接受内网连接；鉴权可开关，公网访问明确建议鉴权与 HTTPS。TCP 入口不信任飞牛身份头、不暴露管理/授权接口；HTTP 与 WS 共用来源和访问校验。引擎固定 `127.0.0.1` 随机端口，内部令牌始终启用且只留后台，已存凭据不回传浏览器、日志或导出。
 - 工具仅访问有效授权工作区集合、必要只读工具和专用临时目录；会话绑定所选工作区与 `fnos` 环境，禁止退化为 `local`。API、文件工具、Shell/子进程及软链接均须受约束，不能用 cwd 或普通文件权限代替系统隔离。
 - 打开、续聊、审批、列表和 WS 事件都校验归属。新增/撤销/失效授权须关闭旧连接、作废旧审批并确认旧实例及子进程退出后重载；原生工作区切换不重启，重连不重放未完成命令。
 - 新会话默认手动审批；用户可显式选 `manual/auto/yolo`，已有会话省略字段时保留当前模式。原生接口按字段、路径和动作约束，不以整类 403 代替适配，也不删除校验伪造可用性；详见接口安全约束。
@@ -45,8 +45,8 @@ python3 -B scripts/test-engine-candidate.py scripts/out/kimicode-<版本>-x86.fp
 
 - FPK 按交付批次定版，不按提交、小功能或试构建次数升版；文档、CI、重构、补测及同一里程碑内的修复默认不改 manifest。外发升级包才统一确定里程碑/修订号，已交付号不回退或重用；开发包用独立 `FPK_OUT`、commit 和 SHA-256 区分。见[版本与交付节奏](./KimiCode-for-fnOS-设计方案.md#版本与交付节奏)。外壳与引擎独立迭代，受管引擎关闭自行更新。
 - 构建需要 Rust musl target、musl C 编译器、fnpack、Python 3、git、Node 和 corepack/pnpm；fnOS Node 可用 `/vol2/@appcenter/nodejs_v24/bin`。只配置 `CC_x86_64_unknown_linux_musl`，不要覆盖 rustc 链接器或用 `RUSTFLAGS` 改链接；supervisor 必须是 static-pie（ELF DYN），非 PIE 静态程序曾在真机 SIGSEGV。
-- 上游源码按锁定提交构建；补丁缓存联合指纹缺失/不匹配须拒绝复用，不擅自重置源码树。构建执行补丁测试、typecheck、lint；始终 `fnpack --nosign`，成品经 `scripts/normalize-fpk.py` 归一化两层 tar 属主、权限和校验值。不提交构建缓存、依赖或 FPK。
-- 引擎只用官方 HTTPS 源，校验每次重定向；优先 npm JS 包并核验 SHA-512、版本和唯一适配锚点，无 Node.js 24.16+ 才回退 native manifest/校验和路径。项目工具不能写版本库。
+- 上游源码按锁定提交构建；补丁缓存联合指纹缺失/不匹配须拒绝复用，不擅自重置源码树。构建执行补丁测试、typecheck、lint；默认 `fnpack --nosign`，仅 `FPK_SIGN=1 FPK_KEY=<仓库外私钥> FPK_CERT=<证书>` 显式签名。成品经 `scripts/normalize-fpk.py` 归一化两层 tar 属主、权限和校验值，签名包须另核对证书且不含私钥。不提交构建缓存、依赖或 FPK。
+- 引擎安装方式与下载源可显式选择：npm 支持官方仓库和固定 npmmirror HTTPS 镜像，元数据与 SHA-512 始终取自 npm 官方；native 只使用 Kimi 官方 manifest/双重校验和。校验每次重定向和实际版本，npm 另核对唯一适配锚点；显式 npm 缺 Node.js 24.16+ 时拒绝，仅旧 API 自动回退 native。npm/native 用独立版本 ID，可同版本并存，下载源仅作真实来源记录，不改变发布渠道；旧条目保留兼容。项目工具不能写版本库。
 - fnOS 的 `cmd/` 与应用文件分开安装：从实际 `cmd_dir` 显式传 `KIMICODE_SANDBOX`，引擎服务/执行器/Web 路径固定到已校验条目，不能从 `TRIM_APPDEST` 推导。
 - 沙箱保留 `pivot_root` 隔离；仅私有缓存绑定到 `/tmp/kimi-code` 跨 executor 保存附件，其余 `/tmp` 为独立 tmpfs。只读挂载 fnOS Node，项目已有 `node_modules` 随授权目录复用，不开放整卷。
 - QwenPaw 复用代码保留来源头：`gateway_socket.rs` 的私有 Socket/同 inode 清理、`static_files.rs` 的 `openat + O_NOFOLLOW`、`process.rs` 的 PID/启动时间/程序身份核验。根进程退出后仍回收已跟踪后代；不移植 PyPI/venv、Cookie 登录或压缩 JS 字符串替换。

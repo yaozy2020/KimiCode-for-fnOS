@@ -63,7 +63,7 @@ index 6cc27cc..a62fb5e 100644
  import type { ExtendedState } from './types';
  
 +function basePath(): string {
-+  const prefix = '/app/kimicode/web';
++  const prefix = '/app/kimicode-fnos/web';
 +  return window.location.pathname === prefix || window.location.pathname.startsWith(`${prefix}/`) ? prefix : '';
 +}
 +

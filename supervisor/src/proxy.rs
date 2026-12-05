@@ -21,23 +21,27 @@ use crate::{
     process::Upstream,
     static_files,
     storage::Account,
+    web_access::{self, Grant},
 };
 
-const PREFIX: &str = "/app/kimicode/web";
+const PREFIX: &str = "/app/kimicode-fnos/web";
 const MAX_REQUEST: usize = 16 * 1024 * 1024;
 const MAX_RESPONSE: usize = 32 * 1024 * 1024;
-const MAX_MESSAGE: usize = 1024 * 1024;
+const MAX_MESSAGE: usize = 100 * 1024 * 1024;
 const MAX_QUERY: usize = 8192;
 const WS_BEARER_PROTOCOL_PREFIX: &str = "kimi-code.bearer.";
 
 pub async fn handle(
     State(app): State<App>,
-    Extension(caller): Extension<Account>,
     OriginalUri(uri): OriginalUri,
     request: Request,
 ) -> Result<Response, ApiError> {
+    let access = request.extensions().get::<Grant>().cloned();
+    if access.is_none() && request.extensions().get::<Account>().is_none() {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "工作台访问未授权"));
+    }
     let path = uri.path().strip_prefix(PREFIX).ok_or_else(invalid_path)?;
-    let upstream = app.upstream(&caller).await?;
+    let upstream = app.upstream().await?;
     let bound_prefix = format!("/instance/{}/", upstream.instance);
     let path = if path.starts_with("/instance/") {
         if !path.starts_with(&bound_prefix) {
@@ -51,7 +55,9 @@ pub async fn handle(
         path
     };
     let decoded = validate_path(path)?;
-    if decoded.starts_with("/api/")
+    let schema = matches!(decoded.as_ref(), "/openapi.json" | "/asyncapi.json");
+    let service = decoded.starts_with("/api/") || schema;
+    if service
         && !uri
             .path()
             .strip_prefix(PREFIX)
@@ -68,7 +74,11 @@ pub async fn handle(
     }
     let upgrade = request.headers().contains_key(header::UPGRADE) || decoded == "/api/v1/ws";
     if upgrade {
-        app.check_origin(request.headers()).await?;
+        if access.is_some() {
+            web_access::check_origin(request.headers())?;
+        } else {
+            app.check_origin(request.headers()).await?;
+        }
     }
     if upgrade {
         if decoded != upstream.ws_path || uri.query().is_some() {
@@ -79,12 +89,17 @@ pub async fn handle(
         let ws = WebSocketUpgrade::from_request_parts(&mut parts, &app)
             .await
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "无效的 WebSocket 握手"))?;
-        return websocket(app, upstream, ws).await;
+        return websocket(app, upstream, ws, access).await;
     }
-    if !decoded.starts_with("/api/")
-        && let Some(root) = upstream.workspace_root.as_deref()
-    {
-        return workspace_file(root, &decoded, request, &upstream.instance).await;
+    if !service && let Some(root) = upstream.workspace_root.as_deref() {
+        return workspace_file(
+            root,
+            &decoded,
+            request,
+            &upstream.instance,
+            access.is_none(),
+        )
+        .await;
     }
 
     if !matches!(
@@ -102,6 +117,12 @@ pub async fn handle(
             "不支持此工作台请求方法",
         ));
     }
+    if schema && !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return Err(ApiError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "协议文档只允许读取",
+        ));
+    }
     if decoded.starts_with("/api/") && !allowed_api(&decoded) {
         return Err(unavailable("此 Kimi API 暂不开放转发"));
     }
@@ -111,7 +132,16 @@ pub async fn handle(
         .map_or_else(|| path.to_owned(), |query| format!("{path}?{query}"));
     tokio::select! {
         _ = upstream.closed.cancelled() => Err(unavailable("Kimi 实例已停止")),
-        result = forward(&app, &upstream, request, &path, transform) => result,
+        _ = access_revoked(access.as_ref()) => Err(ApiError::new(StatusCode::UNAUTHORIZED, "工作台登录已失效")),
+        result = forward(&app, &upstream, request, &path, transform, access.as_ref()) => result,
+    }
+}
+
+async fn access_revoked(access: Option<&Grant>) {
+    if let Some(access) = access {
+        access.revoked().await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -126,7 +156,7 @@ pub async fn manage(
     }
     let source = uri
         .path()
-        .strip_prefix("/app/kimicode/api")
+        .strip_prefix("/app/kimicode-fnos/api")
         .ok_or_else(invalid_path)?;
     let (route, path, transform) = management_route(source)?;
     if !management_method_allowed(&path, request.method()) {
@@ -140,7 +170,7 @@ pub async fn manage(
             let (request, _) = policy::prepare(&app, &upstream, &path, request).await?;
             tokio::select! {
                 _ = upstream.closed.cancelled() => Err(unavailable("Kimi 实例已停止")),
-                result = forward(&app, &upstream, request, &path, transform) => result,
+                result = forward(&app, &upstream, request, &path, transform, None) => result,
             }
         }
         ProviderTarget::Offline {
@@ -179,6 +209,7 @@ async fn workspace_file(
     decoded: &str,
     request: Request,
     instance: &str,
+    gateway: bool,
 ) -> Result<Response, ApiError> {
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
         return Err(ApiError::new(
@@ -192,25 +223,49 @@ async fn workspace_file(
     let head = request.method() == Method::HEAD;
     if page_route || relative == "index.html" {
         let response = static_files::serve(root, "index.html", false)?;
-        let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        let (mut parts, body) = response.into_parts();
+        let bytes = to_bytes(body, 1024 * 1024)
             .await
             .map_err(|_| unavailable("工作台入口无效"))?;
+        let plugin = if gateway {
+            "<script src=\"/app/kimicode-fnos/plugins/fnos/client.js\"></script>"
+        } else {
+            ""
+        };
         let html = std::str::from_utf8(&bytes)
             .map_err(|_| unavailable("工作台入口无效"))?
             .replacen(
                 "<head>",
-                &format!("<head><meta name=\"fnos-instance\" content=\"{instance}\"><script src=\"/app/kimicode/plugins/fnos/client.js\"></script>"),
+                &format!("<head><meta name=\"fnos-instance\" content=\"{instance}\">{plugin}"),
                 1,
             );
+        let csp = parts
+            .headers
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| unavailable("工作台安全策略缺失"))?
+            .replace(
+                "script-src 'self' 'unsafe-inline';",
+                "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval';",
+            );
+        parts.headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_str(&csp).map_err(|_| unavailable("工作台安全策略无效"))?,
+        );
         let length = html.len();
-        return Ok((
-            [
-                (header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),
-                (header::CONTENT_LENGTH, length.to_string()),
-            ],
-            if head { String::new() } else { html },
-        )
-            .into_response());
+        parts.headers.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_str(&length.to_string())
+                .map_err(|_| unavailable("工作台入口无效"))?,
+        );
+        return Ok(Response::from_parts(
+            parts,
+            if head {
+                Body::empty()
+            } else {
+                Body::from(html)
+            },
+        ));
     }
     static_files::serve(root, relative, head)
 }
@@ -307,6 +362,10 @@ fn allowed_api(path: &str) -> bool {
                 | "fs:suggest"
                 | "fs:home"
                 | "hosts"
+                | "hosts:ssh-hosts"
+                | "hosts:test"
+                | "hosts:connect"
+                | "hosts:copy-providers"
         )
     )
 }
@@ -317,35 +376,69 @@ async fn forward(
     request: Request,
     path: &str,
     transform: policy::Transform,
+    access: Option<&Grant>,
 ) -> Result<Response, ApiError> {
     let (parts, body) = request.into_parts();
-    let request_timeout = ApiError::new(StatusCode::REQUEST_TIMEOUT, "工作台请求体读取超时");
-    let body = timeout(Duration::from_secs(10), to_bytes(body, MAX_REQUEST))
-        .await
-        .map_err(|_| request_timeout)?
-        .map_err(|_| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "工作台请求体过大或无效"))?;
+    let upload = path.split('?').next().is_some_and(|path| {
+        path == "/api/v1/files"
+            || path.starts_with("/api/v1/feedback/") && path.ends_with("/attachments")
+    }) && parts.method == Method::POST;
+    let body = if upload {
+        Body::from_stream(futures_util::stream::try_unfold(
+            body.into_data_stream(),
+            |mut stream| async move {
+                let next = timeout(Duration::from_secs(60), stream.next())
+                    .await
+                    .map_err(|_| std::io::Error::other("工作台上传读取超时"))?;
+                match next {
+                    Some(Ok(bytes)) => Ok(Some((bytes, stream))),
+                    Some(Err(_)) => Err(std::io::Error::other("工作台上传读取失败")),
+                    None => Ok(None),
+                }
+            },
+        ))
+    } else {
+        let body = timeout(Duration::from_secs(10), to_bytes(body, MAX_REQUEST))
+            .await
+            .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "工作台请求体读取超时"))?
+            .map_err(|_| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "工作台请求体过大或无效"))?;
+        Body::from(body)
+    };
     let stream = upstream
         .connect()
         .await
         .map_err(|_| unavailable("无法核对 Kimi 实例身份"))?;
     let unavailable = unavailable("Kimi HTTP 响应无效或服务不可用");
-    timeout(Duration::from_secs(65), async {
+    timeout(Duration::from_secs(5 * 60), async {
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|_| unavailable)?;
-        let _connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+        let connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
         let mut request = Request::builder()
             .method(parts.method)
             .uri(path)
             .header(header::HOST, &upstream.host)
             .header(header::AUTHORIZATION, upstream.bearer.clone())
             .header(header::CONNECTION, "close")
-            .body(Body::from(body))
+            .body(body)
             .map_err(|_| unavailable)?;
         copy_headers(
             &parts.headers,
             request.headers_mut(),
-            &["accept", "accept-language", "content-type", "range"],
+            &[
+                "accept",
+                "accept-language",
+                "content-type",
+                "range",
+                "if-none-match",
+                "if-modified-since",
+                "if-range",
+                "x-request-id",
+                "x-kimi-client-id",
+                "x-kimi-client-name",
+                "x-kimi-client-version",
+                "x-kimi-client-ui-mode",
+            ],
         );
         let response = sender
             .send_request(request)
@@ -354,6 +447,7 @@ async fn forward(
         let (upstream_parts, body) = response.into_parts();
         if upstream_parts.status.is_informational()
             || upstream_parts.status.is_redirection()
+                && upstream_parts.status != StatusCode::NOT_MODIFIED
             || upstream_parts
                 .headers
                 .get_all(header::CONTENT_ENCODING)
@@ -362,26 +456,66 @@ async fn forward(
         {
             return Err(unavailable);
         }
-        let body = to_bytes(Body::new(body), MAX_RESPONSE)
-            .await
-            .map_err(|_| unavailable)?;
-        let body = if upstream_parts.status.is_success()
-            || matches!(transform, policy::Transform::Providers)
-        {
-            policy::filter(app, upstream, transform, body).await?
+        let media_type = upstream_parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        let raw_path = path.split('?').next().unwrap_or(path);
+        let raw_file = raw_path.starts_with("/api/v1/files/")
+            || raw_path == "/api/v1/fs:content"
+            || raw_path.starts_with("/api/v1/sessions/")
+                && (raw_path.ends_with("/export")
+                    || raw_path.contains("/media/")
+                    || raw_path.contains("/fs/"));
+        let streaming = transform == policy::Transform::None
+            && (raw_file
+                || !media_type.starts_with("application/json") && !media_type.contains("+json"));
+        let body = if streaming {
+            guarded_body(
+                Body::new(body),
+                connection,
+                upstream.clone(),
+                access.cloned(),
+            )
         } else {
-            body
+            let body = to_bytes(Body::new(body), MAX_RESPONSE)
+                .await
+                .map_err(|_| unavailable)?;
+            let body = if upstream_parts.status.is_success()
+                || matches!(transform, policy::Transform::Providers)
+            {
+                policy::filter(app, upstream, transform, body).await?
+            } else {
+                body
+            };
+            if upstream.contains_token(&body) {
+                return Err(unavailable);
+            }
+            Body::from(body)
         };
-        if upstream.contains_token(&body) {
-            return Err(unavailable);
-        }
         let mut response = (upstream_parts.status, body).into_response();
         response.headers_mut().remove(header::CONTENT_TYPE);
         copy_headers(
             &upstream_parts.headers,
             response.headers_mut(),
-            &["content-type", "content-range", "accept-ranges"],
+            &[
+                "content-type",
+                "content-range",
+                "accept-ranges",
+                "content-disposition",
+                "etag",
+                "last-modified",
+                "x-accel-buffering",
+            ],
         );
+        if streaming {
+            copy_headers(
+                &upstream_parts.headers,
+                response.headers_mut(),
+                &["content-length"],
+            );
+        }
         if response
             .headers()
             .values()
@@ -397,6 +531,69 @@ async fn forward(
     })
     .await
     .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Kimi HTTP 响应超时"))?
+}
+
+fn guarded_chunk(
+    upstream: &Upstream,
+    pending: &mut Vec<u8>,
+    chunk: &[u8],
+) -> std::io::Result<Bytes> {
+    pending.extend_from_slice(chunk);
+    if upstream.contains_token(pending) {
+        return Err(std::io::Error::other("Kimi 响应包含内部凭据"));
+    }
+    let token = &upstream.bearer.as_bytes()[7..];
+    let keep = (1..token.len().min(pending.len() + 1))
+        .rev()
+        .find(|&length| pending.ends_with(&token[..length]))
+        .unwrap_or(0);
+    Ok(pending
+        .drain(..pending.len() - keep)
+        .collect::<Vec<_>>()
+        .into())
+}
+
+fn guarded_body(
+    body: Body,
+    connection: tokio_util::task::AbortOnDropHandle<Result<(), hyper::Error>>,
+    upstream: Upstream,
+    access: Option<Grant>,
+) -> Body {
+    let state = (
+        body.into_data_stream(),
+        connection,
+        upstream,
+        access,
+        Vec::new(),
+        false,
+    );
+    Body::from_stream(futures_util::stream::try_unfold(
+        state,
+        |(mut stream, connection, upstream, access, mut pending, done)| async move {
+            if done {
+                return Ok(None);
+            }
+            loop {
+                let next = tokio::select! {
+                    _ = upstream.closed.cancelled() => return Err(std::io::Error::other("Kimi 实例已停止")),
+                    _ = access_revoked(access.as_ref()) => return Err(std::io::Error::other("工作台登录已失效")),
+                    next = timeout(Duration::from_secs(60), stream.next()) => next.map_err(|_| std::io::Error::other("Kimi 响应流超时"))?,
+                };
+                let (bytes, done) = match next {
+                    Some(Ok(bytes)) => (guarded_chunk(&upstream, &mut pending, &bytes)?, false),
+                    Some(Err(_)) => return Err(std::io::Error::other("Kimi 响应流中断")),
+                    None if pending.is_empty() => return Ok(None),
+                    None => (Bytes::from(std::mem::take(&mut pending)), true),
+                };
+                if !bytes.is_empty() {
+                    return Ok(Some((
+                        bytes,
+                        (stream, connection, upstream, access, pending, done),
+                    )));
+                }
+            }
+        },
+    ))
 }
 
 fn copy_headers(source: &HeaderMap, destination: &mut HeaderMap, names: &[&'static str]) {
@@ -460,6 +657,7 @@ async fn websocket(
     app: App,
     upstream: Upstream,
     upgrade: WebSocketUpgrade,
+    access: Option<Grant>,
 ) -> Result<Response, ApiError> {
     let unavailable = unavailable("无法建立受控的 Kimi WebSocket 连接");
     let connected = tokio::select! {
@@ -477,7 +675,7 @@ async fn websocket(
     Ok(echo_bearer_protocol(upgrade)
         .max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
-        .on_upgrade(move |client| relay(app, client, connected, upstream)))
+        .on_upgrade(move |client| relay(app, client, connected, upstream, access)))
 }
 
 async fn relay(
@@ -485,6 +683,7 @@ async fn relay(
     client: ws::WebSocket,
     server: WebSocketStream<TcpStream>,
     upstream: Upstream,
+    access: Option<Grant>,
 ) {
     let (client_write, mut client_read) = client.split();
     let (server_write, mut server_read) = server.split();
@@ -517,10 +716,11 @@ async fn relay(
         while let Some(Ok(message)) = server_read.next().await {
             let message = match message {
                 tungstenite::Message::Text(text) => {
-                    if upstream.contains_token(text.as_bytes())
-                        || !policy::websocket_allowed(&app, &upstream, text.as_str()).await
-                    {
+                    if upstream.contains_token(text.as_bytes()) {
                         break;
+                    }
+                    if !policy::websocket_allowed(&app, &upstream, text.as_str()).await {
+                        continue;
                     }
                     let bytes: Bytes = text.into();
                     let Ok(text) = ws::Utf8Bytes::try_from(bytes) else {
@@ -544,6 +744,7 @@ async fn relay(
     };
     tokio::select! {
         _ = upstream.closed.cancelled() => {},
+        _ = access_revoked(access.as_ref()) => {},
         _ = inbound => {},
         _ = outbound => {},
     }
@@ -569,6 +770,207 @@ mod tests {
 
     const VALID_BEARER: &str = "kimi-code.bearer.AbCdEfGhIjKlMnOp1234";
 
+    async fn http_fixture(router: Router) -> (tempfile::TempDir, App, Upstream) {
+        let root = tempfile::TempDir::new().unwrap();
+        crate::storage::private_dir(&root.path().join("data")).unwrap();
+        crate::storage::private_dir(&root.path().join("kimi")).unwrap();
+        let app = App::new(crate::config::Config {
+            listen: crate::config::Listen::Development("127.0.0.1:0".parse().unwrap()),
+            data: root.path().join("data"),
+            kimi_home: root.path().join("kimi"),
+            binary: None,
+            static_root: None,
+            workspace_root: None,
+            sandbox: Some("/bin/sandbox".into()),
+            executor: Some("/bin/kimi".into()),
+            public_origin: None,
+            package_root: None,
+            web_listen: None,
+        })
+        .await
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let upstream = Upstream::test_loopback(listener.local_addr().unwrap(), "test-token-123456");
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        app.set_test_running(upstream.clone(), project).await;
+        (root, app, upstream)
+    }
+
+    #[tokio::test]
+    async fn gateway_http_preserves_native_download_and_request_headers() {
+        let router = Router::new().route(
+            "/download",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers.get("x-request-id").unwrap(), "request-1");
+                assert_eq!(headers.get("x-kimi-client-ui-mode").unwrap(), "web");
+                assert!(!headers.contains_key("x-trim-userid"));
+                assert!(!headers.contains_key("cookie"));
+                assert!(!headers.contains_key("x-forwarded-for"));
+                (
+                    [
+                        ("content-disposition", "attachment; filename=example.txt"),
+                        ("etag", "\"revision\""),
+                        ("last-modified", "Wed, 02 Dec 2026 00:00:00 GMT"),
+                    ],
+                    "file body",
+                )
+            }),
+        );
+        let (_root, app, upstream) = http_fixture(router).await;
+        let request = Request::builder()
+            .uri("/download")
+            .header("x-request-id", "request-1")
+            .header("x-kimi-client-ui-mode", "web")
+            .header("x-trim-userid", "1000")
+            .header("cookie", "secret=value")
+            .header("x-forwarded-for", "192.0.2.1")
+            .body(Body::empty())
+            .unwrap();
+        let response = forward(
+            &app,
+            &upstream,
+            request,
+            "/download",
+            policy::Transform::None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.headers().get("content-disposition").unwrap(),
+            "attachment; filename=example.txt"
+        );
+        assert_eq!(response.headers().get("etag").unwrap(), "\"revision\"");
+        assert!(response.headers().contains_key("last-modified"));
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap(),
+            "file body"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_json_attachments_are_raw_files_not_buffered_api_envelopes() {
+        let path = "/api/v1/files/file-id";
+        let router = Router::new().route(
+            path,
+            get(|| async {
+                (
+                    [("content-type", "application/json")],
+                    vec![b'1'; MAX_RESPONSE + 1],
+                )
+            }),
+        );
+        let (_root, app, upstream) = http_fixture(router).await;
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = forward(
+            &app,
+            &upstream,
+            request,
+            path,
+            policy::Transform::None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            to_bytes(response.into_body(), MAX_RESPONSE + 1)
+                .await
+                .unwrap()
+                .len(),
+            MAX_RESPONSE + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_http_allows_conditional_not_modified_without_following_redirects() {
+        let router = Router::new().route(
+            "/download",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers.get("if-none-match").unwrap(), "\"revision\"");
+                (StatusCode::NOT_MODIFIED, [("etag", "\"revision\"")])
+            }),
+        );
+        let (_root, app, upstream) = http_fixture(router).await;
+        let request = Request::builder()
+            .uri("/download")
+            .header("if-none-match", "\"revision\"")
+            .body(Body::empty())
+            .unwrap();
+        let response = forward(
+            &app,
+            &upstream,
+            request,
+            "/download",
+            policy::Transform::None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(response.headers().get("etag").unwrap(), "\"revision\"");
+    }
+
+    #[tokio::test]
+    async fn gateway_http_streams_before_eof_and_stops_on_instance_revocation() {
+        let router = Router::new().route(
+            "/stream",
+            get(|| async {
+                let first = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 128]))
+                });
+                (
+                    [
+                        ("content-type", "application/x-ndjson"),
+                        ("x-accel-buffering", "no"),
+                    ],
+                    Body::from_stream(first.chain(futures_util::stream::pending())),
+                )
+            }),
+        );
+        let (_root, app, upstream) = http_fixture(router).await;
+        let request = Request::builder()
+            .uri("/stream")
+            .body(Body::empty())
+            .unwrap();
+        let response = timeout(
+            Duration::from_secs(1),
+            forward(
+                &app,
+                &upstream,
+                request,
+                "/stream",
+                policy::Transform::None,
+                None,
+            ),
+        )
+        .await
+        .expect("流响应不能等到 EOF")
+        .unwrap();
+        assert_eq!(response.headers().get("x-accel-buffering").unwrap(), "no");
+        let mut body = response.into_body().into_data_stream();
+        assert!(
+            !timeout(Duration::from_secs(1), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        upstream.closed.cancel();
+        assert!(
+            timeout(Duration::from_secs(1), body.next())
+                .await
+                .unwrap()
+                .is_none_or(|chunk| chunk.is_err())
+        );
+    }
+
     #[test]
     fn native_2_9_ui_preferences_are_available_on_transport() {
         assert!(allowed_api("/api/v1/ui-preferences"));
@@ -583,6 +985,131 @@ mod tests {
         ] {
             assert!(allowed_api(path), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn gateway_html_injection_preserves_security_headers_and_head_semantics() {
+        let root = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            root.path().join("index.html"),
+            "<html><head></head><body></body></html>",
+        )
+        .unwrap();
+        for gateway in [true, false] {
+            let get = workspace_file(
+                root.path(),
+                "/",
+                Request::new(Body::empty()),
+                "abc-123",
+                gateway,
+            )
+            .await
+            .unwrap();
+            let csp = get.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap();
+            assert!(csp.contains("'wasm-unsafe-eval'"));
+            assert!(
+                !csp.split_whitespace()
+                    .any(|value| value.trim_end_matches(';') == "'unsafe-eval'")
+            );
+            assert!(get.headers().contains_key(header::REFERRER_POLICY));
+            let length = get.headers()[header::CONTENT_LENGTH].clone();
+            let body = to_bytes(get.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                body.windows(b"plugins/fnos".len())
+                    .any(|part| part == b"plugins/fnos"),
+                gateway
+            );
+            let request = Request::builder()
+                .method(Method::HEAD)
+                .body(Body::empty())
+                .unwrap();
+            let head = workspace_file(root.path(), "/", request, "abc-123", gateway)
+                .await
+                .unwrap();
+            assert_eq!(head.headers()[header::CONTENT_LENGTH], length);
+            assert!(to_bytes(head.into_body(), 4096).await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_session_events_do_not_disconnect_authorized_websockets() {
+        let router = Router::new().route(
+            "/api/v1/ws",
+            get(|upgrade: WebSocketUpgrade| async {
+                upgrade.on_upgrade(|mut socket| async move {
+                    for text in [
+                        r#"{"type":"session","session":{"id":"missing"}}"#,
+                        r#"{"type":"ping"}"#,
+                    ] {
+                        socket.send(ws::Message::Text(text.into())).await.unwrap();
+                    }
+                    while socket.recv().await.is_some() {}
+                })
+            }),
+        );
+        let (_root, app, upstream) = http_fixture(router).await;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let proxy = Router::new().route(
+            "/api/v1/ws",
+            get(move |upgrade: WebSocketUpgrade| {
+                let app = app.clone();
+                let upstream = upstream.clone();
+                async move { websocket(app, upstream, upgrade, None).await }
+            }),
+        );
+        let task = tokio::spawn(async move {
+            axum::serve(listener, proxy).await.unwrap();
+        });
+        let (mut socket, _) = handshake(address, &[]).await.unwrap();
+        let message = timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap();
+        assert!(
+            matches!(message, Some(Ok(WireMessage::Text(ref text))) if text.as_str() == r#"{"type":"ping"}"#),
+            "{message:?}"
+        );
+        socket.close(None).await.unwrap();
+        task.abort();
+    }
+
+    #[test]
+    fn streaming_token_guard_checks_every_boundary_without_delaying_whole_records() {
+        let upstream = Upstream::test_loopback("127.0.0.1:9".parse().unwrap(), "test-token-123456");
+        let token = b"test-token-123456";
+        for split in 1..token.len() {
+            let mut pending = Vec::new();
+            assert!(
+                guarded_chunk(&upstream, &mut pending, &token[..split])
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(guarded_chunk(&upstream, &mut pending, &token[split..]).is_err());
+        }
+        let mut pending = Vec::new();
+        assert_eq!(
+            guarded_chunk(&upstream, &mut pending, b"{\"phase\":\"fast\"}\n").unwrap(),
+            "{\"phase\":\"fast\"}\n"
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn native_host_actions_are_available_on_transport() {
+        for path in [
+            "/api/v1/hosts:ssh-hosts",
+            "/api/v1/hosts:test",
+            "/api/v1/hosts:connect",
+            "/api/v1/hosts:copy-providers",
+        ] {
+            assert!(allowed_api(path), "{path}");
+        }
+        assert!(!allowed_api("/api/v1/shutdown"));
+        assert!(!allowed_api("/api/v1/debug/rpc"));
     }
 
     #[test]
@@ -716,6 +1243,25 @@ mod tests {
             }
             other => panic!("期待心跳文本帧，实际 {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn native_task_output_frames_can_exceed_one_mebibyte() {
+        let addr = spawn_echo_server().await;
+        let (mut socket, _) = handshake(addr, &[]).await.unwrap();
+        let payload = json_message_with_large_output();
+        socket
+            .send(WireMessage::Text(payload.into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            socket.next().await,
+            Some(Ok(WireMessage::Text(_)))
+        ));
+    }
+
+    fn json_message_with_large_output() -> String {
+        serde_json::json!({"type": "task.output", "session_id": "session-id", "text": "x".repeat(1024 * 1024)}).to_string()
     }
 
     #[tokio::test]

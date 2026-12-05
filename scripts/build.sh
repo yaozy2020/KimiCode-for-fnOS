@@ -22,6 +22,8 @@ work=$(mktemp -d -- "$script_dir/.build.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 stage="$work/stage"
 mkdir -p -- "$stage" "$work/web" "$work/package"
+python3 "$project/tools/resolve-fnpack.py" --verify "$(command -v fnpack)" > "$work/fnpack.json" ||
+    fail 'fnpack 身份校验失败。'
 
 printf '%s\n' '构建 Rust supervisor …'
 # reqwest 的 TLS 后端 ring 需要 musl C 编译器。这里只提供 CC，保持 rustc 自带的 musl
@@ -78,7 +80,7 @@ patched() {
         && grep -q 'fnos-instance' -- "$kimi_source/apps/desktop/src/renderer/api/config.ts" \
         && grep -q 'fnOS base path' -- "$kimi_source/apps/desktop/src/renderer/api/config.test.ts" \
         && grep -q 'KIMI_CODE_BASE_PATH' -- "$kimi_source/apps/desktop/vite.web.config.ts" \
-        && grep -q '/app/kimicode/web' -- "$kimi_source/packages/app-client/src/client/sessionRoute.ts" \
+        && grep -q '/app/kimicode-fnos/web' -- "$kimi_source/packages/app-client/src/client/sessionRoute.ts" \
         && grep -q 'SOURCE_DATE_EPOCH' -- "$kimi_source/packages/vite-preset/src/index.ts" \
         && [[ -f $kimi_source/packages/vite-preset/vitest.config.ts ]]
 }
@@ -124,14 +126,14 @@ fi
         packages/vite-preset/test/preset.test.ts
     corepack pnpm@10.33.0 --filter kimi-code-app run typecheck
     corepack pnpm@10.33.0 lint
-    KIMI_CODE_BASE_PATH=/app/kimicode/web/ corepack pnpm@10.33.0 --filter kimi-code-app run build:web
+    KIMI_CODE_BASE_PATH=/app/kimicode-fnos/web/ corepack pnpm@10.33.0 --filter kimi-code-app run build:web
 )
 [[ -s $kimi_source/apps/desktop/web-dist/index.html && -s $kimi_source/apps/desktop/web-dist/boot.js ]] ||
     fail '适配的 Kimi Web 产物不完整。'
 python3 - "$kimi_source/apps/desktop/web-dist/index.html" <<'PY'
 import pathlib, sys
 html = pathlib.Path(sys.argv[1]).read_text()
-for asset in ('/app/kimicode/web/boot.js', '/app/kimicode/web/assets/', '/app/kimicode/web/favicon.ico'):
+for asset in ('/app/kimicode-fnos/web/boot.js', '/app/kimicode-fnos/web/assets/', '/app/kimicode-fnos/web/favicon.ico'):
     if asset not in html:
         raise SystemExit(f'Kimi Web 入口缺少受控路径 {asset}')
 PY
@@ -162,20 +164,34 @@ find "$stage" -type d -exec chmod '=0755' -- {} +
 find "$stage/app/www" "$stage/app/kimi-web" -type f -exec chmod 0644 -- {} +
 "$script_dir/audit.sh" --stage "$stage"
 
+if [[ -n ${FPK_SIGN:-} ]]; then
+    [[ $FPK_SIGN == 1 && -f ${FPK_KEY:-} && -f ${FPK_CERT:-} ]] ||
+        fail '签名构建必须设置 FPK_SIGN=1，并通过 FPK_KEY、FPK_CERT 指定匹配的开发密钥和证书。'
+fi
+signing_args=(--nosign)
+if [[ -n ${FPK_SIGN:-} ]]; then
+    signing_args=(--key "$FPK_KEY" --cert "$FPK_CERT")
+fi
 (
     cd -- "$work/package"
-    fnpack build --directory "$stage" --nosign
+    fnpack build --directory "$stage" "${signing_args[@]}"
 ) || fail 'fnpack 打包失败。'
 shopt -s nullglob
 packages=("$work/package/"*.fpk "$stage/"*.fpk)
 [[ ${#packages[@]} == 1 && -s ${packages[0]} ]] || fail 'fnpack 未生成唯一的有效 FPK。'
-python3 "$script_dir/normalize-fpk.py" "${packages[0]}" "$work/package/normalized.fpk" || fail 'FPK 属主或目录权限归一化失败。'
-packages=("$work/package/normalized.fpk")
+if [[ -n ${FPK_SIGN:-} ]]; then
+    packages=("$work/package/kimicode-fnos.fpk")
+    [[ ${#packages[@]} == 1 && -s ${packages[0]} ]] || fail '签名包未生成。'
+else
+    python3 "$script_dir/normalize-fpk.py" "${packages[0]}" "$work/package/normalized.fpk" || fail 'FPK 属主或目录权限归一化失败。'
+    packages=("$work/package/normalized.fpk")
+fi
 "$script_dir/audit.sh" --supervisor-sha "$rust_sha" "${packages[0]}"
 
 app_version=$(awk -F= '$1 ~ /^version[[:blank:]]*$/ { gsub(/[[:blank:]]/, "", $2); print $2 }' "$project/app/manifest")
 artifact_dir=${FPK_OUT:-$script_dir/out}
 mkdir -p -- "$artifact_dir"
-output="$artifact_dir/kimicode-${app_version}-x86.fpk"
+output="$artifact_dir/kimicode-fnos-${app_version}-x86.fpk"
 mv -T -- "${packages[0]}" "$output"
+install -m 0644 -- "$work/fnpack.json" "$output.fnpack.json"
 sha256sum -- "$output"

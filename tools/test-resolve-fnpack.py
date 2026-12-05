@@ -25,18 +25,38 @@ class FnpackTests(unittest.TestCase):
         html = "".join(f'<a href="{link}">Download</a>' for link in links)
         self.assertEqual(fnpack.latest_release(html), ("1.10.0", linux_url("1.10.0")))
 
+    def test_unknown_release_is_not_written_or_executed(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fnpack, "build_opener") as opener:
+            directory = Path(tmp)
+            opener.return_value.open.side_effect = [
+                io.BytesIO(f'<a href="{linux_url("9.0.0")}"></a>'.encode()), io.BytesIO(b"unreviewed")]
+            with patch.object(fnpack.subprocess, "check_output") as execute:
+                with self.assertRaisesRegex(ValueError, "未记录 SHA256"):
+                    fnpack.resolve(directory)
+                execute.assert_not_called()
+            self.assertFalse((directory / "fnpack").exists())
+
     def test_new_release_records_observed_identity(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(fnpack, "build_opener") as opener:
             directory = Path(tmp)
             url = linux_url("1.4.0")
             binary = b"fixture"
             opener.return_value.open.side_effect = [io.BytesIO(f'<a href="{url}"></a>'.encode()), io.BytesIO(binary)]
-            with redirect_stdout(io.StringIO()), patch.object(fnpack.subprocess, "check_output", return_value="Version 1.4.0\n"):
+            with redirect_stdout(io.StringIO()), patch.object(fnpack, "KNOWN_DIGESTS", {"1.4.0": hashlib.sha256(binary).hexdigest()}), patch.object(fnpack.subprocess, "check_output", return_value="Version 1.4.0\n"):
                 fnpack.resolve(directory)
             self.assertEqual((directory / "fnpack").read_bytes(), binary)
             self.assertEqual(json.loads((directory / "fnpack.json").read_text()), {
                 "version": "1.4.0", "url": url, "sha256": hashlib.sha256(binary).hexdigest(),
             })
+
+    def test_existing_tool_digest_is_checked_before_execution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / 'fnpack'
+            tool.write_bytes(b'unknown tool')
+            with patch.object(fnpack.subprocess, 'check_output') as execute:
+                with self.assertRaisesRegex(ValueError, 'fnpack 1.3.4'):
+                    fnpack.verify_existing(tool)
+                execute.assert_not_called()
 
     def test_missing_link(self):
         with self.assertRaisesRegex(ValueError, "缺少"):
@@ -47,7 +67,7 @@ class FnpackTests(unittest.TestCase):
             directory = Path(tmp)
             expected = directory / "previous.json"
             for version, digest in [("1.3.3", "any"), ("1.4.0", "changed")]:
-                with self.subTest(version=version), patch.object(fnpack, "build_opener") as opener:
+                with self.subTest(version=version), patch.object(fnpack, "build_opener") as opener, patch.object(fnpack, "KNOWN_DIGESTS", {"1.4.0": hashlib.sha256(b"different bytes").hexdigest()}):
                     expected.write_text(json.dumps({"version": version, "url": linux_url(version), "sha256": digest}))
                     opener.return_value.open.side_effect = [
                         io.BytesIO(f'<a href="{linux_url("1.4.0")}"></a>'.encode()),

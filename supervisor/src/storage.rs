@@ -46,6 +46,8 @@ pub struct Saved {
     pub project: Option<Project>,
     #[serde(default)]
     pub projects: Vec<Project>,
+    #[serde(default)]
+    pub web_access: crate::web_access::Settings,
 }
 
 pub struct Store {
@@ -90,7 +92,7 @@ impl Store {
         // After rename the new file is authoritative even if the filesystem reports
         // an error flushing the directory. The caller still updates in-memory state.
         if directory.sync_all().is_err() {
-            eprintln!("kimicode-supervisor: could not flush state directory");
+            eprintln!("kimicode-fnos-supervisor: could not flush state directory");
         }
         Ok(())
     }
@@ -318,7 +320,7 @@ async fn fnos_authorized(path: &Path) -> Result<bool, ()> {
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CONNECTION, "close")
         .body(Body::from(
-            r#"{"req":"trim.file.getSharedAccessibleFolders","appName":"kimicode","data":{}}"#,
+            r#"{"req":"trim.file.getSharedAccessibleFolders","appName":"kimicode-fnos","data":{}}"#,
         ))
         .map_err(|_| ())?;
     let response = sender.send_request(request).await.map_err(|_| ())?;

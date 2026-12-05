@@ -17,6 +17,7 @@ pub enum Listen {
 #[derive(Clone)]
 pub struct Config {
     pub listen: Listen,
+    pub web_listen: Option<SocketAddr>,
     pub data: PathBuf,
     pub kimi_home: PathBuf,
     pub binary: Option<PathBuf>,
@@ -56,7 +57,7 @@ impl Config {
             "TRIM_PKGVAR",
             "TRIM_APPVAR",
         ])?
-        .unwrap_or_else(|| "/var/apps/kimicode/var".into());
+        .unwrap_or_else(|| "/var/apps/kimicode-fnos/var".into());
         let data = crate::storage::private_dir(&data)?;
         let kimi_home = env_path(&["KIMI_CODE_HOME"])?.unwrap_or_else(|| data.join("kimi"));
         let kimi_home = crate::storage::private_dir(&kimi_home)?;
@@ -87,8 +88,25 @@ impl Config {
                 parse_origin(&value).ok_or_else(|| invalid("invalid KIMICODE_PUBLIC_ORIGIN"))
             })
             .transpose()?;
+        let web_listen = if matches!(&listen, Listen::Development(_)) {
+            env::var("KIMICODE_WEB_LISTEN")
+                .ok()
+                .map(|value| {
+                    let address: SocketAddr = value
+                        .parse()
+                        .map_err(|_| invalid("invalid KIMICODE_WEB_LISTEN"))?;
+                    if !address.ip().is_loopback() {
+                        return Err(invalid("development web proxy must bind to loopback"));
+                    }
+                    Ok(address)
+                })
+                .transpose()?
+        } else {
+            Some("0.0.0.0:5494".parse().expect("default web proxy address"))
+        };
         Ok(Self {
             listen,
+            web_listen,
             data,
             kimi_home,
             binary,

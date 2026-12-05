@@ -3,9 +3,23 @@ import { computed, onMounted, ref } from 'vue'
 import KimiIcon from './KimiIcon.vue'
 
 const PAGE_SIZE = 10
+const catalogAction = `${import.meta.env.BASE_URL}api/engines/catalog`
 const props = defineProps<{ stopped: boolean; autostart?: boolean }>()
 const emit = defineEmits<{ changed: [] }>()
-interface Release { id: string; version: string; source?: string; installed?: boolean }
+interface Release { id: string; version: string; source?: string; runtime?: string; download_source?: string; installed?: boolean }
+const runtime = ref<'node' | 'native'>('node')
+const npmSource = ref<'npmjs' | 'npmmirror'>('npmjs')
+const downloadSource = computed(() => runtime.value === 'native' ? 'official' : npmSource.value)
+const sourceNames: Record<string, string> = { npmjs: 'npm 官方仓库', npmmirror: 'npmmirror 国内镜像', official: 'Kimi 官方制品' }
+function installLabel(row: Release) {
+  const method = row.runtime === 'node' ? 'npm / Node.js' : row.runtime === 'native' ? '原生二进制' : '旧版安装'
+  return `${method} · ${sourceNames[row.download_source || ''] || '未记录下载源'}`
+}
+function changeRuntime() {
+  available.value = []
+  notice.value = '安装方式已更改，请点击“检查官方更新”获取对应版本。'
+  error.value = ''
+}
 interface Row extends Release { installed: boolean }
 const items = ref<Release[]>([]), available = ref<Release[]>([])
 const current = ref(''), bundled = ref(''), total = ref(0), page = ref(0)
@@ -66,7 +80,7 @@ function reload() { void run('正在加载引擎列表…', async () => {}) }
 function check() {
   void run('正在获取官方版本目录…', async () => {
     try {
-      const data = await call('/catalog?offset=0&limit=10')
+      const data = await call(`/catalog?offset=0&limit=10&runtime=${runtime.value}`)
       available.value = data.items
     } catch {
       throw new Error('暂时无法获取官方版本目录，请检查网络后重试。')
@@ -76,7 +90,7 @@ function check() {
 }
 function download(id: string) {
   void run(`正在下载并校验版本 ${id}…`, async () => {
-    await call('/download', JSON.stringify({id}))
+    await call('/download', JSON.stringify({id, download_source: downloadSource.value}))
     available.value = available.value.filter(item => item.id !== id)
     emit('changed')
     notice.value = '版本已下载并校验完成，可随时切换使用。'
@@ -109,11 +123,31 @@ onMounted(() => {
       </h2>
       <div class="card-title-actions">
         <button class="btn-outline btn-xs" type="button" :disabled="busy" @click="reload">刷新</button>
-        <button class="btn-primary btn-xs" type="button" :disabled="busy" @click="check">检查官方更新</button>
       </div>
     </div>
     <div class="card-body">
-      <p class="card-note">从官方源在线获取引擎版本，本地校验通过后即可切换使用；无需启动服务即可完成安装、切换与后续配置。</p>
+      <p class="card-note">选择安装方式和下载源，在线获取官方稳定版本；本地校验通过后即可切换，无需先启动服务。</p>
+      <form class="engine-install-options" :action="catalogAction" method="get" aria-label="引擎安装选项" @submit.prevent="check">
+        <div class="field">
+          <label class="field-label" for="engine-runtime">安装方式</label>
+          <select id="engine-runtime" v-model="runtime" name="runtime" :disabled="busy" aria-describedby="engine-install-help" @change="changeRuntime">
+            <option value="node">npm 包 / Node.js（推荐）</option>
+            <option value="native">原生二进制</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="engine-download-source">下载源</label>
+          <select v-if="runtime === 'node'" id="engine-download-source" v-model="npmSource" name="download_source" :disabled="busy" aria-describedby="engine-install-help">
+            <option value="npmjs">npm 官方仓库</option>
+            <option value="npmmirror">npmmirror 国内镜像</option>
+          </select>
+          <select v-else id="engine-download-source" name="download_source" disabled aria-describedby="engine-install-help">
+            <option value="official">Kimi 官方制品</option>
+          </select>
+        </div>
+        <button class="btn-outline btn-sm" type="submit" :disabled="busy">检查官方更新</button>
+      </form>
+      <p id="engine-install-help" class="card-note" role="status">{{ runtime === 'node' ? '需要 Node.js 24.16+，支持已适配的 Worktree。国内镜像只提供包下载，校验摘要仍从 npm 官方仓库获取；切换下载源不会更改已安装的引擎。' : '从 Kimi 官方下载并核对制品清单及校验和，无需 Node.js。此安装方式暂不支持 Worktree；同版本可与 npm 方式分别安装。' }}</p>
       <template v-if="!loaded && !error">
         <div v-if="busy" class="busy-state">
           <span class="progress-track" aria-hidden="true"><span class="progress-bar"></span></span>
@@ -146,7 +180,8 @@ onMounted(() => {
                   <span v-if="row.id === current" class="ver-tag-pill stable">使用中</span>
                   <span v-else class="ver-tag-pill history">已安装</span>
                 </span>
-                <span v-else-if="row.source === 'official'" class="release-meta">官方 · 下载后本地校验</span>
+                <span v-if="row.installed" class="release-meta">{{ installLabel(row) }}</span>
+                <span v-else-if="row.source === 'official'" class="release-meta">{{ row.runtime === 'native' ? '原生二进制' : 'npm / Node.js' }} · {{ sourceNames[downloadSource] }} · 下载后本地校验</span>
               </div>
               <button v-if="!row.installed" class="btn-outline btn-sm" type="button" :disabled="busy" @click="download(row.id)">下载 {{ row.id }}</button>
               <button v-else-if="row.id !== current" class="btn-outline btn-sm" type="button" :disabled="busy || !stopped" @click="choose(row.id)">切换到此版本</button>
@@ -176,3 +211,13 @@ onMounted(() => {
     </div>
   </section>
 </template>
+
+<style scoped>
+.engine-install-options { display: grid; gap: 1rem; margin-block: 1rem; }
+.engine-install-options .field { min-width: 0; width: 100%; }
+.engine-install-options select { min-width: 0; width: 100%; min-height: 48px; font-size: 1rem; }
+.engine-install-options button { justify-self: start; min-height: 48px; }
+@media (min-width: 720px) {
+  .engine-install-options { grid-template-columns: 1fr 1fr auto; align-items: end; }
+}
+</style>

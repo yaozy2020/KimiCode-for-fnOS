@@ -24,10 +24,11 @@ use crate::{
     process::{self, Group, Upstream},
     proxy, static_files,
     storage::{self, Account, Project, Saved, Store},
+    web_access,
 };
 
-const MOUNT: &str = "/app/kimicode";
-const WORKSPACE: &str = "/app/kimicode/web/";
+const MOUNT: &str = "/app/kimicode-fnos";
+const WORKSPACE: &str = "/app/kimicode-fnos/web/";
 const WORKSPACE_UNAVAILABLE: &str =
     "项目工具系统隔离与 Kimi Web 子路径适配尚未通过 fnOS 真机验收，生产工作台暂未开放";
 const ENGINE_UNAVAILABLE: &str = "尚未安装 Kimi 引擎，请检查官方更新并安装可用版本";
@@ -37,6 +38,7 @@ pub struct App(Arc<Shared>);
 
 pub struct Shared {
     pub config: Config,
+    pub web_access: web_access::Access,
     store: Store,
     bundled: Option<Release>,
     install: Mutex<()>,
@@ -121,6 +123,7 @@ impl App {
             source: Source::Release,
             runtime: None,
             adaptation: None,
+            download_source: None,
         });
         let selected = saved
             .engine
@@ -140,6 +143,7 @@ impl App {
             saved.engine = Some(engine.release.id.clone());
             store.write(&saved)?;
         }
+        let web_access = web_access::Access::new(saved.web_access.clone());
         let mut runtime = Runtime {
             engine,
             saved,
@@ -158,6 +162,7 @@ impl App {
         }));
         Ok(Self(Arc::new(Shared {
             config,
+            web_access,
             store,
             bundled,
             install: Mutex::new(()),
@@ -209,11 +214,12 @@ impl App {
             state.login.take()
         };
         if let Err(error) = self.stop(None).await {
-            eprintln!("kimicode-supervisor: {}", error.message);
+            eprintln!("kimicode-fnos-supervisor: {}", error.message);
         }
         if let Some(login) = login {
             login.stop().await;
         }
+        self.web_access.stop().await;
     }
 
     pub async fn monitor(self) {
@@ -287,9 +293,11 @@ impl App {
         Ok(projects)
     }
 
-    pub async fn upstream(&self, owner: &Account) -> Result<Upstream, ApiError> {
+    pub async fn upstream(&self) -> Result<Upstream, ApiError> {
         let state = self.state.lock().await;
-        require_active(&state, owner)?;
+        if state.shutdown {
+            return Err(unavailable("管理服务正在关闭"));
+        }
         if state.engine.is_none() {
             return Err(unavailable(ENGINE_UNAVAILABLE));
         }
@@ -337,7 +345,7 @@ impl App {
         };
         debug_assert!(running);
         drop(operation);
-        let upstream = self.upstream(caller).await?;
+        let upstream = self.upstream().await?;
         Ok(ProviderTarget::Upstream(Box::new(upstream)))
     }
 
@@ -403,6 +411,10 @@ pub fn router(app: App) -> Router {
         .route("/providers/{*path}", any(proxy::manage))
         .route("/models", any(proxy::manage))
         .route("/auth/device", get(device_status).post(device_start))
+        .route(
+            "/web-access",
+            get(web_access::status).post(change_web_access),
+        )
         .route("/project", post(project).delete(remove_project))
         .route("/service/start", post(start))
         .route("/service/stop", post(stop))
@@ -418,7 +430,7 @@ pub fn router(app: App) -> Router {
     Router::new()
         .nest(MOUNT, site)
         .route(
-            "/app/kimicode/",
+            "/app/kimicode-fnos/",
             get(static_file).layer(middleware::from_fn_with_state(app.clone(), gateway)),
         )
         .with_state(app)
@@ -713,12 +725,24 @@ async fn list_engines(
     })))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogQuery {
+    offset: Option<usize>,
+    limit: Option<usize>,
+    runtime: Option<String>,
+}
+
 async fn engine_catalog(
     State(app): State<App>,
-    Query(page): Query<PageQuery>,
+    Query(page): Query<CatalogQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (offset, limit) = page_params(page.offset.unwrap_or(0), page.limit.unwrap_or(10))?;
-    let value = engines::helper(&app.config, "catalog", None)
+    if !matches!(page.runtime.as_deref(), None | Some("node" | "native")) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "安装方式无效"));
+    }
+    let args: Vec<_> = page.runtime.as_deref().into_iter().collect();
+    let value = engines::helper(&app.config, "catalog", &args)
         .await
         .map_err(|_| unavailable("无法获取版本目录，请检查 NAS 网络后重试"))?;
     let mut entries = value
@@ -753,22 +777,51 @@ struct EngineChoice {
     id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngineDownload {
+    id: String,
+    download_source: Option<String>,
+}
+
+impl EngineDownload {
+    fn args(&self) -> Result<Vec<&str>, ApiError> {
+        let source = self.download_source.as_deref();
+        let valid = engines::valid_id(&self.id)
+            && if self.id.ends_with("-o1-node") {
+                matches!(source, None | Some("npmjs" | "npmmirror"))
+            } else if self.id.ends_with("-o1-native") {
+                matches!(source, None | Some("official"))
+            } else {
+                self.id.ends_with("-o1") && source.is_none()
+            };
+        if !valid {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "版本、安装方式或下载源无效",
+            ));
+        }
+        Ok(std::iter::once(self.id.as_str()).chain(source).collect())
+    }
+}
+
 async fn download_engine(
     State(app): State<App>,
-    Json(choice): Json<EngineChoice>,
+    Json(choice): Json<EngineDownload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let args = choice.args()?;
     let _install = app
         .install
         .try_lock()
         .map_err(|_| unavailable("另一个引擎正在安装"))?;
-    engines::helper(
-        &app.config,
-        "download",
-        Some(std::path::Path::new(&choice.id)),
-    )
-    .await
-    .map(Json)
-    .map_err(|_| unavailable("下载或引擎包验证失败"))
+    engines::helper(&app.config, "download", &args)
+        .await
+        .map(Json)
+        .map_err(|_| {
+            unavailable(
+                "下载或校验失败，请检查网络、所选源及 Node.js 24.16+ 是否可用；当前引擎保持不变",
+            )
+        })
 }
 
 async fn select_engine(
@@ -998,6 +1051,41 @@ async fn remove_project(
     .map_err(|_| unavailable("工作区移除未完成"))?
 }
 
+async fn change_web_access(
+    State(app): State<App>,
+    Extension(caller): Extension<Account>,
+    Json(change): Json<web_access::Change>,
+) -> Result<StatusCode, ApiError> {
+    let _operation = app.operation.lock().await;
+    let mut saved = {
+        let state = app.state.lock().await;
+        require_active(&state, &caller)?;
+        if !matches!(state.service, Service::Stopped | Service::Error(_)) || state.group.is_some() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "请先停止 Kimi 服务，再修改反代端口或访问鉴权",
+            ));
+        }
+        state.saved.clone()
+    };
+    let settings = change.settings(&saved.web_access)?;
+    let listener =
+        app.web_access.prepare(&app, &settings).await.map_err(|_| {
+            ApiError::new(StatusCode::CONFLICT, "反代端口不可用，原设置与监听保持不变")
+        })?;
+    saved.web_access = settings.clone();
+    {
+        let mut state = app.state.lock().await;
+        save(&app, &mut state, saved)?;
+        state.log("内网工作台访问设置已更新");
+    }
+    app.web_access
+        .apply(app.clone(), settings, listener)
+        .await
+        .map_err(|_| unavailable("无法启用内网反代，请刷新状态"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 fn save(app: &App, state: &mut Runtime, saved: Saved) -> Result<(), ApiError> {
     app.store
         .write(&saved)
@@ -1203,7 +1291,7 @@ async fn static_file(State(app): State<App>, request: Request) -> Result<Respons
     let Some(root) = app.config.static_root.as_deref() else {
         return Err(unavailable("管理页面资源未安装"));
     };
-    let relative = if request.uri().path() == "/app/kimicode/" {
+    let relative = if request.uri().path() == "/app/kimicode-fnos/" {
         ""
     } else {
         request.uri().path().trim_start_matches('/')
@@ -1273,6 +1361,48 @@ mod tests {
     use crate::storage::private_dir;
 
     #[test]
+    fn engine_download_options_are_bounded_and_legacy_compatible() {
+        for (id, source) in [
+            ("2.9.0-o1", None),
+            ("2.9.0-o1-node", Some("npmjs")),
+            ("2.9.0-o1-node", Some("npmmirror")),
+            ("2.9.0-o1-native", Some("official")),
+        ] {
+            let choice = EngineDownload {
+                id: id.into(),
+                download_source: source.map(str::to_owned),
+            };
+            assert!(choice.args().is_ok());
+        }
+        for (id, source) in [
+            ("../../escape", None),
+            ("2.9.0-o1", Some("npmmirror")),
+            ("2.9.0-o1-node", Some("https://example.org")),
+            ("2.9.0-o1-native", Some("npmmirror")),
+            ("2.9.0-o1-node", Some("official")),
+            ("2.9.0-r1", None),
+        ] {
+            let choice = EngineDownload {
+                id: id.into(),
+                download_source: source.map(str::to_owned),
+            };
+            assert!(choice.args().is_err());
+        }
+        assert!(
+            serde_json::from_value::<EngineDownload>(
+                json!({"id":"2.9.0-o1-node", "url":"https://example.org"})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<EngineChoice>(
+                json!({"id":"2.9.0-o1-node", "download_source":"npmjs"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn engine_pages_are_limited_to_ten() {
         assert_eq!(page_window(23, 0, 10), 0..10);
         assert_eq!(page_window(23, 10, 10), 10..20);
@@ -1285,7 +1415,7 @@ mod tests {
 
     fn config() -> Config {
         Config {
-            listen: Listen::Gateway(PathBuf::from("/tmp/kimicode-test.sock")),
+            listen: Listen::Gateway(PathBuf::from("/tmp/kimicode-fnos-test.sock")),
             data: PathBuf::new(),
             kimi_home: PathBuf::new(),
             binary: None,
@@ -1295,7 +1425,179 @@ mod tests {
             executor: None,
             public_origin: None,
             package_root: None,
+            web_listen: None,
         }
+    }
+
+    #[tokio::test]
+    async fn web_access_settings_require_gateway_identity_and_never_return_passwords() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        let app = App::new(config).await.unwrap();
+        let router = router(app.clone());
+        let request = |authenticated: bool, body: Option<serde_json::Value>| {
+            let mut request = Request::builder()
+                .method(if body.is_some() {
+                    Method::POST
+                } else {
+                    Method::GET
+                })
+                .uri("/app/kimicode-fnos/api/web-access")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::ORIGIN, "http://127.0.0.1")
+                .header(header::CONTENT_TYPE, "application/json");
+            if authenticated {
+                request = request
+                    .header("x-trim-userid", "1000")
+                    .header("x-trim-username", "admin")
+                    .header("x-trim-isadmin", "true");
+            }
+            request
+                .body(body.map_or_else(axum::body::Body::empty, |body| {
+                    axum::body::Body::from(body.to_string())
+                }))
+                .unwrap()
+        };
+        let response = router.clone().oneshot(request(false, None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = router
+            .clone()
+            .oneshot(request(
+                true,
+                Some(json!({
+                    "port": 5494, "auth_enabled": true, "password": "fnos-test-pass"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let response = router.clone().oneshot(request(true, None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["auth_enabled"], true);
+        assert_eq!(value["password_configured"], true);
+        assert!(!String::from_utf8_lossy(&body).contains("fnos-test-pass"));
+        app.state.lock().await.service = Service::Running;
+        let response = router
+            .clone()
+            .oneshot(request(
+                true,
+                Some(json!({
+                    "port": 5494, "auth_enabled": false
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        app.state.lock().await.service = Service::Stopped;
+        let response = router
+            .clone()
+            .oneshot(request(
+                true,
+                Some(json!({
+                    "port": 5494, "auth_enabled": true, "password": "short"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = router
+            .oneshot(request(
+                true,
+                Some(json!({
+                    "port": 5494, "auth_enabled": false
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn web_proxy_port_conflict_preserves_settings_and_management() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        config.web_listen = Some("127.0.0.1:0".parse().unwrap());
+        let app = App::new(config).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let settings = web_access::Settings {
+            port,
+            ..web_access::Settings::default()
+        };
+        {
+            let mut state = app.state.lock().await;
+            let mut saved = state.saved.clone();
+            saved.web_access = settings.clone();
+            save(&app, &mut state, saved).unwrap_or_else(|_| panic!("save settings"));
+        }
+        app.web_access
+            .apply(app.clone(), settings, Some(listener))
+            .await
+            .unwrap();
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blocked_port = occupied.local_addr().unwrap().port();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/app/kimicode-fnos/api/web-access")
+            .header(header::HOST, "127.0.0.1")
+            .header(header::ORIGIN, "http://127.0.0.1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-trim-userid", "1000")
+            .header("x-trim-username", "admin")
+            .header("x-trim-isadmin", "true")
+            .body(axum::body::Body::from(
+                json!({"port":blocked_port,"auth_enabled":false}).to_string(),
+            ))
+            .unwrap();
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(app.web_access.view().await["listening_port"], port);
+        assert_eq!(app.state.lock().await.saved.web_access.port, port);
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        app.web_access.stop().await;
+        let settings = web_access::Settings {
+            port: blocked_port,
+            ..web_access::Settings::default()
+        };
+        app.state.lock().await.saved.web_access = settings.clone();
+        app.web_access
+            .apply(app.clone(), settings, None)
+            .await
+            .unwrap();
+        app.web_access.start(app.clone()).await;
+        let view = app.web_access.view().await;
+        assert!(view["listening_port"].is_null());
+        assert!(view["error"].is_string());
+        let response = status(
+            State(app.clone()),
+            Extension(Account {
+                uid: "1000".into(),
+                username: "admin".into(),
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("management remains available"));
+        assert_eq!(response.status(), StatusCode::OK);
+        app.shutdown().await;
     }
 
     #[tokio::test]
@@ -1327,7 +1629,7 @@ mod tests {
         let router = router(app.clone());
         let request = Request::builder()
             .method(Method::DELETE)
-            .uri("/app/kimicode/api/project")
+            .uri("/app/kimicode-fnos/api/project")
             .header(header::HOST, "127.0.0.1")
             .header(header::ORIGIN, "http://127.0.0.1")
             .header(header::CONTENT_TYPE, "application/json")
@@ -1358,7 +1660,7 @@ mod tests {
         );
         headers.insert(
             header::REFERER,
-            HeaderValue::from_static("https://nas.example.test/app/kimicode/"),
+            HeaderValue::from_static("https://nas.example.test/app/kimicode-fnos/"),
         );
         headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
         headers
@@ -1412,7 +1714,7 @@ mod tests {
             ("missing referer", None, None, None, None),
             (
                 "mismatched referer",
-                Some("https://attacker.example.test/app/kimicode/"),
+                Some("https://attacker.example.test/app/kimicode-fnos/"),
                 None,
                 None,
                 None,
@@ -1420,28 +1722,28 @@ mod tests {
             ("malformed referer", Some("not-a-url"), None, None, None),
             (
                 "forwarded host mismatch",
-                Some("https://nas.example.test/app/kimicode/"),
+                Some("https://nas.example.test/app/kimicode-fnos/"),
                 Some("attacker.example.test"),
                 Some("https"),
                 None,
             ),
             (
                 "forwarded proto missing",
-                Some("https://nas.example.test/app/kimicode/"),
+                Some("https://nas.example.test/app/kimicode-fnos/"),
                 Some("nas.example.test"),
                 None,
                 None,
             ),
             (
                 "forwarded proto mismatch",
-                Some("https://nas.example.test/app/kimicode/"),
+                Some("https://nas.example.test/app/kimicode-fnos/"),
                 Some("nas.example.test"),
                 Some("http"),
                 None,
             ),
             (
                 "cross-site fetch metadata",
-                Some("https://nas.example.test/app/kimicode/"),
+                Some("https://nas.example.test/app/kimicode-fnos/"),
                 None,
                 None,
                 Some("cross-site"),

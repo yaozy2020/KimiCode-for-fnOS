@@ -10,6 +10,7 @@ mod process;
 mod proxy;
 mod static_files;
 mod storage;
+mod web_access;
 
 use std::{io, net::SocketAddr};
 
@@ -29,7 +30,7 @@ async fn main() -> std::process::ExitCode {
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("kimicode-supervisor: {error}");
+            eprintln!("kimicode-fnos-supervisor: {error}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -46,6 +47,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     match &app.config.listen {
         Listen::Gateway(path) => {
             let (listener, _cleanup) = gateway_socket::bind(path)?;
+            app.web_access.start(app.clone()).await;
             let result = axum::serve(RootListener(listener), gateway);
             tokio::select! {
                 result = result => result?,
@@ -56,6 +58,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Listen::Development(address) => {
             let listener = TcpListener::bind(address).await?;
             report_tcp(listener.local_addr()?);
+            app.web_access.start(app.clone()).await;
             let result = axum::serve(listener, gateway);
             tokio::select! {
                 result = result => result?,
@@ -70,7 +73,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn report_tcp(address: SocketAddr) {
-    eprintln!("kimicode-supervisor: development TCP at {address}");
+    eprintln!("kimicode-fnos-supervisor: development TCP at {address}");
 }
 
 // SO_PEERCRED is taken from the accepted Unix stream. No request header can grant

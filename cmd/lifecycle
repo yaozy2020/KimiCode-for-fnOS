@@ -9,15 +9,22 @@ fail() {
 }
 
 resolve_paths() {
-    [[ ${TRIM_APPNAME:-kimicode} == kimicode ]] || fail '应用名称无效。'
+    [[ ${TRIM_APPNAME:-kimicode-fnos} == kimicode-fnos ]] || fail '应用名称无效。'
     [[ ${TRIM_UID:-$EUID} == "$EUID" ]] || fail '须使用 Kimi Code 包账号执行。'
-    local var=${TRIM_PKGVAR:-/var/apps/kimicode/var}
-    local target=${TRIM_APPDEST:-/var/apps/kimicode/target}
+    local var=${TRIM_PKGVAR:-/var/apps/kimicode-fnos/var}
+    local target=${TRIM_APPDEST:-/var/apps/kimicode-fnos/target}
+    if [[ -n ${KIMICODE_TEST_ROOT:-} && -z ${TRIM_UID:-} ]]; then
+        [[ $KIMICODE_TEST_ROOT == /* ]] || fail '测试根目录必须是绝对路径。'
+        var=$KIMICODE_TEST_ROOT/new
+        target=$KIMICODE_TEST_ROOT/target
+    fi
     [[ $var == /* && $target == /* && $target != / ]] || fail '飞牛应用目录无效。'
     var=$(realpath -e -- "$var") || fail '找不到飞牛分配的数据目录。'
     [[ -d $var && $var != / && -O $var ]] || fail '飞牛数据目录的类型或所有者无效。'
-    if [[ -n ${TRIM_UID:-} || $cmd_dir == /var/apps/kimicode/cmd ]]; then
+    if [[ -n ${TRIM_UID:-} || $cmd_dir == /var/apps/kimicode-fnos/cmd ]]; then
         platform_data_root "$var" || fail '应用私有数据路径与飞牛安装位置不符。'
+    elif [[ -n ${KIMICODE_TEST_ROOT:-} ]]; then
+        [[ $var == "$KIMICODE_TEST_ROOT/new" ]] || fail '测试数据目录无效。'
     fi
     data_root=$var
     app_target=$target
@@ -31,7 +38,7 @@ resolve_paths() {
 }
 
 platform_data_root() {
-    [[ $1 =~ ^/vol[1-9][0-9]*/@appdata/kimicode$ ]]
+    [[ $1 =~ ^/vol[1-9][0-9]*/@appdata/kimicode-fnos$ ]]
 }
 
 private_directory() {
@@ -62,11 +69,79 @@ prepare_data() {
     private_directory "$cache/tmp"
 }
 
+shared_root() {
+    local root=${1:-${TRIM_DATA_SHARE_PATHS:-}}
+    [[ $root && $root != *:* ]] || fail '应用文件共享目录无效。'
+    root=$(realpath -e -- "$root") || fail '应用文件共享目录无法访问。'
+    [[ -d $root && ! -L $root ]] || fail '应用文件共享目录类型无效。'
+    if [[ -z ${KIMICODE_TEST_ROOT:-} || -n ${TRIM_UID:-} ]]; then
+        [[ $root =~ ^/vol[1-9][0-9]*/@appshare/kimicode-fnos$ ]] || fail '应用文件共享目录与包名不符。'
+    fi
+    printf '%s' "$root"
+}
+
+prepare_shared_root() {
+    local root
+    root=$(shared_root) || exit 1
+    # fnOS grants access using Windows ACLs. This is a user-visible shared
+    # location, never a private home: don't chmod it or create private data here.
+    [[ -r $root && -w $root && -x $root ]] || fail '包账号无法访问应用文件共享目录，请检查飞牛授权。'
+}
+
+migrate_legacy_data() {
+    local old=/var/apps/kimicode/var old_main=/var/apps/kimicode/cmd/main
+    if [[ -n ${KIMICODE_TEST_ROOT:-} && -z ${TRIM_UID:-} ]]; then
+        old=$KIMICODE_TEST_ROOT/old
+        old_main=$KIMICODE_TEST_ROOT/old-cmd/main
+    else
+        [[ ${TRIM_UID:-$EUID} == "$EUID" ]] || fail '迁移必须使用新包账号。'
+    fi
+    [[ -e $old || -L $old ]] || return 0
+    [[ -d $old ]] || fail '旧版数据目录无效，请检查保留的数据后重试。'
+    # /var/apps/<name>/var is a platform symlink to @appdata. Validate its
+    # canonical destination rather than silently treating it as absent.
+    old=$(realpath -e -- "$old") || fail '无法定位旧版数据目录。'
+    if [[ -z ${KIMICODE_TEST_ROOT:-} ]]; then
+        [[ $old =~ ^/vol[1-9][0-9]*/@appdata/kimicode$ ]] || fail '旧版数据路径不符合飞牛安装规则。'
+    fi
+    if [[ -e $old/.kimicode-fnos-migrated || -L $old/.kimicode-fnos-migrated ]]; then
+        [[ -f $old/.kimicode-fnos-migrated && ! -L $old/.kimicode-fnos-migrated &&
+            -d $private && ! -L $private ]] || fail '旧版迁移记录与新包数据不一致，请检查备份后重试。'
+        local migrated
+        for migrated in private cache snapshots; do
+            [[ ! -e $old/$migrated && ! -L $old/$migrated ]] || fail '旧版迁移后出现新数据，不能自动覆盖。'
+        done
+        return 0
+    fi
+    [[ ! -e $private && ! -L $private ]] || fail '新包已有私有数据，不能覆盖；请先保留新包数据后重试。'
+    if [[ -x $old_main ]]; then
+        TRIM_APPNAME=kimicode TRIM_PKGVAR="$old" TRIM_APPDEST=/var/apps/kimicode/target \
+            "$old_main" stop || fail '请先停止旧版 Kimi Code，再重新安装迁移。'
+    elif [[ -e $old/runtime/supervisor.pid ]]; then
+        fail '旧版服务记录仍存在，请先停止旧版 Kimi Code 后重试。'
+    fi
+    [[ $(stat -c %d -- "$old") == $(stat -c %d -- "$data_root") ]] ||
+        fail '新旧数据不在同一存储空间，请先备份旧包私有数据，再选择保留数据卸载旧包并重新安装。'
+    local name
+    for name in private cache snapshots; do
+        [[ -e $old/$name ]] || continue
+        [[ -d $old/$name && ! -L $old/$name ]] || fail '旧版私有数据不能是符号链接。'
+        reject_mounts "$old/$name"
+        [[ ! -e $data_root/$name && ! -L $data_root/$name ]] || fail '目标私有数据已存在，不能覆盖。'
+    done
+    for name in private cache snapshots; do
+        [[ -e $old/$name ]] || continue
+        mv -T -- "$old/$name" "$data_root/$name" || fail '旧版数据移动失败，请检查新旧数据目录后重试。'
+    done
+    : > "$old/.kimicode-fnos-migrated" || fail '无法记录旧版数据迁移状态。'
+    chmod '=0644' -- "$old/.kimicode-fnos-migrated" || fail '无法记录旧版数据迁移状态。'
+}
+
 check_programs() {
     [[ -d $app_target && -f $app_target/www/index.html && -x $supervisor &&
         -x $cmd_dir/kimi-code-managed && -x $cmd_dir/kimi-code-sandbox && -f $cmd_dir/engine-store.py ]] ||
         fail '安装内容不完整，缺少 supervisor、引擎安装器或管理页面。'
-    if [[ $cmd_dir == /var/apps/kimicode/cmd ]]; then
+    if [[ $cmd_dir == /var/apps/kimicode-fnos/cmd ]]; then
         local path
         for path in "$cmd_dir" "$supervisor" "$cmd_dir/kimi-code-managed" "$cmd_dir/kimi-code-sandbox"; do
             [[ ! -L $path && $(stat -c %u -- "$path") == 0 && ! -w $path ]] ||
@@ -208,7 +283,7 @@ start_supervisor() {
             chmod '=0600' -- "$3" || exit 1
             mv -T -- "$3" "$4" || exit 1
             exec "$5"
-        ' kimicode-session "$boot_id" "$executable" "$temp" "$pid_file" "$supervisor"
+        ' kimicode-fnos-session "$boot_id" "$executable" "$temp" "$pid_file" "$supervisor"
     ) </dev/null >/dev/null 2>&1 &
     local launcher=$!
     for ((attempt=0; attempt<150; attempt++)); do
@@ -290,8 +365,9 @@ lifecycle() {
     IFS= read -r boot_id < /proc/sys/kernel/random/boot_id || fail '无法读取系统启动标识。'
     lock_lifecycle
     case "$1" in
-        install|upgrade-complete) check_programs; prepare_data ;;
-        start) start_supervisor ;;
+        install) check_programs; prepare_shared_root; migrate_legacy_data; prepare_data ;;
+        upgrade-complete) check_programs; prepare_shared_root; prepare_data ;;
+        start) prepare_shared_root; start_supervisor ;;
         stop) stop_supervisor ;;
         status)
             if read_identity && supervisor_alive && socket_ready; then return 0; fi

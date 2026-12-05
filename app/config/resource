@@ -1,3 +1,10 @@
 {
-    "api-scope": ["trim.file.sharedAccess", "trim.file.userAccess"]
+    "api-scope": ["trim.file.sharedAccess", "trim.file.userAccess"],
+    "data-share": {
+        "shares": [
+            {
+                "name": "kimicode-fnos"
+            }
+        ]
+    }
 }

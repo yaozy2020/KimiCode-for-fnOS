@@ -602,7 +602,7 @@ pub async fn spawn_web(
     let mut command = config.command().map_err(|_| ("尚未安装 Kimi 引擎", None))?;
     let mut group = Group::spawn(
         command
-            .args(["web", "--port", "0", "--json"])
+            .args(["web", "--host", "127.0.0.1", "--port", "0", "--json"])
             .env("KIMI_CODE_GLOBAL_SEARCH", "1")
             .current_dir(cwd)
             .stdout(Stdio::piped())

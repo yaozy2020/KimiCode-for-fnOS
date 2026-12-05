@@ -2,8 +2,8 @@
   if (window.__kimiFnosPlugin) return
   window.__kimiFnosPlugin = true
 
-  const BASE = '/app/kimicode/'
-  const STORAGE_KEY = 'kimicode.fnos-file-authorization'
+  const BASE = '/app/kimicode-fnos/'
+  const STORAGE_KEY = 'kimicode-fnos.fnos-file-authorization'
   const selected = readAuthorization()
   let projectPaths = []
   let uploading = false
@@ -97,7 +97,7 @@
     const state = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
     sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ state, time: Date.now() }))
     const url = new URL('/app-auth/pick-user-file', location.origin)
-    url.searchParams.set('appName', 'kimicode')
+    url.searchParams.set('appName', 'kimicode-fnos')
     url.searchParams.set('redirectUri', location.href)
     url.searchParams.set('state', state)
     url.searchParams.set('sidebarGroup', 'myFiles,otherShare,favorites')
@@ -114,7 +114,7 @@
     history.replaceState(history.state, '', url)
     try {
       const pending = raw ? JSON.parse(raw) : null
-      if (!pending || Date.now() - pending.time > 600000 || pending.state !== params.get('state') || params.get('appName') !== 'kimicode') {
+      if (!pending || Date.now() - pending.time > 600000 || pending.state !== params.get('state') || params.get('appName') !== 'kimicode-fnos') {
         throw new Error('无法核对飞牛文件授权，请重新选择。')
       }
       if (params.get('status') !== 'success') throw new Error('飞牛文件选择未完成，请重试。')

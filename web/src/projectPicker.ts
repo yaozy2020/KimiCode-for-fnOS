@@ -1,4 +1,4 @@
-const stateKey = 'kimicode.project-authorization'
+const stateKey = 'kimicode-fnos.project-authorization'
 const base = import.meta.env.BASE_URL
 
 type Method = 'pickSharedFile' | 'authorizeSharedFile'
@@ -8,7 +8,7 @@ export function authorizeProject(path?: string): void {
   const state = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
   const method: Method = path ? 'authorizeSharedFile' : 'pickSharedFile'
   const url = new URL(path ? '/app-auth/authorize-shared-file' : '/app-auth/pick-shared-file', location.origin)
-  url.searchParams.set('appName', 'kimicode')
+  url.searchParams.set('appName', 'kimicode-fnos')
   url.searchParams.set('redirectUri', new URL(`${base}index.html`, location.origin).href)
   url.searchParams.set('state', state)
   url.searchParams.set('sidebarGroup', 'myFiles,otherShare,favorites')
@@ -30,7 +30,7 @@ export function readProjectAuthorization(): { paths: string[]; error: string } |
     sessionStorage.removeItem(stateKey)
     const pending = raw ? JSON.parse(raw) : null
     if (!pending || Date.now() - pending.time > 10 * 60_000 || !pending.state || pending.state !== params.get('state')
-      || pending.method !== method || params.get('appName') !== 'kimicode') {
+      || pending.method !== method || params.get('appName') !== 'kimicode-fnos') {
       throw new Error('无法校验飞牛目录授权结果，请重新选择目录或手动输入路径。')
     }
     if (params.get('status') !== 'success') {

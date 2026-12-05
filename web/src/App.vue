@@ -7,6 +7,7 @@ import {
 import SectionNav from './views/SectionNav.vue'
 import EnginesPanel from './views/EnginesPanel.vue'
 import ProvidersPanel from './views/ProvidersPanel.vue'
+import WebAccessPanel from './views/WebAccessPanel.vue'
 import KimiIcon from './views/KimiIcon.vue'
 import { authorizeProject, readProjectAuthorization } from './projectPicker'
 
@@ -561,6 +562,8 @@ onUnmounted(() => {
             </button>
           </div>
         </section>
+
+        <WebAccessPanel :stopped="!action && !statusError && (status.service === 'stopped' || status.service === 'error')" />
 
         <section class="card" aria-labelledby="deploy-title">
           <div class="card-title">

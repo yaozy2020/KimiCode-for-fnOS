@@ -28,6 +28,14 @@ export interface Status {
   workspace_message: string | null
 }
 
+export interface WebAccess {
+  port: number
+  listening_port: number | null
+  auth_enabled: boolean
+  password_configured: boolean
+  error: string | null
+}
+
 export interface DeviceCode {
   url: string
   userCode: string
@@ -271,6 +279,22 @@ function isProject(value: unknown): value is Project {
 }
 
 const serviceStates: readonly unknown[] = ['stopped', 'starting', 'running', 'stopping', 'error']
+
+export async function getWebAccess(): Promise<WebAccess> {
+  const { body } = await request('/web-access')
+  const value = object(body)
+  if (!Number.isInteger(value.port) || (value.port as number) < 1025 || (value.port as number) > 65535
+    || (value.listening_port !== null && (!Number.isInteger(value.listening_port) || (value.listening_port as number) < 1 || (value.listening_port as number) > 65535))
+    || typeof value.auth_enabled !== 'boolean' || typeof value.password_configured !== 'boolean'
+    || (value.error !== null && typeof value.error !== 'string')) {
+    throw new Error('管理 API 返回了无效的工作台访问设置。')
+  }
+  return value as unknown as WebAccess
+}
+
+export async function saveWebAccess(value: { port: number; auth_enabled: boolean; password?: string }): Promise<void> {
+  await request('/web-access', value)
+}
 
 export async function getStatus(): Promise<Status> {
   const { body, headers } = await request('/status')

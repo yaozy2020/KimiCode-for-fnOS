@@ -1,2 +1,4 @@
 #!/bin/bash
+# fnOS may not have created target/var or the package account yet. Initialize
+# only in install_callback, after the platform has applied files and resources.
 exit 0

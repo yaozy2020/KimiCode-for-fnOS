@@ -28,6 +28,7 @@ else
     python3 -B scripts/test-sandbox.py
 fi
 python3 -B scripts/test-engine-store.py
+python3 -B scripts/test-fpk-audit.py
 
 printf '%s\n' '检查 Rust supervisor'
 (

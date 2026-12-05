@@ -10,7 +10,7 @@ permissions:
   issues: write
 
 concurrency:
-  group: upstream-kimicode
+  group: upstream-kimicode-fnos
   cancel-in-progress: false
 
 jobs:
@@ -36,7 +36,7 @@ jobs:
       - name: Preserve check report
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: kimicode-upstream-${{ github.run_id }}
+          name: kimicode-fnos-upstream-${{ github.run_id }}
           path: upstream.json
           if-no-files-found: error
           retention-days: 30

@@ -83,7 +83,7 @@ sandbox_inside() {
         touch "$root/dev/$device"
         mount --bind "/dev/$device" "$root/dev/$device"
     done
-    mkdir -m 0700 -- "$root/tmp/kimicode-home"
+    mkdir -m 0700 -- "$root/tmp/kimicode-fnos-home"
 
     mkdir -p -- "$root/.oldroot"
     cd "$root"
@@ -98,7 +98,7 @@ sandbox_inside() {
     fi
     exec /usr/bin/env -i \
         PATH="$sandbox_path" \
-        HOME=/tmp/kimicode-home \
+        HOME=/tmp/kimicode-fnos-home \
         TMPDIR=/tmp \
         USER=root \
         LOGNAME=root \
@@ -128,7 +128,7 @@ while [[ ${1:-} == --project ]]; do
     projects+=("$project")
     shift 2
 done
-[[ ${1:-} == -- && $# -ge 2 && ${#projects[@]} -gt 0 ]] || fail '用法：kimicode-sandbox [--shared-tmp 目录] --project 目录 [--project 目录…] -- 程序 [参数…]'
+[[ ${1:-} == -- && $# -ge 2 && ${#projects[@]} -gt 0 ]] || fail '用法：kimicode-fnos-sandbox [--shared-tmp 目录] --project 目录 [--project 目录…] -- 程序 [参数…]'
 shift
 script=$(realpath -e -- "$0")
 program=$(realpath -e -- "$1") || fail '执行程序不可访问'
@@ -139,7 +139,7 @@ for project in "${projects[@]}"; do
 done
 cache=${KIMI_CODE_CACHE_DIR:-/tmp}
 [[ -d $cache && -w $cache ]] || fail '沙箱临时目录不可用'
-root=$(mktemp -d -- "$cache/kimicode-ns.XXXXXXXX") || fail '无法创建沙箱根目录'
+root=$(mktemp -d -- "$cache/kimicode-fnos-ns.XXXXXXXX") || fail '无法创建沙箱根目录'
 chmod 0700 -- "$root"
 trap 'rm -rf -- "$root"' EXIT
 mkdir -p -- "$root/proc"
