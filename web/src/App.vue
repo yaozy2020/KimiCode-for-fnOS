@@ -5,11 +5,13 @@ import {
   type DeviceStatus, type ServiceState, type Status,
 } from './api'
 import SectionNav from './views/SectionNav.vue'
+import SetupGuide from './views/SetupGuide.vue'
 import EnginesPanel from './views/EnginesPanel.vue'
 import ProvidersPanel from './views/ProvidersPanel.vue'
 import WebAccessPanel from './views/WebAccessPanel.vue'
 import KimiIcon from './views/KimiIcon.vue'
 import { authorizeProject, readProjectAuthorization } from './projectPicker'
+import { getSetupStep } from './setup'
 
 type View = 'engines' | 'overview' | 'device' | 'project' | 'providers' | 'logs' | 'waiting' | 'unavailable'
 type Action = 'device' | 'project' | 'remove' | 'start' | 'stop'
@@ -26,9 +28,6 @@ function viewFromHash(hash: string): RequestedView | null {
   return null
 }
 
-const steps = [
-  { id: 'project', label: '新增工作区' },
-] as const
 const titles: Record<View, string> = {
   engines: '服务版本', overview: '服务概览', device: '登录 Kimi', project: '项目授权', providers: '高级配置',
   logs: '管理日志', waiting: '正在加载管理状态', unavailable: '无法获取管理状态',
@@ -73,16 +72,14 @@ let nextStatusCheck = 0
 let nextDeviceCheck = 0
 let timer: number | undefined
 
-const activeStep = computed(() => {
-  if (!status.value || status.value.projects.length > 0) return -1
-  return 0
-})
+const setupStep = computed(() => status.value ? getSetupStep(status.value) : null)
 const view = computed<View>(() => {
   if (!status.value) return statusError.value ? 'unavailable' : 'waiting'
-  const step = activeStep.value
-  if (!status.value.engine_installed && !navigated.value) return 'engines'
-  if (requestedView.value !== 'overview' || navigated.value) return requestedView.value
-  return step === -1 ? requestedView.value : steps[step].id
+  if (!navigated.value) {
+    if (setupStep.value === 0) return 'engines'
+    if (setupStep.value === 1) return 'project'
+  }
+  return requestedView.value
 })
 const service = computed(() => status.value?.service)
 const existingWorkspace = computed(() => !!status.value?.projects.some(project => project.path === confirmedPath.value))
@@ -101,15 +98,21 @@ const expirationLabel = computed(() => {
   const seconds = expiresIn.value ?? 0
   return `${Math.floor(seconds / 60)} 分 ${String(seconds % 60).padStart(2, '0')} 秒`
 })
-const pageTitle = computed(() => titles[view.value])
+const showSetup = computed(() => setupStep.value !== null && (view.value === 'engines' || view.value === 'project' || view.value === 'overview'))
+const pageTitle = computed(() => {
+  if (showSetup.value && view.value === 'engines') return '安装 Kimi Code'
+  if (showSetup.value && view.value === 'project') return '新增工作区'
+  return titles[view.value]
+})
 const serviceState = computed(() => {
   if (statusError.value) return ''
   const state = status.value?.service
   return state === 'running' ? 'running' : state === 'starting' || state === 'stopping' ? 'degraded' : 'stopped'
 })
 
+watch(pageTitle, title => { document.title = `${title} · Kimi Code` }, { immediate: true })
+
 watch(view, async (next, previous) => {
-  document.title = `${titles[next]} · Kimi Code`
   notice.value = ''
   actionError.value = ''
   if (next === 'device') void refreshDevice()
@@ -274,6 +277,19 @@ function openEngines(intent: EngineIntent = 'manage'): void {
   requestedView.value = 'engines'
 }
 
+function continueSetup(target: 'engines' | 'project' | 'overview'): void {
+  if (target === 'engines') {
+    openEngines('check')
+    return
+  }
+  if (target === 'project') {
+    editProject()
+    return
+  }
+  navigated.value = true
+  requestedView.value = 'overview'
+}
+
 function navigateSection(id: NavSection): void {
   if (id === 'authorization') {
     editProject()
@@ -414,7 +430,7 @@ onUnmounted(() => {
         <div>
           <div class="page-brand"><span class="page-brand-icon" aria-hidden="true"><KimiIcon :size="30" /></span>Kimi Code</div>
           <h1 ref="heading" tabindex="-1">{{ pageTitle }}</h1>
-          <p v-if="view === 'engines'">从官方源在线获取引擎版本，本地校验通过后即可切换使用。</p>
+          <p v-if="view === 'engines'">在线下载官方版本，校验通过后可选择启用。</p>
           <p v-else-if="view === 'device'">使用 Kimi 账号登录并授权此 NAS 设备。</p>
           <p v-else-if="view === 'project'">仅已授权的目录可供 Kimi 读取和修改项目文件。</p>
           <p v-else-if="view === 'providers'">管理自定义模型供应商、思考档位与工具能力。</p>
@@ -434,6 +450,14 @@ onUnmounted(() => {
       </div>
       <div class="notice notice-info" role="status" aria-live="polite" :class="{ 'sr-only': !notice }">{{ notice }}</div>
 
+      <SetupGuide
+        v-if="showSetup && status && setupStep !== null"
+        :step="setupStep"
+        :active-view="view === 'engines' || view === 'project' ? view : 'overview'"
+        :service-running="status.service === 'running'"
+        :workspace-available="status.workspace_available"
+        @continue="continueSetup"
+      />
       <EnginesPanel v-if="view === 'engines'" :stopped="service === 'stopped' || service === 'error'" :autostart="engineIntent === 'check'" @changed="refreshStatus" />
       <ProvidersPanel v-else-if="view === 'providers' && status" :engine-installed="status.engine_installed" :engine-selected="Boolean(status.kimi_version)" />
 
@@ -524,7 +548,7 @@ onUnmounted(() => {
           </div>
           <div class="card-actions">
             <button class="btn-primary btn-sm" type="submit" :disabled="!!action || !!statusError || serviceChanging">核对并新增工作区</button>
-            <button v-if="activeStep < 0" class="btn-outline btn-sm" type="button" @click="requestedView = 'overview'">取消</button>
+            <button v-if="status?.projects.length" class="btn-outline btn-sm" type="button" @click="navigateSection('overview')">取消</button>
           </div>
           <p v-if="serviceChanging" class="card-note" role="status">服务当前处于{{ serviceLabels[service!] }}状态，请等待完成后再保存。</p>
         </form>
@@ -563,8 +587,6 @@ onUnmounted(() => {
           </div>
         </section>
 
-        <WebAccessPanel :stopped="!action && !statusError && (status.service === 'stopped' || status.service === 'error')" />
-
         <section class="card" aria-labelledby="deploy-title">
           <div class="card-title">
             <h2 class="card-title-left" id="deploy-title">
@@ -580,13 +602,15 @@ onUnmounted(() => {
             </div>
             <div v-if="!status.engine_installed" class="notice notice-info">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9Z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg>
-              <span>支持在线获取官方引擎，本地校验完整性后即可启用。</span>
+              <span>尚未启用 Kimi Code。请在服务版本页下载并启用所需版本。</span>
             </div>
           </div>
           <div class="card-actions">
             <button type="button" class="btn-primary btn-sm" :disabled="!!action || !!statusError" @click="openEngines('check')">检查官方更新</button>
           </div>
         </section>
+
+        <WebAccessPanel :stopped="!action && !statusError && (status.service === 'stopped' || status.service === 'error')" />
 
         <section class="card" aria-labelledby="instance-title">
           <div class="card-title">

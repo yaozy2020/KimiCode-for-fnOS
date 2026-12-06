@@ -76,7 +76,7 @@ async function run(stageText: string, fn: () => Promise<void>, refreshAfter = tr
   }
 }
 
-function reload() { void run('正在加载引擎列表…', async () => {}) }
+function reload() { void run('正在加载版本列表…', async () => {}) }
 function check() {
   void run('正在获取官方版本目录…', async () => {
     try {
@@ -93,7 +93,7 @@ function download(id: string) {
     await call('/download', JSON.stringify({id, download_source: downloadSource.value}))
     available.value = available.value.filter(item => item.id !== id)
     emit('changed')
-    notice.value = '版本已下载并校验完成，可随时切换使用。'
+    notice.value = current.value ? '版本已下载并校验完成，可在停止服务后切换。' : '版本已下载并校验完成，请点击「启用此版本」继续。'
   })
 }
 function choose(id: string) {
@@ -101,7 +101,7 @@ function choose(id: string) {
   void run('正在预检兼容性并切换版本…', async () => {
     await call('/select', JSON.stringify({id}))
     emit('changed')
-    notice.value = '已切换，启动服务后即可打开工作台。'
+    notice.value = '版本已启用。完成项目授权并启动服务后，即可打开工作台。'
   })
 }
 function goPage(target: number) {
@@ -119,7 +119,7 @@ onMounted(() => {
     <div class="card-title">
       <h2 class="card-title-left" id="engine-panel-title">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09zM12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/></svg>
-        引擎版本
+        服务版本
       </h2>
       <div class="card-title-actions">
         <button class="btn-outline btn-xs" type="button" :disabled="busy" @click="reload">刷新</button>
@@ -127,7 +127,7 @@ onMounted(() => {
     </div>
     <div class="card-body">
       <p class="card-note">选择安装方式和下载源，在线获取官方稳定版本；本地校验通过后即可切换，无需先启动服务。</p>
-      <form class="engine-install-options" :action="catalogAction" method="get" aria-label="引擎安装选项" @submit.prevent="check">
+      <form class="engine-install-options" :action="catalogAction" method="get" aria-label="版本安装选项" @submit.prevent="check">
         <div class="field">
           <label class="field-label" for="engine-runtime">安装方式</label>
           <select id="engine-runtime" v-model="runtime" name="runtime" :disabled="busy" aria-describedby="engine-install-help" @change="changeRuntime">
@@ -145,15 +145,15 @@ onMounted(() => {
             <option value="official">Kimi 官方制品</option>
           </select>
         </div>
-        <button class="btn-outline btn-sm" type="submit" :disabled="busy">检查官方更新</button>
+        <button class="btn-primary btn-sm" type="submit" :disabled="busy">检查官方更新</button>
       </form>
-      <p id="engine-install-help" class="card-note" role="status">{{ runtime === 'node' ? '需要 Node.js 24.16+，支持已适配的 Worktree。国内镜像只提供包下载，校验摘要仍从 npm 官方仓库获取；切换下载源不会更改已安装的引擎。' : '从 Kimi 官方下载并核对制品清单及校验和，无需 Node.js。此安装方式暂不支持 Worktree；同版本可与 npm 方式分别安装。' }}</p>
+      <p id="engine-install-help" class="card-note" role="status">{{ runtime === 'node' ? '需要 Node.js 24.16+，支持已适配的 Worktree。国内镜像只提供包下载，校验摘要仍从 npm 官方仓库获取；切换下载源不会更改已安装的版本。' : '从 Kimi 官方下载并核对制品清单及校验和，无需 Node.js。此安装方式暂不支持 Worktree；同版本可与 npm 方式分别安装。' }}</p>
       <template v-if="!loaded && !error">
         <div v-if="busy" class="busy-state">
           <span class="progress-track" aria-hidden="true"><span class="progress-bar"></span></span>
           <p class="card-note" role="status">{{ stage }}</p>
         </div>
-        <p v-else class="card-note" role="status">正在加载引擎列表…</p>
+        <p v-else class="card-note" role="status">正在加载版本列表…</p>
       </template>
       <template v-else-if="!loaded">
         <div class="notice notice-danger" role="alert">
@@ -165,9 +165,8 @@ onMounted(() => {
       <template v-else>
         <div v-if="!rows.length" class="empty">
           <KimiIcon :size="34" />
-          <p class="empty-title">尚未安装引擎</p>
-          <p class="card-note">点击“检查官方更新”即可在此内嵌查看并选择官方版本。</p>
-          <div class="actions"><button class="btn-primary btn-sm" type="button" :disabled="busy" @click="check">检查官方更新</button></div>
+          <p class="empty-title">尚未下载版本</p>
+          <p class="card-note">使用上方“检查官方更新”，在此查看并选择官方稳定版本。</p>
         </div>
         <template v-else>
           <p v-if="current && !currentOnPage" class="card-note">当前正在使用 {{ current }}（位于其他分页）。</p>
@@ -184,7 +183,7 @@ onMounted(() => {
                 <span v-else-if="row.source === 'official'" class="release-meta">{{ row.runtime === 'native' ? '原生二进制' : 'npm / Node.js' }} · {{ sourceNames[downloadSource] }} · 下载后本地校验</span>
               </div>
               <button v-if="!row.installed" class="btn-outline btn-sm" type="button" :disabled="busy" @click="download(row.id)">下载 {{ row.id }}</button>
-              <button v-else-if="row.id !== current" class="btn-outline btn-sm" type="button" :disabled="busy || !stopped" @click="choose(row.id)">切换到此版本</button>
+              <button v-else-if="row.id !== current" class="btn-outline btn-sm" type="button" :disabled="busy || !stopped" @click="choose(row.id)">{{ current ? '切换到此版本' : '启用此版本' }}</button>
             </li>
           </ul>
           <nav v-if="totalRows > PAGE_SIZE" class="engine-pagination" aria-label="版本分页">

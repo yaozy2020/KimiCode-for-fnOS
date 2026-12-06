@@ -202,6 +202,17 @@ def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
         page.get_by_text(item.name,exact=True).first.wait_for(state='visible',timeout=15000)
     nas_button=page.get_by_role('button',name='从 NAS 选择',exact=True)
     assert nas_button.is_visible(),'NAS upload entry must be visible'
+    assert nas_button.locator('svg[aria-hidden="true"]').count()==1, 'NAS action uses a decorative folder icon'
+    page.mouse.move(0, 0)
+    assert nas_button.evaluate('el => getComputedStyle(el).backgroundColor')=='rgba(0, 0, 0, 0)', 'NAS action should use the same quiet resting treatment as the composer tools'
+    original_viewport=page.viewport_size
+    if original_viewport and original_viewport['width']>720:
+        for width in (320,390):
+            page.set_viewport_size({'width':width,'height':844})
+            nas_button.wait_for(state='visible')
+            assert not nas_button.locator('.fnos-nas-button-label').is_visible()
+            assert nas_button.evaluate('el => { const b=el.getBoundingClientRect(), t=el.closest(".toolbar-left").getBoundingClientRect(); return b.left>=t.left-1 && b.right<=t.right+1 && b.right<=innerWidth+1; }'), 'NAS action must fit within the narrow composer toolbar'
+        page.set_viewport_size(original_viewport)
     page.evaluate('''() => {
       window.__fnosStableButton = document.querySelector('.fnos-nas-button')
       const unrelated = document.createElement('div')
@@ -245,7 +256,7 @@ def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
         page.goto(proxy.origin()+'/app/kimicode-fnos/web/?'+query)
     attachment=page.locator('.attachment-pill[data-attachment-name="sentinel"]')
     attachment.wait_for(state='visible',timeout=40000)
-    assert page.get_by_text('已将 sentinel 添加到当前消息。',exact=True).is_visible()
+    assert page.locator('.fnos-notice').get_by_text('已将 sentinel 添加到当前消息。',exact=True).is_visible()
     page.wait_for_timeout(2500)
     assert attachment.is_visible(),'NAS attachment must survive initial session restoration'
     assert callback_upload.value.status==200
@@ -1127,7 +1138,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                 page.get_by_text('第 2 / 3 页 · 共 24 个版本',exact=True).wait_for()
                 row=page.locator('.engine-row').filter(has_text='0.0.12-o1')
                 row.get_by_role('button',name='切换到此版本',exact=True).click()
-                page.get_by_text('已切换，启动服务后即可打开工作台。',exact=True).wait_for()
+                page.get_by_role('status').filter(has_text='版本已启用。').wait_for()
                 assert selected==['0.0.12-o1'],selected
                 browser.close()
             print('Engine pagination passed 24 entries over three real API pages; the page-two switch targeted 0.0.12-o1.',flush=True)
@@ -1214,7 +1225,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             overflow=page.evaluate('() => ({inner:window.innerWidth,doc:document.documentElement.scrollWidth,body:document.body.scrollWidth})')
             width=page.viewport_size['width']+1
             assert overflow['doc']<=width and overflow['body']<=width,(label,scheme,'horizontal overflow',overflow)
-            marks=page.evaluate('''() => Array.from(document.querySelectorAll('nav a')).map(a => [a.textContent.trim(),a.getAttribute('aria-current')||''])''')
+            marks=page.evaluate('''() => Array.from(document.querySelectorAll('nav a')).map(a => [a.getAttribute('aria-label'),a.getAttribute('aria-current')||''])''')
             assert [mark for mark in marks if mark[1]]==[['服务版本','page']],(label,scheme,'exactly the service-version entry must be marked current',marks)
             # A native dialog renders in the top layer above the navigation, so
             # its content is validated against its own scroll region instead of
@@ -1241,7 +1252,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                     context=browser.new_context(extra_http_headers=HEADERS,viewport=viewport,color_scheme=scheme,device_scale_factor=2 if label=='mobile' else 1,is_mobile=label=='mobile',has_touch=label=='mobile')
                     page=context.new_page()
                     page.goto(origin+'/app/kimicode-fnos/')
-                    page.get_by_text('尚未安装引擎',exact=True).wait_for()
+                    page.get_by_text('尚未下载版本',exact=True).wait_for()
                     # Surfaces key off html[data-theme]; mirror the emulated scheme onto the attribute so both mechanisms agree.
                     page.evaluate('scheme => { document.documentElement.dataset.theme = scheme }',scheme)
                     panel_checks(page,label,scheme)
@@ -1272,13 +1283,18 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             assert response.status==200,(response.status,response.text())
             installed_meta=response.json()
             assert installed_meta['id']==entry['id'] and installed_meta['runtime']=='node' and installed_meta['download_source']==download_source,installed_meta
-            page.get_by_text('版本已下载并校验完成，可随时切换使用。',exact=True).wait_for()
+            page.get_by_text('版本已下载并校验完成，请点击「启用此版本」继续。',exact=True).wait_for()
             page.get_by_text('npm / Node.js · '+('npmmirror 国内镜像' if download_source=='npmmirror' else 'npm 官方仓库'),exact=True).wait_for()
             page.screenshot(path=str(shots/'engine-install-source-desktop.png'),full_page=True)
             page.set_viewport_size({'width':390,'height':844})
             overflow=page.evaluate('() => document.documentElement.scrollWidth > innerWidth')
             assert not overflow,'installed source controls overflow on mobile'
             page.screenshot(path=str(shots/'engine-install-source-mobile.png'),full_page=True)
+            assert page.locator('.setup-steps [aria-current="step"]').get_by_text('安装服务版本', exact=True).is_visible()
+            assert request('/api/status')['engine_installed'] is False, 'download must not activate a version'
+            page.get_by_role('button',name='启用此版本',exact=True).click()
+            page.get_by_role('heading',name='新增工作区',exact=True).wait_for(timeout=60000)
+            assert page.locator('.setup-steps [aria-current="step"]').get_by_text('新增工作区', exact=True).is_visible()
             page.context.close()
             for size in ('desktop','mobile'):
                 light=(shots/f'panel-0.5.0-light-{size}.png').read_bytes()
@@ -1288,7 +1304,6 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
         print(f'Official stable {entry["id"]} is listed as official; content is verified locally after download.',flush=True)
         assert installed_meta['id']==entry['id'],installed_meta
         assert {entry['id']}<={item['id'] for item in request('/api/engines')['items']}
-        request('/api/engines/select',{'id':entry['id']},expected=204)
         assert request('/api/status')['kimi_version']==entry['version']
         assert request('/api/engines/catalog?runtime=node')['items'][0]['installed'] is True
         request('/api/project',{'path':str(project)},expected=204)

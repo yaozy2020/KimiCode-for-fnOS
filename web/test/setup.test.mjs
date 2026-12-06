@@ -1,0 +1,41 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { getSetupStep } from '../src/setup.ts'
+
+const project = { path: '/vol1/project', authorized: true, writable: true }
+
+function state(overrides = {}) {
+  return {
+    engine_installed: true,
+    projects: [project],
+    service: 'running',
+    workspace_available: true,
+    ...overrides,
+  }
+}
+
+test('未启用版本时停留在安装步骤', () => {
+  assert.equal(getSetupStep(state({ engine_installed: false, projects: [] })), 0)
+})
+
+test('启用版本且没有工作区时进入授权步骤', () => {
+  assert.equal(getSetupStep(state({ projects: [] })), 1)
+})
+
+test('授权失效或目录不可写时返回授权步骤', () => {
+  assert.equal(getSetupStep(state({ projects: [{ ...project, authorized: false }] })), 1)
+  assert.equal(getSetupStep(state({ projects: [{ ...project, writable: false }] })), 1)
+})
+
+test('工作区就绪但服务未运行时进入启动步骤', () => {
+  assert.equal(getSetupStep(state({ service: 'stopped' })), 2)
+  assert.equal(getSetupStep(state({ service: 'starting' })), 2)
+})
+
+test('工作台不可用时不宣称设置完成', () => {
+  assert.equal(getSetupStep(state({ workspace_available: false })), 2)
+})
+
+test('版本、工作区和服务均就绪后结束引导', () => {
+  assert.equal(getSetupStep(state()), null)
+})

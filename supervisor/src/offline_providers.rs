@@ -1530,7 +1530,12 @@ extra_model = "keep-model"
         ] {
             let (status, payload, _) = send_json(&router_no_engine, method, uri, body).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert!(payload["error"].as_str().unwrap().contains("引擎"));
+            assert!(
+                payload["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("尚未启用 Kimi Code")
+            );
         }
 
         drop(router_no_engine);

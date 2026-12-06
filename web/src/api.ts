@@ -158,8 +158,8 @@ function classifyDiscoverPayload(status: number, data: unknown): DiscoverErrorIn
   if (status === 404 || status === 405) {
     return info('not_found', DISCOVER_CATEGORY_LABELS.not_found, '未找到可用的模型发现接口，请检查 Base URL 或确认管理服务已更新；您仍可在下方手动填写模型。')
   }
-  if (status === 503 && /引擎/.test(hint)) {
-    return info('upstream', '引擎尚未就绪', 'Kimi 引擎尚未安装或未选择版本，请先在“服务版本”安装后再试；或先在下方手动填写模型。')
+  if (status === 503 && /引擎|尚未启用 kimi code/.test(hint)) {
+    return info('upstream', '服务版本未就绪', '请先在“服务版本”安装并启用 Kimi Code，再试一次；或先在下方手动填写模型。')
   }
   if (status === 503 && /未运行|工作区|停止/.test(hint)) {
     return info('upstream', '服务尚未就绪', '管理接口或工作区尚未就绪，请稍后重试；或先在下方手动填写模型。')

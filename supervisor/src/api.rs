@@ -31,7 +31,7 @@ const MOUNT: &str = "/app/kimicode-fnos";
 const WORKSPACE: &str = "/app/kimicode-fnos/web/";
 const WORKSPACE_UNAVAILABLE: &str =
     "项目工具系统隔离与 Kimi Web 子路径适配尚未通过 fnOS 真机验收，生产工作台暂未开放";
-const ENGINE_UNAVAILABLE: &str = "尚未安装 Kimi 引擎，请检查官方更新并安装可用版本";
+const ENGINE_UNAVAILABLE: &str = "尚未启用 Kimi Code，请在服务版本页下载并启用可用版本";
 
 #[derive(Clone)]
 pub struct App(Arc<Shared>);
@@ -133,7 +133,7 @@ impl App {
             .as_deref()
             .and_then(|id| engines::resolve(&config, bundled.as_ref(), id).ok());
         let service = if selected.is_some() && engine.is_none() {
-            Service::Error("上次使用的引擎不可用，请重新选择")
+            Service::Error("上次使用的版本不可用，请重新选择")
         } else {
             Service::Stopped
         };
@@ -158,7 +158,7 @@ impl App {
         runtime.log(service.error().unwrap_or(if runtime.engine.is_some() {
             "管理服务已启动"
         } else {
-            "未安装 Kimi 引擎，可检查官方更新在线安装"
+            "尚未启用 Kimi Code，可在服务版本页安装"
         }));
         Ok(Self(Arc::new(Shared {
             config,
@@ -704,7 +704,7 @@ async fn list_engines(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (offset, limit) = page_params(page.offset.unwrap_or(0), page.limit.unwrap_or(10))?;
     let installed = engines::installed(&app.config, app.bundled.as_ref())
-        .map_err(|_| unavailable("读取已安装引擎失败"))?;
+        .map_err(|_| unavailable("读取已安装版本失败"))?;
     let current = app
         .state
         .lock()
@@ -750,7 +750,7 @@ async fn engine_catalog(
         .cloned()
         .ok_or_else(|| unavailable("官方版本目录格式无效"))?;
     let installed = engines::installed(&app.config, app.bundled.as_ref())
-        .map_err(|_| unavailable("读取已安装引擎失败"))?;
+        .map_err(|_| unavailable("读取已安装版本失败"))?;
     for entry in &mut entries {
         let id = entry.get("id").and_then(serde_json::Value::as_str);
         let is_installed = installed
@@ -813,13 +813,13 @@ async fn download_engine(
     let _install = app
         .install
         .try_lock()
-        .map_err(|_| unavailable("另一个引擎正在安装"))?;
+        .map_err(|_| unavailable("已有版本正在安装"))?;
     engines::helper(&app.config, "download", &args)
         .await
         .map(Json)
         .map_err(|_| {
             unavailable(
-                "下载或校验失败，请检查网络、所选源及 Node.js 24.16+ 是否可用；当前引擎保持不变",
+                "下载或校验失败，请检查网络、所选源及 Node.js 24.16+ 是否可用；当前版本保持不变",
             )
         })
 }
@@ -851,7 +851,7 @@ async fn select_engine(
             state.saved.projects.clone()
         };
         let next = engines::resolve(&app.config, app.bundled.as_ref(), &choice.id)
-            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "引擎尚未安装"))?;
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "所选版本尚未下载"))?;
         // Precheck the target version against a temporary private copy of the
         // shared home. The real home and the saved selection stay unchanged
         // when any precheck step fails.
@@ -873,7 +873,7 @@ async fn select_engine(
         };
         let verified = async {
             if process::version(&candidate).await.as_deref() != Some(&next.release.version) {
-                return Err(unavailable("目标引擎版本核验失败"));
+                return Err(unavailable("所选版本核验失败"));
             }
             // Holds the opened project directory so its pinned /proc fd stays
             // alive for the whole spawn and WebSocket precheck.
@@ -941,7 +941,7 @@ async fn select_engine(
         state.engine = Some(next);
         state.login = None;
         state.service = Service::Stopped;
-        state.log("已切换 Kimi 引擎");
+        state.log("已启用所选服务版本");
         Ok(StatusCode::NO_CONTENT)
     })
     .await

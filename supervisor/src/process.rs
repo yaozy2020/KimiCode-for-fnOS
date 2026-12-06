@@ -599,7 +599,7 @@ pub async fn spawn_web(
     worktrees_supported: bool,
 ) -> Result<(Group, Upstream), (&'static str, Option<Box<Group>>)> {
     configure_environment(config, projects).map_err(|_| ("无法配置项目隔离环境", None))?;
-    let mut command = config.command().map_err(|_| ("尚未安装 Kimi 引擎", None))?;
+    let mut command = config.command().map_err(|_| ("尚未启用 Kimi Code", None))?;
     let mut group = Group::spawn(
         command
             .args(["web", "--host", "127.0.0.1", "--port", "0", "--json"])

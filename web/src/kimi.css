@@ -310,6 +310,54 @@ pre {
   .field input, .field select { min-height: 44px; font-size: var(--fs-lg); }
 }
 
+.mobile-nav-label { display: none; }
+
+/* fnOS 管理应用布局：紧凑横向品牌、稳定侧栏与任务优先的概览网格。 */
+@media (min-width: 769px) {
+  body {
+    max-width: 1360px;
+    padding: 24px 28px;
+    grid-template-columns: 200px minmax(0, 1fr);
+    column-gap: 24px;
+  }
+  #consoleRoot > .section-nav {
+    top: 24px;
+    min-height: 0;
+    padding: 12px;
+    border: 1px solid var(--hairline);
+    border-radius: 20px;
+    background: var(--card-bg);
+    box-shadow: none;
+  }
+  .rail-brand {
+    flex-direction: row;
+    justify-content: flex-start;
+    gap: 10px;
+    margin-bottom: 8px;
+    padding: 6px 8px 18px;
+  }
+  .rail-brand-icon,
+  .rail-brand-icon .kimi-icon {
+    width: 36px;
+    height: 36px;
+  }
+  .rail-brand-icon { border-radius: 12px; }
+  .rail-brand-name { font-size: var(--fs-lg); }
+  .section-nav a { min-height: 42px; border-radius: 12px; }
+  .main-content,
+  .grid { gap: 16px; }
+  .grid #overview { grid-column: auto; }
+  .page-header { padding: 2px 2px 0 !important; }
+}
+
+@media (max-width: 768px) {
+  .desktop-nav-label { display: none; }
+  .mobile-nav-label { display: inline; }
+  .page-header > div > p { max-width: 46rem; }
+  .card-title { align-items: flex-start; }
+  .engine-row { align-items: flex-start; }
+}
+
 /* 官方 Kimi UI 令牌覆盖（来源 packages/app-ui/src/style.css，Kimi 2.8.1 锁定源）：
    布局仍来自 QwenPaw 复制层，品牌色/表面/文字/状态色全部以官方值为准。
    覆盖放在 kimi.css 末尾，选择器与 miuix.css 同特异性、加载在后即生效。 */

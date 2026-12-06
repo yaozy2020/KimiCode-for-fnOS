@@ -70,7 +70,7 @@ watch(() => props.stopped, () => { void refresh() }, { immediate: true })
       <button class="btn-outline btn-xs" type="button" :disabled="loading || saving" @click="refresh">刷新</button>
     </div>
     <div class="card-body">
-      <p class="card-note">Kimi 引擎仅监听 127.0.0.1 随机端口；下方独立反代仅提供工作台，不开放控制面板。</p>
+      <p class="card-note">此内网入口只开放工作台，不开放管理页；Kimi Code 服务本身仅监听本机。</p>
       <div v-if="state?.error" class="notice notice-warn" role="status">{{ state.error }}</div>
       <template v-if="state?.listening_port">
         <p v-if="address" class="card-note"><a :href="address" target="_blank" rel="noopener noreferrer">打开内网工作台<span class="sr-only">（在新窗口打开）</span></a><br /><code class="web-access-address">{{ address }}</code></p>
@@ -78,40 +78,56 @@ watch(() => props.stopped, () => { void refresh() }, { immediate: true })
       </template>
       <p v-else-if="!loading && state && !state.error" class="card-note">此运行环境未开启独立反代监听。</p>
       <p class="card-note">飞牛网关入口沿用管理员身份，无需重复输入此密码；“从 NAS 选择”仍需从飞牛入口使用，普通附件上传不受影响。</p>
-      <form aria-labelledby="web-access-title" method="post" action="/app/kimicode-fnos/api/web-access" @submit.prevent="save">
-        <fieldset :disabled="!editable" class="web-access-fields">
-          <legend class="sr-only">内网反代设置</legend>
-          <div class="field">
-            <label class="field-label" for="web-access-port">反代端口</label>
-            <input id="web-access-port" v-model.number="port" name="port" type="number" min="1025" max="65535" step="1" required aria-describedby="web-access-port-help" />
-            <p id="web-access-port-help" class="card-note">默认 5494，可填写 1025–65535。端口占用时保留原设置，管理入口不受影响。</p>
+      <details class="web-access-details" :open="stopped">
+        <summary>
+          <span>端口与鉴权设置</span>
+          <span class="web-access-summary-meta">
+            {{ stopped ? `端口 ${state?.port ?? port}` : '停止服务后可修改' }}
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7" /></svg>
+          </span>
+        </summary>
+        <form aria-labelledby="web-access-title" method="post" action="/app/kimicode-fnos/api/web-access" @submit.prevent="save">
+          <fieldset :disabled="!editable" class="web-access-fields">
+            <legend class="sr-only">内网反代设置</legend>
+            <div class="field">
+              <label class="field-label" for="web-access-port">反代端口</label>
+              <input id="web-access-port" v-model.number="port" name="port" type="number" min="1025" max="65535" step="1" required aria-describedby="web-access-port-help" />
+              <p id="web-access-port-help" class="card-note">默认 5494，可填写 1025–65535。端口占用时保留原设置，管理入口不受影响。</p>
+            </div>
+            <div class="web-access-toggle">
+              <input id="web-access-enabled" v-model="enabled" name="auth_enabled" type="checkbox" aria-describedby="web-access-warning" />
+              <label for="web-access-enabled">启用工作台访问鉴权</label>
+            </div>
+            <div v-if="enabled" class="field">
+              <label class="field-label" for="web-access-password">{{ state?.password_configured ? '更换访问密码' : '设置访问密码' }}</label>
+              <p id="web-access-password-help" class="card-note">8–128 个字符，不能包含控制字符或全为空白。{{ state?.password_configured ? '已保存密码不回显；留空保留。' : '启用鉴权前需要设置密码。' }}</p>
+              <input id="web-access-password" v-model="password" name="password" :type="visible ? 'text' : 'password'" autocomplete="new-password" autocorrect="off" autocapitalize="none" :spellcheck="false" minlength="8" maxlength="128" :required="!state?.password_configured" aria-describedby="web-access-password-help" />
+              <button class="btn-outline btn-sm" type="button" :aria-pressed="visible" aria-controls="web-access-password" @click="visible = !visible">{{ visible ? '隐藏密码' : '显示密码' }}</button>
+            </div>
+          </fieldset>
+          <div id="web-access-warning" class="notice notice-warn">
+            <span>关闭鉴权后，能连接此内网入口的人都可使用已授权工作区，保存时会清除访问密码。公网访问建议启用鉴权，并通过 HTTPS 连接；本功能不会自动开放公网。</span>
           </div>
-          <div class="web-access-toggle">
-            <input id="web-access-enabled" v-model="enabled" name="auth_enabled" type="checkbox" aria-describedby="web-access-warning" />
-            <label for="web-access-enabled">启用工作台访问鉴权</label>
+          <p v-if="!stopped" class="card-note">请先停止 Kimi 服务，再修改端口或鉴权设置。保存会使旧登录会话失效。</p>
+          <div v-if="error" class="notice notice-danger" role="alert">{{ error }}</div>
+          <p class="card-note" role="status" aria-live="polite">{{ notice }}</p>
+          <div class="card-actions">
+            <button class="btn-primary btn-sm" type="submit" :disabled="!editable">{{ saving ? '正在保存…' : '保存访问设置' }}</button>
           </div>
-          <div v-if="enabled" class="field">
-            <label class="field-label" for="web-access-password">{{ state?.password_configured ? '更换访问密码' : '设置访问密码' }}</label>
-            <p id="web-access-password-help" class="card-note">8–128 个字符，不能包含控制字符或全为空白。{{ state?.password_configured ? '已保存密码不回显；留空保留。' : '启用鉴权前需要设置密码。' }}</p>
-            <input id="web-access-password" v-model="password" name="password" :type="visible ? 'text' : 'password'" autocomplete="new-password" autocorrect="off" autocapitalize="none" :spellcheck="false" minlength="8" maxlength="128" :required="!state?.password_configured" aria-describedby="web-access-password-help" />
-            <button class="btn-outline btn-sm" type="button" :aria-pressed="visible" aria-controls="web-access-password" @click="visible = !visible">{{ visible ? '隐藏密码' : '显示密码' }}</button>
-          </div>
-        </fieldset>
-        <div id="web-access-warning" class="notice notice-warn">
-          <span>关闭鉴权后，能连接此内网入口的人都可使用已授权工作区，保存时会清除访问密码。公网访问建议启用鉴权，并通过 HTTPS 连接；本功能不会自动开放公网。</span>
-        </div>
-        <p v-if="!stopped" class="card-note">请先停止 Kimi 服务，再修改端口或鉴权设置。保存会使旧登录会话失效。</p>
-        <div v-if="error" class="notice notice-danger" role="alert">{{ error }}</div>
-        <p class="card-note" role="status" aria-live="polite">{{ notice }}</p>
-        <div class="card-actions">
-          <button class="btn-primary btn-sm" type="submit" :disabled="!editable">{{ saving ? '正在保存…' : '保存访问设置' }}</button>
-        </div>
-      </form>
+        </form>
+      </details>
     </div>
   </section>
 </template>
 
 <style scoped>
+.web-access-details { border-top: 1px solid var(--divider); }
+.web-access-details summary { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; min-height: 44px; cursor: pointer; list-style: none; font-weight: 600; }
+.web-access-details summary::-webkit-details-marker { display: none; }
+.web-access-summary-meta { display: inline-flex; align-items: center; gap: 6px; color: var(--text-sub); font-size: var(--fs-sm); font-weight: 400; }
+.web-access-summary-meta svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; }
+.web-access-details[open] .web-access-summary-meta svg { transform: rotate(90deg); }
+.web-access-details form { display: grid; gap: var(--sp-3); padding-top: var(--sp-2); }
 .web-access-fields { border: 0; margin: 0; padding: 0; min-width: 0; }
 .web-access-fields input:not([type="checkbox"]) { font: inherit; font-size: 1rem; min-height: 48px; }
 .web-access-fields input:user-invalid { border-color: var(--color-danger, #b42318); }

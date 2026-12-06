@@ -524,7 +524,7 @@ onMounted(load)
   <div class="providers-panel">
     <div v-if="!engineReady" class="notice notice-warn" role="status">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
-      <span>{{ !engineInstalled ? '请先在“服务版本”安装 Kimi 引擎，再读取或修改自定义供应商配置。' : '请先在“服务版本”选择要使用的 Kimi 引擎版本，再读取或修改自定义供应商配置。' }}</span>
+      <span>{{ !engineInstalled ? '请先在“服务版本”安装并启用 Kimi Code，再读取或修改自定义供应商配置。' : '请先在“服务版本”启用要使用的版本，再读取或修改自定义供应商配置。' }}</span>
     </div>
     <div v-if="notice" class="notice notice-info" role="status">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
@@ -741,7 +741,7 @@ onMounted(load)
                       <span><strong>{{ label }}</strong><small>{{ description }}</small></span>
                     </label>
                   </div>
-                  <p class="card-note">若全部留空，引擎将按模型名称自动推断；显式勾选仅作能力标识，无法开启服务端本身不支持的功能。</p>
+                  <p class="card-note">若全部留空，Kimi Code 将按模型名称自动推断；显式勾选仅作能力标识，无法开启服务端本身不支持的功能。</p>
                 </fieldset>
                 <fieldset class="provider-efforts">
                   <legend>思考强度（工作台可选档位）</legend>

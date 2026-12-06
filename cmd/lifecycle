@@ -140,7 +140,7 @@ migrate_legacy_data() {
 check_programs() {
     [[ -d $app_target && -f $app_target/www/index.html && -x $supervisor &&
         -x $cmd_dir/kimi-code-managed && -x $cmd_dir/kimi-code-sandbox && -f $cmd_dir/engine-store.py ]] ||
-        fail '安装内容不完整，缺少 supervisor、引擎安装器或管理页面。'
+        fail '安装内容不完整，缺少 supervisor、版本安装器或管理页面。'
     if [[ $cmd_dir == /var/apps/kimicode-fnos/cmd ]]; then
         local path
         for path in "$cmd_dir" "$supervisor" "$cmd_dir/kimi-code-managed" "$cmd_dir/kimi-code-sandbox"; do
@@ -332,17 +332,17 @@ snapshot_data() {
 preserve_bundled_engine() {
     local version id destination temp
     [[ -x $cmd_dir/kimi-code ]] || return 0
-    version=$(KIMI_CODE_NO_AUTO_UPDATE=1 "$cmd_dir/kimi-code" --version) || fail '无法核对升级前的引擎。'
-    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '引擎版本无效。'
+    version=$(KIMI_CODE_NO_AUTO_UPDATE=1 "$cmd_dir/kimi-code" --version) || fail '无法核对升级前的 Kimi Code 版本。'
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Kimi Code 版本无效。'
     id="$version-r1"
     private_directory "$private/engines"
     destination="$private/engines/$id"
     [[ ! -d $destination ]] || return 0
-    temp=$(mktemp -d -- "$private/engines/.bundled.XXXXXXXX") || fail '无法保留随包引擎。'
+    temp=$(mktemp -d -- "$private/engines/.bundled.XXXXXXXX") || fail '无法保留随包提供的 Kimi Code 版本。'
     if ! cp -- "$cmd_dir/kimi-code" "$temp/kimi" || ! cp -R -- "$app_target/kimi-web" "$temp/web" ||
        ! printf '{"id":"%s","version":"%s","device_login":true}\n' "$id" "$version" > "$temp/engine.json" ||
        ! sync -f -- "$temp" || ! mv -T -- "$temp" "$destination"; then
-        rm -rf -- "$temp"; fail '保留旧引擎失败，升级已中止。'
+        rm -rf -- "$temp"; fail '保留旧版本失败，升级已中止。'
     fi
 }
 

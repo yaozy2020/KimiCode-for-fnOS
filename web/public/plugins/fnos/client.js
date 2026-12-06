@@ -4,32 +4,71 @@
 
   const BASE = '/app/kimicode-fnos/'
   const STORAGE_KEY = 'kimicode-fnos.fnos-file-authorization'
-  const selected = readAuthorization()
   let projectPaths = []
   let uploading = false
   let renderedWorkspacePaths = ''
 
   const style = document.createElement('style')
   style.textContent = `
-    .fnos-workspace{display:grid;gap:4px;margin:8px 0;padding:10px 12px;border:1px solid var(--color-line,rgba(0,0,0,.12));border-radius:12px;background:var(--color-surface,#f5f5f5);font-family:inherit}
-    .fnos-workspace span{font-size:12px;line-height:1.4;color:var(--color-text-muted,rgba(0,0,0,.6))}
-    .fnos-workspace code{font-size:12px;line-height:1.45;font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"PingFang SC","Microsoft YaHei UI","Noto Sans CJK SC",monospace;color:var(--color-text,rgba(0,0,0,.9));overflow-wrap:anywhere;white-space:normal}
-    .fnos-nas-button{min-height:44px;padding:0 12px;border:1px solid var(--color-accent-bd,rgba(23,131,255,.25));border-radius:10px;background:var(--color-accent-soft,#e8f3ff);color:var(--color-accent,#1783ff);font:500 12px/1.2 inherit;letter-spacing:0.01em;white-space:nowrap;cursor:pointer;touch-action:manipulation}
-    .fnos-nas-button:hover:not(:disabled){background:var(--color-accent,#1783ff);color:var(--color-text-on-accent,#fff)}
+    .fnos-workspace{min-inline-size:0;margin:0 var(--space-3,12px) var(--space-2,8px);padding:var(--space-2,8px) var(--space-3,12px);border-block-start:var(--p-hairline,1px) solid var(--color-line,GrayText);font-family:var(--font-ui,inherit)}
+    .fnos-workspace-label{display:flex;align-items:center;gap:var(--space-2,8px);color:var(--color-text-muted,GrayText);font-size:var(--text-xs,12px);font-weight:var(--weight-medium,500)}
+    .fnos-workspace ul{display:grid;gap:var(--space-1,4px);margin:var(--space-1,4px) 0 0;padding:0;list-style:none}
+    .fnos-workspace code{font-family:var(--font-mono,monospace);font-size:var(--text-xs,12px);line-height:1.45;color:var(--color-text,CanvasText);overflow-wrap:anywhere;white-space:normal}
+    .fnos-nas-button{display:inline-flex;flex:none;align-items:center;justify-content:center;gap:var(--space-1,4px);min-inline-size:var(--composer-control-size,32px);min-block-size:var(--composer-control-size,32px);padding:0 var(--space-2,8px);border:0;border-radius:var(--radius-full,999px);background:transparent;color:var(--color-text-muted,CanvasText);font-family:var(--font-ui,inherit);font-size:var(--text-sm,13px);font-weight:var(--weight-medium,500);white-space:nowrap;cursor:pointer;touch-action:manipulation}
+    .fnos-nas-button:hover:not(:disabled),.fnos-notice-close:hover{background:var(--color-hover,ButtonFace);color:var(--color-text,CanvasText)}
+    .fnos-nas-button:focus-visible,.fnos-notice-close:focus-visible{outline:2px solid var(--color-accent,Highlight);outline-offset:-2px}
     .fnos-nas-button:disabled{opacity:.55;cursor:default}
-    .fnos-notice{position:fixed;z-index:99999;right:20px;bottom:20px;max-width:min(420px,calc(100vw - 32px));padding:12px 16px;border:1px solid var(--color-line,rgba(0,0,0,.15));border-left:3px solid var(--color-accent,#1783ff);border-radius:12px;background:var(--color-surface-raised,#fff);color:var(--color-text,rgba(0,0,0,.9));box-shadow:0 12px 32px rgba(0,0,0,.18);font:14px/1.5 inherit;overflow-wrap:anywhere}
-    @media(max-width:768px){.fnos-notice{right:16px;bottom:calc(88px + env(safe-area-inset-bottom,0px));left:16px;max-width:none}.fnos-nas-button{padding:0 10px}}
+    .fnos-icon{display:block;inline-size:16px;block-size:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+    .fnos-notice{position:fixed;z-index:99999;inset-inline-end:max(16px,env(safe-area-inset-right,0px));inset-block-end:max(16px,env(safe-area-inset-bottom,0px));display:flex;align-items:flex-start;gap:var(--space-2,8px);inline-size:min(360px,calc(100% - 32px));padding:var(--space-3,12px);border:var(--p-hairline,1px) solid var(--color-line,GrayText);border-radius:var(--radius-lg,12px);background:var(--color-surface-raised,Canvas);color:var(--color-text,CanvasText);box-shadow:var(--shadow-sm,none);font-family:var(--font-ui,inherit);font-size:var(--text-sm,13px);line-height:1.45;overflow-wrap:anywhere}
+    .fnos-notice-mark{display:grid;place-items:center;flex:none;inline-size:20px;block-size:20px;border-radius:var(--radius-full,999px);background:var(--color-success-soft,ButtonFace);color:var(--color-success,CanvasText)}
+    .fnos-notice[data-tone="error"] .fnos-notice-mark{background:var(--color-danger-soft,ButtonFace);color:var(--color-danger,CanvasText)}
+    .fnos-notice-mark svg{inline-size:12px;block-size:12px}
+    .fnos-notice-message{flex:1;min-inline-size:0}
+    .fnos-notice-close{display:grid;place-items:center;flex:none;inline-size:28px;block-size:28px;margin:-4px -4px -4px 0;padding:0;border:0;border-radius:var(--radius-full,999px);background:transparent;color:var(--color-text-muted,CanvasText);cursor:pointer}
+    .fnos-announcer{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+    @media(max-width:720px){.fnos-nas-button-label{display:none}.fnos-nas-button{padding:0}.fnos-notice{inset-block-end:auto;inset-block-start:calc(56px + env(safe-area-inset-top,0px));inset-inline-start:max(12px,env(safe-area-inset-left,0px));inset-inline-end:max(12px,env(safe-area-inset-right,0px));inline-size:auto}}
+    @media(pointer:coarse){.fnos-nas-button{min-inline-size:44px;min-block-size:44px}.fnos-notice-close{inline-size:44px;block-size:44px}}
   `
   document.head.appendChild(style)
 
-  function notify(message) {
+  const announcer = document.createElement('div')
+  announcer.className = 'fnos-announcer'
+  announcer.setAttribute('role', 'status')
+  ;(document.body || document.documentElement).appendChild(announcer)
+
+  function icon(path) {
+    const ns = 'http://www.w3.org/2000/svg'
+    const svg = document.createElementNS(ns, 'svg')
+    svg.setAttribute('class', 'fnos-icon')
+    svg.setAttribute('viewBox', '0 0 24 24')
+    svg.setAttribute('aria-hidden', 'true')
+    const shape = document.createElementNS(ns, 'path')
+    shape.setAttribute('d', path)
+    svg.appendChild(shape)
+    return svg
+  }
+
+  function notify(message, tone = 'error') {
     document.querySelector('.fnos-notice')?.remove()
     const item = document.createElement('div')
     item.className = 'fnos-notice'
-    item.setAttribute('role', 'status')
-    item.textContent = message
+    item.dataset.tone = tone
+    const mark = document.createElement('span')
+    mark.className = 'fnos-notice-mark'
+    mark.appendChild(icon(tone === 'success' ? 'm5 12 4 4L19 6' : 'M12 5v9m0 4h.01'))
+    const text = document.createElement('span')
+    text.className = 'fnos-notice-message'
+    text.textContent = message
+    const close = document.createElement('button')
+    close.type = 'button'
+    close.className = 'fnos-notice-close'
+    close.setAttribute('aria-label', '关闭提示')
+    close.appendChild(icon('m6 6 12 12M18 6 6 18'))
+    close.addEventListener('click', () => item.remove())
+    item.append(mark, text, close)
     ;(document.body || document.documentElement).appendChild(item)
-    window.setTimeout(() => item.remove(), 5000)
+    announcer.replaceChildren(message)
+    if (tone === 'success') window.setTimeout(() => { if (!item.contains(document.activeElement)) item.remove() }, 5000)
   }
 
   function render() {
@@ -47,13 +86,17 @@
       const key = JSON.stringify(projectPaths)
       if (renderedWorkspacePaths !== key) {
         const label = document.createElement('span')
-        label.textContent = '飞牛工作区'
-        const paths = projectPaths.map(path => {
+        label.className = 'fnos-workspace-label'
+        label.append(icon('M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z'), '飞牛授权目录')
+        const paths = document.createElement('ul')
+        for (const path of projectPaths) {
+          const item = document.createElement('li')
           const code = document.createElement('code')
           code.textContent = path
-          return code
-        })
-        badge.replaceChildren(label, ...paths)
+          item.appendChild(code)
+          paths.appendChild(item)
+        }
+        badge.replaceChildren(label, paths)
         renderedWorkspacePaths = key
       }
       if (actions.nextElementSibling !== badge) actions.insertAdjacentElement('afterend', badge)
@@ -70,13 +113,22 @@
       button = document.createElement('button')
       button.type = 'button'
       button.className = 'fnos-nas-button'
-      button.title = '从当前飞牛工作区选择文件（本地文件请使用原附件按钮）'
+      const text = document.createElement('span')
+      text.className = 'fnos-nas-button-label'
+      button.append(icon('M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1ZM8 13h8'), text)
       button.addEventListener('click', chooseNasFile)
     }
-    const label = uploading ? '正在添加…' : '从 NAS 选择'
-    if (button.textContent !== label) button.textContent = label
+    const label = uploading ? '正在添加 NAS 文件…' : '从 NAS 选择'
+    const text = button.querySelector('.fnos-nas-button-label')
+    if (text.textContent !== label) text.textContent = label
+    button.setAttribute('aria-label', label)
+    button.title = label
     button.disabled = uploading
-    if (button.parentElement !== toolbar) toolbar.appendChild(button)
+    if (button.parentElement !== toolbar) {
+      const attachment = toolbar.querySelector('.composer-attach')
+      if (attachment?.parentElement === toolbar) attachment.after(button)
+      else toolbar.prepend(button)
+    }
   }
 
   async function loadState() {
@@ -174,7 +226,7 @@
       if (!await waitForAttachment(file.name, previous)) {
         throw new Error(`${file.name} 尚未添加成功，请查看工作台提示后重试。`)
       }
-      notify(`已将 ${file.name} 添加到当前消息。`)
+      notify(`已将 ${file.name} 添加到当前消息。`, 'success')
     } catch (error) {
       notify(error instanceof Error ? error.message : '无法添加 NAS 文件。')
     } finally {
@@ -183,6 +235,7 @@
     }
   }
 
+  const selected = readAuthorization()
   loadState().then(() => {
     if (selected) return addNasFile(selected)
   })
