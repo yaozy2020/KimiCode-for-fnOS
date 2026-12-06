@@ -14,8 +14,10 @@
     .fnos-workspace-label{display:flex;align-items:center;gap:var(--space-2,8px);color:var(--color-text-muted,GrayText);font-size:var(--text-xs,12px);font-weight:var(--weight-medium,500)}
     .fnos-workspace ul{display:grid;gap:var(--space-1,4px);margin:var(--space-1,4px) 0 0;padding:0;list-style:none}
     .fnos-workspace code{font-family:var(--font-mono,monospace);font-size:var(--text-xs,12px);line-height:1.45;color:var(--color-text,CanvasText);overflow-wrap:anywhere;white-space:normal}
-    .fnos-nas-button{display:inline-flex;flex:none;align-items:center;justify-content:center;gap:var(--space-1,4px);min-inline-size:var(--composer-control-size,32px);min-block-size:var(--composer-control-size,32px);padding:0 var(--space-2,8px);border:0;border-radius:var(--radius-full,999px);background:transparent;color:var(--color-text-muted,CanvasText);font-family:var(--font-ui,inherit);font-size:var(--text-sm,13px);font-weight:var(--weight-medium,500);white-space:nowrap;cursor:pointer;touch-action:manipulation}
-    .fnos-nas-button:hover:not(:disabled),.fnos-notice-close:hover{background:var(--color-hover,ButtonFace);color:var(--color-text,CanvasText)}
+    .fnos-nas-button{display:inline-flex;flex:none;align-items:center;justify-content:center;gap:var(--space-1,4px);min-inline-size:var(--composer-control-size,32px);min-block-size:var(--composer-control-size,32px);padding:0 var(--space-2,8px);border:0;border-radius:var(--radius-full,999px);background:var(--color-hover,ButtonFace);color:var(--color-text-muted,CanvasText);font-family:var(--font-ui,inherit);font-size:var(--text-sm,13px);font-weight:var(--weight-medium,500);white-space:nowrap;cursor:pointer;touch-action:manipulation}
+    .fnos-nas-button:hover:not(:disabled),.fnos-nas-button:active:not(:disabled){background:var(--color-selected,ButtonFace);color:var(--color-text,CanvasText)}
+    .fnos-notice-close:hover{background:var(--color-hover,ButtonFace);color:var(--color-text,CanvasText)}
+    @media(forced-colors:active){.fnos-nas-button{border:1px solid ButtonText}}
     .fnos-nas-button:focus-visible,.fnos-notice-close:focus-visible{outline:2px solid var(--color-accent,Highlight);outline-offset:-2px}
     .fnos-nas-button:disabled{opacity:.55;cursor:default}
     .fnos-icon{display:block;inline-size:16px;block-size:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}

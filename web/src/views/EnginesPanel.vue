@@ -34,6 +34,7 @@ const rows = computed<Row[]>(() => {
   return [...local, ...availableRows.value.slice(0, PAGE_SIZE - local.length).map(item => ({ ...item, installed: false }))]
 })
 const currentOnPage = computed(() => rows.value.some(item => item.id === current.value))
+const firstActivation = computed(() => props.stopped && !current.value && total.value === 1)
 
 async function call(path = '', body?: BodyInit) {
   const response = await fetch(`${import.meta.env.BASE_URL}api/engines${path}`, {
@@ -145,7 +146,7 @@ onMounted(() => {
             <option value="official">Kimi 官方制品</option>
           </select>
         </div>
-        <button class="btn-primary btn-sm" type="submit" :disabled="busy">检查官方更新</button>
+        <button class="btn-sm" :class="firstActivation ? 'btn-outline' : 'btn-primary'" type="submit" :disabled="busy">检查官方更新</button>
       </form>
       <p id="engine-install-help" class="card-note" role="status">{{ runtime === 'node' ? '需要 Node.js 24.16+，支持已适配的 Worktree。国内镜像只提供包下载，校验摘要仍从 npm 官方仓库获取；切换下载源不会更改已安装的版本。' : '从 Kimi 官方下载并核对制品清单及校验和，无需 Node.js。此安装方式暂不支持 Worktree；同版本可与 npm 方式分别安装。' }}</p>
       <template v-if="!loaded && !error">
@@ -183,7 +184,7 @@ onMounted(() => {
                 <span v-else-if="row.source === 'official'" class="release-meta">{{ row.runtime === 'native' ? '原生二进制' : 'npm / Node.js' }} · {{ sourceNames[downloadSource] }} · 下载后本地校验</span>
               </div>
               <button v-if="!row.installed" class="btn-outline btn-sm" type="button" :disabled="busy" @click="download(row.id)">下载 {{ row.id }}</button>
-              <button v-else-if="row.id !== current" class="btn-outline btn-sm" type="button" :disabled="busy || !stopped" @click="choose(row.id)">{{ current ? '切换到此版本' : '启用此版本' }}</button>
+              <button v-else-if="row.id !== current" class="btn-sm" :class="firstActivation ? 'btn-primary' : 'btn-outline'" type="button" :disabled="busy || !stopped" @click="choose(row.id)">{{ current ? '切换到此版本' : '启用此版本' }}</button>
             </li>
           </ul>
           <nav v-if="totalRows > PAGE_SIZE" class="engine-pagination" aria-label="版本分页">

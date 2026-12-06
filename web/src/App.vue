@@ -35,6 +35,8 @@ const titles: Record<View, string> = {
 const serviceLabels: Record<ServiceState, string> = {
   stopped: '已停止', starting: '启动中', running: '运行中', stopping: '停止中', error: '运行异常',
 }
+// 外壳版本由构建脚本从 app/manifest 注入；本地未注入时隐藏该行，不显示占位版本。
+const appVersion = String(import.meta.env.VITE_APP_VERSION ?? '')
 
 const status = ref<Status | null>(null)
 const statusError = ref('')
@@ -263,18 +265,23 @@ async function copyCode(): Promise<void> {
   }
 }
 
+// 页内按钮与导航保持地址栏一致：刷新、收藏和浏览器前进后退都能回到同一入口。
+function showSection(next: RequestedView, hash: string): void {
+  navigated.value = true
+  requestedView.value = next
+  if (location.hash !== hash) history.replaceState(history.state, '', hash)
+}
+
 function editProject(): void {
   projectError.value = ''
   projectPath.value = ''
   pickedPaths.value = []
-  navigated.value = true
-  requestedView.value = 'project'
+  showSection('project', '#authorization')
 }
 
 function openEngines(intent: EngineIntent = 'manage'): void {
   engineIntent.value = intent
-  navigated.value = true
-  requestedView.value = 'engines'
+  showSection('engines', '#configuration')
 }
 
 function continueSetup(target: 'engines' | 'project' | 'overview'): void {
@@ -286,8 +293,7 @@ function continueSetup(target: 'engines' | 'project' | 'overview'): void {
     editProject()
     return
   }
-  navigated.value = true
-  requestedView.value = 'overview'
+  showSection('overview', '#overview')
 }
 
 function navigateSection(id: NavSection): void {
@@ -299,8 +305,7 @@ function navigateSection(id: NavSection): void {
     openEngines('manage')
     return
   }
-  navigated.value = true
-  requestedView.value = id
+  showSection(id, `#${id}`)
 }
 
 function pickProject(path?: string): void {
@@ -334,7 +339,7 @@ async function confirmProject(): Promise<void> {
     return
   }
   const firstProject = requestedView.value !== 'project'
-  requestedView.value = 'overview'
+  showSection('overview', '#overview')
   dialog.value?.close()
   if (firstProject && view.value === 'project') return
   await nextTick()
@@ -482,11 +487,16 @@ onUnmounted(() => {
             <span>{{ device.error }} 请重新获取验证码。</span>
           </div>
           <template v-else-if="deviceCode && waitingForDevice">
-            <p class="card-note">在电脑或手机浏览器中打开下方验证地址，并输入用户码完成授权。</p>
-            <a class="verification-url" :href="deviceCode.url" target="_blank" rel="noopener noreferrer">{{ deviceCode.url }} <span class="sr-only">（在新窗口打开）</span></a>
+            <p class="card-note">复制用户码后，在 Kimi 验证页输入它，完成账号授权。</p>
             <div class="code-strip">
               <div><span class="field-label">用户码</span><code ref="codeElement" class="user-code">{{ deviceCode.userCode }}</code></div>
               <button class="btn-outline btn-sm" type="button" @click="copyCode">复制用户码</button>
+            </div>
+            <div class="address-action">
+              <a class="btn btn-outline btn-sm" :href="deviceCode.url" target="_blank" rel="noopener noreferrer">
+                打开 Kimi 验证页<span class="sr-only">（在新标签页打开）</span>
+              </a>
+              <code class="card-note action-address">{{ deviceCode.url }}</code>
             </div>
             <p class="card-note">等待 Kimi 确认授权<span v-if="expiresIn !== null">，剩余 {{ expirationLabel }}</span>。</p>
           </template>
@@ -584,6 +594,7 @@ onUnmounted(() => {
             <button v-if="status.service !== 'stopped'" class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError || status.service === 'stopping'" @click="updateService('stop', $event)">
               {{ action === 'stop' ? '停止中…' : '停止服务' }}
             </button>
+            <button v-if="!canUseProject" class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" @click="editProject">{{ status.projects.length ? '重新授权工作区' : '新增工作区' }}</button>
           </div>
         </section>
 
@@ -622,9 +633,11 @@ onUnmounted(() => {
           <div class="card-body">
             <div class="info-row"><span class="info-label">当前管理员</span><strong class="info-val">{{ currentAdmin?.username }}</strong></div>
             <div class="info-row"><span class="info-label">Kimi 账号</span><span class="info-val is-text" :class="{ 'is-muted': !status.authenticated }">{{ status.authenticated ? '已登录' : '未登录（可在管理页或工作台登录）' }}</span></div>
+            <div v-if="appVersion" class="info-row"><span class="info-label">外壳版本</span><strong class="info-val">{{ appVersion }}</strong></div>
+            <p v-if="appVersion" class="card-note">外壳（飞牛应用）与 Kimi 引擎分别定版；升级外壳不会重新安装已启用的引擎。</p>
             <div class="actions">
               <button v-if="!status.authenticated" class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" @click="requestedView = 'device'">账号登录（可选）</button>
-              <button class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" @click="requestedView = 'providers'">自定义供应商</button>
+              <button class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" @click="showSection('providers', '#providers')">自定义供应商</button>
             </div>
             <p class="section-label">最近错误</p>
             <div v-if="status.error" class="notice notice-warn">
@@ -632,6 +645,9 @@ onUnmounted(() => {
               <span>{{ status.error }}</span>
             </div>
             <p v-else class="card-note">{{ statusError ? '暂时无法查询。' : '暂无异常记录。' }}</p>
+            <div v-if="status.error" class="actions">
+              <button class="btn-outline btn-sm" type="button" @click="navigateSection('logs')">查看管理日志</button>
+            </div>
           </div>
         </section>
       </div>
@@ -645,6 +661,7 @@ onUnmounted(() => {
           <button class="btn-outline btn-xs" type="button" :disabled="logsLoading" @click="refreshLogs">{{ logsLoading ? '读取中…' : '刷新日志' }}</button>
         </div>
         <div class="card-body">
+          <p class="card-note">日志仅记录运维所需信息，不包含内部令牌、账号凭证与访问密码。</p>
           <div v-if="status?.error" class="notice notice-warn">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
             <span>{{ status.error }}</span>

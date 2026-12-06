@@ -315,6 +315,32 @@ def server(root, target):
         proc.terminate();proc.wait(timeout=16)
 
 
+def check_lan_workbench_entry(page, lan):
+    panel = page.get_by_role('region', name='Kimi Web 内网访问')
+    link = panel.get_by_role('link', name=re.compile('^打开内网工作台'))
+    link.wait_for()
+    url = lan + '/app/kimicode/web/'
+    assert link.get_attribute('href') == url
+    assert panel.locator('.action-address').inner_text() == url
+    background, decoration = link.evaluate('el => { const style = getComputedStyle(el); return [style.backgroundColor, style.textDecorationLine] }')
+    refresh = panel.get_by_role('button', name='刷新', exact=True)
+    secondary = refresh.evaluate('el => getComputedStyle(el).backgroundColor')
+    assert background == secondary and decoration == 'none', 'LAN entry must use the neutral secondary button surface'
+    if page.evaluate('matchMedia("(pointer: coarse)").matches'):
+        assert link.bounding_box()['height'] >= 44
+    refresh.focus()
+    page.keyboard.press('Tab')
+    assert link.evaluate('el => el === document.activeElement && getComputedStyle(el).outlineStyle !== "none"')
+    with page.expect_popup() as opened:
+        page.keyboard.press('Enter')
+    popup = opened.value
+    try:
+        popup.wait_for_url(url)
+        assert popup.evaluate('window.opener === null')
+    finally:
+        popup.close()
+
+
 # The single main scenario: from the empty panel, the official stable entry is
 # discovered through the helper catalog, downloaded from the official precise
 # manifest and verified locally (digest, checksum, real --version), then
@@ -453,6 +479,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                 admin=browser.new_context(extra_http_headers=HEADERS,viewport={'width':390,'height':844})
                 page=admin.new_page();page.goto(origin+'/app/kimicode/#overview')
                 page.locator('#web-access-enabled').wait_for()
+                check_lan_workbench_entry(page, lan)
                 page.locator('#web-access-enabled').check()
                 page.locator('#web-access-password').fill('fnos-web-test-pass')
                 page.get_by_role('button',name='保存访问设置',exact=True).click()
@@ -1292,7 +1319,10 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             page.screenshot(path=str(shots/'engine-install-source-mobile.png'),full_page=True)
             assert page.locator('.setup-steps [aria-current="step"]').get_by_text('安装服务版本', exact=True).is_visible()
             assert request('/api/status')['engine_installed'] is False, 'download must not activate a version'
-            page.get_by_role('button',name='启用此版本',exact=True).click()
+            activate=page.get_by_role('button',name='启用此版本',exact=True)
+            assert 'btn-primary' in activate.get_attribute('class').split(), 'the only installed version is the next setup action'
+            assert 'btn-primary' not in page.get_by_role('button',name='检查官方更新',exact=True).last.get_attribute('class').split()
+            activate.click()
             page.get_by_role('heading',name='新增工作区',exact=True).wait_for(timeout=60000)
             assert page.locator('.setup-steps [aria-current="step"]').get_by_text('新增工作区', exact=True).is_visible()
             page.context.close()

@@ -48,6 +48,10 @@ rust_sha=$(sha256sum -- "$rust_binary")
 rust_sha=${rust_sha%% *}
 
 printf '%s\n' '构建 Vue 管理页 …'
+# 管理页展示的外壳版本以 app/manifest 为准；Vite 会把 VITE_ 前缀的环境变量注入 import.meta.env。
+app_version=$(awk -F= '$1 ~ /^version[[:blank:]]*$/ { gsub(/[[:blank:]]/, "", $2); print $2 }' "$project/app/manifest")
+[[ $app_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || fail 'app/manifest 缺少合法的 version。'
+export VITE_APP_VERSION=$app_version
 cp -- "$project/web/"{package.json,package-lock.json,index.html,tsconfig.json,vite.config.ts} "$work/web/"
 cp -a -- "$project/web/src" "$work/web/src"
 if [[ -d $project/web/public ]]; then
@@ -188,7 +192,6 @@ else
 fi
 "$script_dir/audit.sh" --supervisor-sha "$rust_sha" "${packages[0]}"
 
-app_version=$(awk -F= '$1 ~ /^version[[:blank:]]*$/ { gsub(/[[:blank:]]/, "", $2); print $2 }' "$project/app/manifest")
 artifact_dir=${FPK_OUT:-$script_dir/out}
 mkdir -p -- "$artifact_dir"
 output="$artifact_dir/kimicode-${app_version}-x86.fpk"

@@ -241,14 +241,16 @@ h2 { margin: 0; }
 .modal-actions > form .btn { flex: 1; }
 .card-title .status-head { font-size: var(--fs-sm); font-weight: 600; gap: 8px; }
 
-/* 设备码登录 */
-.verification-url {
-  display: inline-block;
-  min-height: 44px;
-  padding-block: 10px;
-  color: var(--primary-text);
-  word-break: break-all;
+.address-action { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); }
+.action-address { min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+@media (forced-colors: active) {
+  html[data-ui-style="miuix"] .address-action .btn { border-color: LinkText; }
 }
+@media (pointer: coarse) {
+  html[data-ui-style="miuix"] .address-action .btn { min-height: 44px; }
+}
+
+/* 设备码登录 */
 .code-strip {
   display: flex;
   flex-wrap: wrap;

@@ -71,10 +71,18 @@ watch(() => props.stopped, () => { void refresh() }, { immediate: true })
     </div>
     <div class="card-body">
       <p class="card-note">此内网入口只开放工作台，不开放管理页；Kimi Code 服务本身仅监听本机。</p>
-      <div v-if="state?.error" class="notice notice-warn" role="status">{{ state.error }}</div>
+      <div v-if="state?.error" class="notice notice-danger" role="alert">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5m0 3h.01"/></svg>
+        <span>{{ state.error }}</span>
+      </div>
       <template v-if="state?.listening_port">
-        <p v-if="address" class="card-note"><a :href="address" target="_blank" rel="noopener noreferrer">打开内网工作台<span class="sr-only">（在新窗口打开）</span></a><br /><code class="web-access-address">{{ address }}</code></p>
-        <p v-else class="card-note">内网地址：<code class="web-access-address">http://NAS内网IP:{{ state.listening_port }}/app/kimicode/web/</code></p>
+        <div v-if="address" class="address-action">
+          <a class="btn btn-outline btn-sm" :href="address" target="_blank" rel="noopener noreferrer">
+            打开内网工作台<span class="sr-only">（在新标签页打开）</span>
+          </a>
+          <code class="card-note action-address">{{ address }}</code>
+        </div>
+        <p v-else class="card-note">内网地址：<code class="action-address">http://NAS内网IP:{{ state.listening_port }}/app/kimicode/web/</code></p>
       </template>
       <p v-else-if="!loading && state && !state.error" class="card-note">此运行环境未开启独立反代监听。</p>
       <p class="card-note">飞牛网关入口沿用管理员身份，无需重复输入此密码；“从 NAS 选择”仍需从飞牛入口使用，普通附件上传不受影响。</p>
@@ -134,5 +142,4 @@ watch(() => props.stopped, () => { void refresh() }, { immediate: true })
 .web-access-toggle { display: flex; align-items: center; gap: 10px; min-height: 48px; margin-block: 12px; }
 .web-access-toggle input { width: 20px; height: 20px; margin: 0; flex: none; }
 .web-access-toggle label { padding-block: 12px; cursor: pointer; }
-.web-access-address { overflow-wrap: anywhere; white-space: normal; }
 </style>

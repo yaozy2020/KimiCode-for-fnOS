@@ -7,7 +7,7 @@ type SetupView = 'engines' | 'project' | 'overview'
 const props = defineProps<{ step: SetupStep; activeView: SetupView; serviceRunning: boolean; workspaceAvailable: boolean }>()
 const emit = defineEmits<{ continue: [view: SetupView] }>()
 const steps = [
-  { title: '安装服务版本', summary: '官方版本', description: '下载官方稳定版本，校验完成后点击「启用此版本」。', target: 'engines' as const },
+  { title: '安装服务版本', summary: '官方版本', description: '下载官方稳定版本并完成本地校验，再点击「启用此版本」；下载不会自动启用。', target: 'engines' as const },
   { title: '新增工作区', summary: '目录授权', description: '授权一个 NAS 项目目录；原有目录和文件不会被移动或复制。', target: 'project' as const },
   { title: '启动并使用', summary: '进入工作台', description: '启动 Kimi 服务后即可进入工作台，账号可稍后再登录。', target: 'overview' as const },
 ] as const

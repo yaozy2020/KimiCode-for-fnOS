@@ -11,6 +11,7 @@
 
 ## 按需导航
 
+- 公开说明、功能面与目录导航见 [README](./README.md)；本文件只保留常驻约束。
 - 产品行为、安装记录、发布验收：[设计方案](./KimiCode-for-fnOS-设计方案.md)。原生 Web 的功能面与保留边界见[全量适配清单](./KimiCode-for-fnOS-设计方案.md#kimi-web-全量适配清单)。涉及会话、文件、配置、插件或代理时，先读[当前接口安全约束](./KimiCode-for-fnOS-设计方案.md#当前接口安全约束)，再查 `supervisor/src/policy.rs` 与回归测试。
 - 引擎下载、切换、迁移与恢复：[轻量安装设计](./KimiCode-for-fnOS-轻量安装与即时试用设计.md)、[多版本管理](./KimiCode-for-fnOS-设计方案.md#多版本管理)。文档中的目标、历史记录与当前实现须区分，不把旧版验收套给新版本。
 - `supervisor/src/`：`api.rs` 管理入口，`proxy.rs` 转发，`policy.rs` 授权策略，`process.rs` 进程，`engines.rs` 版本，`discovery.rs` / `offline_providers.rs` 供应商。
