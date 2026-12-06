@@ -2,6 +2,6 @@ import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
 export default defineConfig({
-  base: '/app/kimicode-fnos/',
+  base: '/app/kimicode/',
   plugins: [vue()],
 })

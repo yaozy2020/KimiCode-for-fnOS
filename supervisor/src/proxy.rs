@@ -24,7 +24,7 @@ use crate::{
     web_access::{self, Grant},
 };
 
-const PREFIX: &str = "/app/kimicode-fnos/web";
+const PREFIX: &str = "/app/kimicode/web";
 const MAX_REQUEST: usize = 16 * 1024 * 1024;
 const MAX_RESPONSE: usize = 32 * 1024 * 1024;
 const MAX_MESSAGE: usize = 100 * 1024 * 1024;
@@ -156,7 +156,7 @@ pub async fn manage(
     }
     let source = uri
         .path()
-        .strip_prefix("/app/kimicode-fnos/api")
+        .strip_prefix("/app/kimicode/api")
         .ok_or_else(invalid_path)?;
     let (route, path, transform) = management_route(source)?;
     if !management_method_allowed(&path, request.method()) {
@@ -228,7 +228,7 @@ async fn workspace_file(
             .await
             .map_err(|_| unavailable("工作台入口无效"))?;
         let plugin = if gateway {
-            "<script src=\"/app/kimicode-fnos/plugins/fnos/client.js\"></script>"
+            "<script src=\"/app/kimicode/plugins/fnos/client.js\"></script>"
         } else {
             ""
         };

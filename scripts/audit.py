@@ -86,8 +86,9 @@ def locked_artifact():
 def manifest_info(contents):
     info = settings(contents)
     for key, expected in {
-        "appname": "kimicode-fnos", "platform": "x86", "desktop_uidir": "ui", "micro_app": "true",
-        "desktop_applaunchname": "kimicode-fnos.console", "checkport": "false", "ctl_stop": "true",
+        "appname": "kimicode", "display_name": "Kimi Code",
+        "platform": "x86", "desktop_uidir": "ui", "micro_app": "true",
+        "desktop_applaunchname": "kimicode.console", "checkport": "false", "ctl_stop": "true",
         "disable_authorization_path": "false", "os_min_version": "1.2.0401",
     }.items():
         require(info.get(key) == expected, f"manifest 的 {key} 不符合 FPK 入口契约")
@@ -129,15 +130,15 @@ def check_elf(stream, name, static=False):
 
 def check_desktop(contents):
     entries = json.loads(contents)[".url"]
-    paths = {"kimicode-fnos.console": "/app/kimicode-fnos/", "kimicode-fnos.main": "/app/kimicode-fnos/web/"}
+    paths = {"kimicode.console": "/app/kimicode/", "kimicode.main": "/app/kimicode/web/"}
     require(entries.keys() == paths.keys(), "桌面入口清单不符")
     for name, path in paths.items():
         entry = entries[name]
-        require(entry["url"] == path and entry["gatewayPrefix"] == "/app/kimicode-fnos"
+        require(entry["url"] == path and entry["gatewayPrefix"] == "/app/kimicode"
                 and entry["gatewaySocket"] == "app.sock" and entry["type"] == "iframe"
                 and entry["allUsers"] is False and entry["icon"] == "images/icon_{0}.png"
                 and entry["control"] == {"accessPerm": "readonly"}
-                and entry.get("noDisplay", False) == (name == "kimicode-fnos.main"),
+                and entry.get("noDisplay", False) == (name == "kimicode.main"),
                 f"桌面入口 {name} 的路径、网关、目录权限或显示规则不符")
 
 
@@ -174,7 +175,7 @@ def check_sources():
     resource = json.loads((ROOT / "app/config/resource").read_bytes())
     require(resource.get("api-scope") == ["trim.file.sharedAccess", "trim.file.userAccess"],
             "共享目录与用户文件授权资源配置不符")
-    require(resource.get("data-share") == {"shares": [{"name": "kimicode-fnos"}]},
+    require(resource.get("data-share") == {"shares": [{"name": "kimicode"}]},
             "应用文件共享目录必须与包标识一致")
     for size in (64, 256):
         icon = (ROOT / f"app/ui/images/icon_{size}.png").read_bytes()
@@ -232,16 +233,16 @@ def check_contents(files, open_file, lock, *, packed=False, supervisor_sha=None)
         if name == "app/www/index.html":
             with open_file(name) as stream:
                 html = stream.read()
-            urls = re.findall(rb'''(?:src|href)=["'](/app/kimicode-fnos/assets/[^"']+)["']''', html)
-            require(urls and all("app/www/" + url.decode().removeprefix("/app/kimicode-fnos/") in files for url in urls),
+            urls = re.findall(rb'''(?:src|href)=["'](/app/kimicode/assets/[^"']+)["']''', html)
+            require(urls and all("app/www/" + url.decode().removeprefix("/app/kimicode/") in files for url in urls),
                     "管理页的 Vite 资源未使用网关子路径或资源缺失")
         if name == "app/kimi-web/index.html":
             with open_file(name) as stream:
                 html = stream.read()
-            require(b"/app/kimicode-fnos/web/boot.js" in html and b"/app/kimicode-fnos/web/favicon.ico" in html,
+            require(b"/app/kimicode/web/boot.js" in html and b"/app/kimicode/web/favicon.ico" in html,
                     "Kimi Web 入口未使用受控子路径")
-            urls = re.findall(rb'''(?:src|href)=["'](/app/kimicode-fnos/web/[^"']+)["']''', html)
-            require(urls and all("app/kimi-web/" + url.decode().removeprefix("/app/kimicode-fnos/web/") in files for url in urls),
+            urls = re.findall(rb'''(?:src|href)=["'](/app/kimicode/web/[^"']+)["']''', html)
+            require(urls and all("app/kimi-web/" + url.decode().removeprefix("/app/kimicode/web/") in files for url in urls),
                     "Kimi Web 的编译资源缺失")
 
 

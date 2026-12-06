@@ -8,12 +8,12 @@ index 5fc8921..6e79a61 100644
  
 +describe('fnOS base path', () => {
 +  it('pins API requests to the managed entry and ignores injected origins', () => {
-+    vi.stubEnv('BASE_URL', '/app/kimicode-fnos/web/');
++    vi.stubEnv('BASE_URL', '/app/kimicode/web/');
 +    vi.stubEnv('VITE_KIMI_SERVER_HTTP_URL', 'http://10.0.0.5:9999');
 +    setWindowLocation('?kimi_origin=http%3A%2F%2F127.0.0.1%3A4242', 'https://nas.example');
 +
-+    expect(readKimiApiConfig().serverHttpUrl).toBe('https://nas.example/app/kimicode-fnos/web');
-+    expect(serverEndpointLabel()).toBe('nas.example/app/kimicode-fnos/web');
++    expect(readKimiApiConfig().serverHttpUrl).toBe('https://nas.example/app/kimicode/web');
++    expect(serverEndpointLabel()).toBe('nas.example/app/kimicode/web');
 +  });
 +});
 +
@@ -37,18 +37,18 @@ index 0000000..df142f3
 +
 +describe('fnOS session routes', () => {
 +  it('reads a session from the managed base path', () => {
-+    vi.stubEnv('BASE_URL', '/app/kimicode-fnos/web/');
++    vi.stubEnv('BASE_URL', '/app/kimicode/web/');
 +    vi.stubGlobal('window', {
-+      location: { pathname: '/app/kimicode-fnos/web/sessions/session-1' },
++      location: { pathname: '/app/kimicode/web/sessions/session-1' },
 +    });
 +
 +    expect(routeLocation().pathname).toBe('/sessions/session-1');
 +  });
 +
 +  it('writes session and administration URLs inside the managed base path', () => {
-+    vi.stubEnv('BASE_URL', '/app/kimicode-fnos/web/');
++    vi.stubEnv('BASE_URL', '/app/kimicode/web/');
 +    const pushState = vi.fn();
-+    const location = { pathname: '/app/kimicode-fnos/web/', search: '' };
++    const location = { pathname: '/app/kimicode/web/', search: '' };
 +    vi.stubGlobal('window', {
 +      location,
 +      history: { pushState },
@@ -57,15 +57,15 @@ index 0000000..df142f3
 +    const route = createSessionRoute(state as never, {} as never);
 +
 +    route.writeSessionUrl('session 1', 'push');
-+    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode-fnos/web/sessions/session%201');
++    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode/web/sessions/session%201');
 +
 +    route.openSessionAdmin();
-+    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode-fnos/web/admin/sessions');
++    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode/web/admin/sessions');
 +
 +    state.mainView = 'chat';
-+    location.pathname = '/app/kimicode-fnos/web/admin/sessions';
++    location.pathname = '/app/kimicode/web/admin/sessions';
 +    route.writeSessionUrl(undefined, 'push');
-+    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode-fnos/web/');
++    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode/web/');
 +  });
 +});
 diff --git a/packages/vite-preset/test/preset.test.ts b/packages/vite-preset/test/preset.test.ts

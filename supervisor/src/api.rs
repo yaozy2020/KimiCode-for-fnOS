@@ -27,8 +27,8 @@ use crate::{
     web_access,
 };
 
-const MOUNT: &str = "/app/kimicode-fnos";
-const WORKSPACE: &str = "/app/kimicode-fnos/web/";
+const MOUNT: &str = "/app/kimicode";
+const WORKSPACE: &str = "/app/kimicode/web/";
 const WORKSPACE_UNAVAILABLE: &str =
     "项目工具系统隔离与 Kimi Web 子路径适配尚未通过 fnOS 真机验收，生产工作台暂未开放";
 const ENGINE_UNAVAILABLE: &str = "尚未启用 Kimi Code，请在服务版本页下载并启用可用版本";
@@ -430,7 +430,7 @@ pub fn router(app: App) -> Router {
     Router::new()
         .nest(MOUNT, site)
         .route(
-            "/app/kimicode-fnos/",
+            "/app/kimicode/",
             get(static_file).layer(middleware::from_fn_with_state(app.clone(), gateway)),
         )
         .with_state(app)
@@ -1291,7 +1291,7 @@ async fn static_file(State(app): State<App>, request: Request) -> Result<Respons
     let Some(root) = app.config.static_root.as_deref() else {
         return Err(unavailable("管理页面资源未安装"));
     };
-    let relative = if request.uri().path() == "/app/kimicode-fnos/" {
+    let relative = if request.uri().path() == "/app/kimicode/" {
         ""
     } else {
         request.uri().path().trim_start_matches('/')
@@ -1445,7 +1445,7 @@ mod tests {
                 } else {
                     Method::GET
                 })
-                .uri("/app/kimicode-fnos/api/web-access")
+                .uri("/app/kimicode/api/web-access")
                 .header(header::HOST, "127.0.0.1")
                 .header(header::ORIGIN, "http://127.0.0.1")
                 .header(header::CONTENT_TYPE, "application/json");
@@ -1548,7 +1548,7 @@ mod tests {
         let blocked_port = occupied.local_addr().unwrap().port();
         let request = Request::builder()
             .method(Method::POST)
-            .uri("/app/kimicode-fnos/api/web-access")
+            .uri("/app/kimicode/api/web-access")
             .header(header::HOST, "127.0.0.1")
             .header(header::ORIGIN, "http://127.0.0.1")
             .header(header::CONTENT_TYPE, "application/json")
@@ -1629,7 +1629,7 @@ mod tests {
         let router = router(app.clone());
         let request = Request::builder()
             .method(Method::DELETE)
-            .uri("/app/kimicode-fnos/api/project")
+            .uri("/app/kimicode/api/project")
             .header(header::HOST, "127.0.0.1")
             .header(header::ORIGIN, "http://127.0.0.1")
             .header(header::CONTENT_TYPE, "application/json")
@@ -1660,7 +1660,7 @@ mod tests {
         );
         headers.insert(
             header::REFERER,
-            HeaderValue::from_static("https://nas.example.test/app/kimicode-fnos/"),
+            HeaderValue::from_static("https://nas.example.test/app/kimicode/"),
         );
         headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
         headers
@@ -1714,7 +1714,7 @@ mod tests {
             ("missing referer", None, None, None, None),
             (
                 "mismatched referer",
-                Some("https://attacker.example.test/app/kimicode-fnos/"),
+                Some("https://attacker.example.test/app/kimicode/"),
                 None,
                 None,
                 None,
@@ -1722,28 +1722,28 @@ mod tests {
             ("malformed referer", Some("not-a-url"), None, None, None),
             (
                 "forwarded host mismatch",
-                Some("https://nas.example.test/app/kimicode-fnos/"),
+                Some("https://nas.example.test/app/kimicode/"),
                 Some("attacker.example.test"),
                 Some("https"),
                 None,
             ),
             (
                 "forwarded proto missing",
-                Some("https://nas.example.test/app/kimicode-fnos/"),
+                Some("https://nas.example.test/app/kimicode/"),
                 Some("nas.example.test"),
                 None,
                 None,
             ),
             (
                 "forwarded proto mismatch",
-                Some("https://nas.example.test/app/kimicode-fnos/"),
+                Some("https://nas.example.test/app/kimicode/"),
                 Some("nas.example.test"),
                 Some("http"),
                 None,
             ),
             (
                 "cross-site fetch metadata",
-                Some("https://nas.example.test/app/kimicode-fnos/"),
+                Some("https://nas.example.test/app/kimicode/"),
                 None,
                 None,
                 Some("cross-site"),

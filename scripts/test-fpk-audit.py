@@ -127,6 +127,11 @@ class SignatureTests(unittest.TestCase):
 
 
 class DesktopEntryTests(unittest.TestCase):
+    def test_source_manifest_uses_kimicode_with_unchanged_display_name(self):
+        manifest = audit.manifest_info((ROOT / 'app/manifest').read_bytes())
+        self.assertEqual(manifest['appname'], 'kimicode')
+        self.assertEqual(manifest['display_name'], 'Kimi Code')
+
     def test_audit_rejects_editable_admin_visibility(self):
         config = json.loads((ROOT / 'app/ui/config').read_bytes())
         for entry in config['.url'].values():
@@ -140,7 +145,7 @@ class InstallPhaseTests(unittest.TestCase):
     def test_install_init_does_not_require_or_create_platform_paths(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             root = Path(directory)
-            env = {'PATH': '/usr/bin:/bin', 'TRIM_APPNAME': 'kimicode-fnos',
+            env = {'PATH': '/usr/bin:/bin', 'TRIM_APPNAME': 'kimicode',
                    'TRIM_UID': str(os.geteuid()), 'TRIM_PKGVAR': str(root / 'not-created-var'),
                    'TRIM_APPDEST': str(root / 'not-created-target'),
                    'TRIM_DATA_SHARE_PATHS': str(root / 'not-created-share')}
@@ -149,22 +154,17 @@ class InstallPhaseTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(list(root.iterdir()), [], 'install_init must leave platform paths untouched')
 
-    def test_migration_accepts_the_platform_var_symlink(self):
+    def test_moved_private_data_is_not_silently_recreated(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
-            root = Path(directory).resolve()
-            (root / 'new').mkdir()
-            payload = root / 'old-appdata'
-            (payload / 'private').mkdir(parents=True)
-            (payload / 'private').chmod(0o700)
-            (payload / 'private/sentinel').write_text('legacy data')
-            (root / 'old').symlink_to(payload, target_is_directory=True)
-            script = 'set -euo pipefail; source "$1"; data_root="$KIMICODE_TEST_ROOT/new"; private="$data_root/private"; migrate_legacy_data'
-            result = subprocess.run(['bash', '-c', script, 'test', str(ROOT / 'cmd/lifecycle')],
-                                    env={'PATH': '/usr/bin:/bin', 'KIMICODE_TEST_ROOT': str(root)},
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue((root / 'new/private/sentinel').exists(), 'the platform var symlink must not silently skip migration')
-            self.assertEqual((root / 'new/private/sentinel').read_text(), 'legacy data')
+            root = Path(directory)
+            marker = root / '.kimicode-fnos-migrated'
+            marker.write_text('')
+            script = 'set -euo pipefail; source "$1"; data_root="$2"; private="$2/private"; cache="$2/cache"; prepare_data'
+            result = subprocess.run(['bash', '-c', script, 'test', str(ROOT / 'cmd/lifecycle'), str(root)],
+                                    env={'PATH': '/usr/bin:/bin'}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('私有数据曾迁出', result.stderr)
+            self.assertEqual(list(root.iterdir()), [marker])
 
     def test_install_callback_still_rejects_absent_platform_data(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:

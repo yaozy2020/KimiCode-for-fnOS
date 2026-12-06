@@ -182,7 +182,7 @@ def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
     page.on('console',lambda msg:console_errors.append(sanitize(msg.text))
             if msg.type=='error' and 'WebSocket' in msg.text else None)
     with page.expect_response(lambda resp:'/instance/' in resp.url and '/api/v1/meta' in resp.url and resp.status==200,timeout=15000):
-        page.goto(proxy.origin()+'/app/kimicode-fnos/web/')
+        page.goto(proxy.origin()+'/app/kimicode/web/')
     assert page.evaluate('async () => { await WebAssembly.compile(Uint8Array.of(0,97,115,109,1,0,0,0)); return true; }'),'native syntax rendering requires WebAssembly under the workspace CSP'
     # DevTools permits eval by default, including synchronous scripts it invokes.
     # Explicitly disable that privilege when checking the document's actual CSP.
@@ -240,20 +240,20 @@ def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
     assert not socket['query'],socket['url']
     assert not socket['closed'] and not socket['errors'],socket
     assert socket['pings']>=3 and socket['pongs']>=socket['pings'],socket
-    assert re.search('/app/kimicode-fnos/web/instance/[0-9a-f-]+/api/v1/ws$',socket['url']),socket['url']
+    assert re.search('/app/kimicode/web/instance/[0-9a-f-]+/api/v1/ws$',socket['url']),socket['url']
     assert not toasts,toasts
     assert not console_errors,console_errors
     assert not api_failures,api_failures
     page.locator('input.file-input-hidden[type="file"]').set_input_files(str(project/'native.txt'))
     page.locator('.attachment-pill[data-attachment-name="native.txt"]').wait_for(state='visible',timeout=15000)
     state='local-plugin-callback'
-    page.evaluate('state => sessionStorage.setItem("kimicode-fnos.fnos-file-authorization",JSON.stringify({state,time:Date.now()}))',state)
-    query=urlencode({'method':'pickUserFile','state':state,'status':'success','appName':'kimicode-fnos','path':json.dumps([str(project/'sentinel')])})
+    page.evaluate('state => sessionStorage.setItem("kimicode.fnos-file-authorization",JSON.stringify({state,time:Date.now()}))',state)
+    query=urlencode({'method':'pickUserFile','state':state,'status':'success','appName':'kimicode','path':json.dumps([str(project/'sentinel')])})
     def delay_session_boot(route):
         time.sleep(2);route.continue_()
     page.route('**/api/v1/sessions',delay_session_boot)
     with page.expect_response(lambda resp:'/api/v1/files' in resp.url and resp.status==200,timeout=40000) as callback_upload:
-        page.goto(proxy.origin()+'/app/kimicode-fnos/web/?'+query)
+        page.goto(proxy.origin()+'/app/kimicode/web/?'+query)
     attachment=page.locator('.attachment-pill[data-attachment-name="sentinel"]')
     attachment.wait_for(state='visible',timeout=40000)
     assert page.locator('.fnos-notice').get_by_text('已将 sentinel 添加到当前消息。',exact=True).is_visible()
@@ -342,11 +342,11 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             if content_type: headers['Content-Type']=content_type
             if isinstance(body,Path):
                 headers['Content-Length']=str(body.stat().st_size)
-                with body.open('rb') as file: conn.request(method or 'POST','/app/kimicode-fnos'+path,file,headers)
+                with body.open('rb') as file: conn.request(method or 'POST','/app/kimicode'+path,file,headers)
             else:
                 data=body if isinstance(body,bytes) else None if body is None else json.dumps(body).encode()
                 if data is not None and not content_type: headers['Content-Type']='application/json'
-                conn.request(method or ('GET' if data is None else 'POST'),'/app/kimicode-fnos'+path,data,headers)
+                conn.request(method or ('GET' if data is None else 'POST'),'/app/kimicode'+path,data,headers)
             resp=conn.getresponse();data=resp.read();response_headers=dict(resp.getheaders());conn.close()
             assert resp.status==expected,(path,resp.status,sanitize(data.decode(errors='replace')))
             result=data if raw else json.loads(data) if data else None
@@ -369,7 +369,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             assert request('/api/plugin/fnos/file',{'path':str(project/'sentinel')},raw=True)==b'untouched'
             assert request('/api/plugin/fnos/file',{'path':str(second/'sentinel-two')},raw=True)==b'second workspace'
             request('/api/plugin/fnos/file',{'path':str(project.parent/'outside.txt')},expected=403)
-            multipart_boundary='----kimicode-fnos-fnOS-file-test'
+            multipart_boundary='----kimicode-fnOS-file-test'
             multipart=(f'--{multipart_boundary}\r\nContent-Disposition: form-data; name="file"; filename="sentinel.txt"\r\n'
                        'Content-Type: text/plain\r\n\r\n').encode()+b'native attachment\r\n'+f'\r\n--{multipart_boundary}--\r\n'.encode()
             upload=request(api+'/files',multipart,content_type=f'multipart/form-data; boundary={multipart_boundary}')
@@ -382,13 +382,13 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             if probe and expected_version not in probed:
                 probed.add(expected_version)
                 oauth_flow(api)
-            with closing(websocket.create_connection(origin.replace('http:', 'ws:')+'/app/kimicode-fnos'+api+'/ws',header=HEADERS,origin=origin,timeout=5)) as ws:
+            with closing(websocket.create_connection(origin.replace('http:', 'ws:')+'/app/kimicode'+api+'/ws',header=HEADERS,origin=origin,timeout=5)) as ws:
                 assert ws.getstatus()==101
             # A malformed bearer offer is not echoed or relayed. Valid offers are
             # covered by the browser and Rust regressions; the engine token stays
             # server-side regardless of the client-provided credential.
             conn=http.client.HTTPConnection(urlsplit(origin).netloc,timeout=5)
-            conn.request('GET','/app/kimicode-fnos'+api+'/ws',headers={**HEADERS,'Origin':origin,
+            conn.request('GET','/app/kimicode'+api+'/ws',headers={**HEADERS,'Origin':origin,
                 'Upgrade':'websocket','Connection':'Upgrade',
                 'Sec-WebSocket-Key':'dGhlIHNhbXBsZSBub25jZQ==','Sec-WebSocket-Version':'13',
                 'Sec-WebSocket-Protocol':'kimi-code.bearer.probe-invalid'})
@@ -420,38 +420,38 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                 assert response.status==expected,(path,response.status,sanitize(data.decode(errors='replace')))
                 return data,result_headers
             def log_in(password, expected=303):
-                html,_=direct('/app/kimicode-fnos/web/_login')
+                html,_=direct('/app/kimicode/web/_login')
                 csrf=re.search(rb'name="csrf" value="([a-f0-9]+)"',html)[1].decode()
-                return direct('/app/kimicode-fnos/web/_login',urlencode({'csrf':csrf,'password':password,'next':'/app/kimicode-fnos/web/'}),expected=expected)
+                return direct('/app/kimicode/web/_login',urlencode({'csrf':csrf,'password':password,'next':'/app/kimicode/web/'}),expected=expected)
             def assert_unauthorized_ws(path,cookie=None):
                 try:
-                    ws=websocket.create_connection(lan.replace('http:','ws:')+'/app/kimicode-fnos'+path+'/ws',
+                    ws=websocket.create_connection(lan.replace('http:','ws:')+'/app/kimicode'+path+'/ws',
                         origin=lan,cookie=cookie,header=HEADERS,timeout=5)
                 except websocket.WebSocketBadStatusException as error:
                     assert error.status_code==401,error.status_code
                 else:
                     ws.close();raise AssertionError('LAN websocket accepted unauthenticated access')
-            html,_=direct('/app/kimicode-fnos/web/')
+            html,_=direct('/app/kimicode/web/')
             assert b'fnos-instance' in html and b'/plugins/fnos/client.js' not in html
-            for path in ('/app/kimicode-fnos/','/app/kimicode-fnos/api/status','/app/kimicode-fnos/api/web-access','/app/kimicode-fnos/api/project'):
+            for path in ('/app/kimicode/','/app/kimicode/api/status','/app/kimicode/api/web-access','/app/kimicode/api/project'):
                 direct(path,expected=404,headers=HEADERS)
-            direct('/app/kimicode-fnos'+api+'/meta')
+            direct('/app/kimicode'+api+'/meta')
             boundary='fnos-lan-large-upload';payload=b'x'*(34*1024*1024)
             multipart=(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="large.bin"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode()
                        +payload+f'\r\n--{boundary}--\r\n'.encode())
-            uploaded,_=direct('/app/kimicode-fnos'+api+'/files',multipart,content_type=f'multipart/form-data; boundary={boundary}')
+            uploaded,_=direct('/app/kimicode'+api+'/files',multipart,content_type=f'multipart/form-data; boundary={boundary}')
             file_id=json.loads(uploaded)['data']['id']
-            downloaded,_=direct('/app/kimicode-fnos'+api+'/files/'+file_id)
+            downloaded,_=direct('/app/kimicode'+api+'/files/'+file_id)
             assert downloaded==payload
-            direct('/app/kimicode-fnos'+api+'/files/'+file_id,method='DELETE')
-            with closing(websocket.create_connection(lan.replace('http:','ws:')+'/app/kimicode-fnos'+api+'/ws',origin=lan,timeout=5)) as ws:
+            direct('/app/kimicode'+api+'/files/'+file_id,method='DELETE')
+            with closing(websocket.create_connection(lan.replace('http:','ws:')+'/app/kimicode'+api+'/ws',origin=lan,timeout=5)) as ws:
                 assert ws.getstatus()==101
             request('/api/web-access',{'port':5494,'auth_enabled':True,'password':'fnos-web-test-pass'},expected=409)
             request('/api/service/stop',{},expected=204)
             with sync_playwright() as tool:
                 browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
                 admin=browser.new_context(extra_http_headers=HEADERS,viewport={'width':390,'height':844})
-                page=admin.new_page();page.goto(origin+'/app/kimicode-fnos/#overview')
+                page=admin.new_page();page.goto(origin+'/app/kimicode/#overview')
                 page.locator('#web-access-enabled').wait_for()
                 page.locator('#web-access-enabled').check()
                 page.locator('#web-access-password').fill('fnos-web-test-pass')
@@ -466,7 +466,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             current=request('/api/web-access')
             assert current['auth_enabled'] is True and current['password_configured'] is True
             assert 'fnos-web-test-pass' not in json.dumps(current)
-            direct('/app/kimicode-fnos'+api+'/meta',expected=401,headers=HEADERS)
+            direct('/app/kimicode'+api+'/meta',expected=401,headers=HEADERS)
             assert_unauthorized_ws(api)
             log_in('wrong-web-pass',expected=401)
             with sync_playwright() as tool:
@@ -481,12 +481,12 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                 workbench.on('websocket',track)
                 workbench.on('response',lambda response: failures.append((urlsplit(response.url).path,response.status)) if response.status>=400 else None)
                 workbench.on('pageerror',lambda error: failures.append(sanitize(str(error))))
-                workbench.goto(lan+'/app/kimicode-fnos/web/')
+                workbench.goto(lan+'/app/kimicode/web/')
                 workbench.get_by_role('heading',name='登录 Kimi Web').wait_for()
                 assert workbench.evaluate('document.documentElement.scrollWidth <= innerWidth')
                 workbench.locator('#password').fill('fnos-web-test-pass')
                 with workbench.expect_response(lambda response:'/api/v1/meta' in response.url and response.status==200,timeout=15000):
-                    with workbench.expect_response(lambda response:urlsplit(response.url).path=='/app/kimicode-fnos/web/_login' and response.request.method=='POST') as submitted:
+                    with workbench.expect_response(lambda response:urlsplit(response.url).path=='/app/kimicode/web/_login' and response.request.method=='POST') as submitted:
                         workbench.get_by_role('button',name='登录工作台',exact=True).click()
                     assert submitted.value.status==303,{'status':submitted.value.status,'body':sanitize(submitted.value.text()),'origin':submitted.value.request.headers.get('origin'),'fetch_site':submitted.value.request.headers.get('sec-fetch-site')}
                 skip=workbench.get_by_role('button',name=re.compile('^(Skip|跳过)$'))
@@ -497,18 +497,18 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                 workbench.wait_for_timeout(10000)
                 assert not sockets[0]['closed'] and sockets[0]['received']>0 and not failures,(sockets,failures)
                 assert workbench.locator('.fnos-nas-button').count()==0
-                cookies=visitor.cookies(lan+'/app/kimicode-fnos/web/')
-                entry=next(item for item in cookies if item['name']=='kimicode-fnos_web_session')
+                cookies=visitor.cookies(lan+'/app/kimicode/web/')
+                entry=next(item for item in cookies if item['name']=='kimicode_web_session')
                 assert entry['httpOnly'] is True and entry['sameSite']=='Strict'
-                cookie='kimicode-fnos_web_session='+entry['value']
-                direct('/app/kimicode-fnos'+api+'/meta',cookie=cookie)
-                with closing(websocket.create_connection(lan.replace('http:','ws:')+'/app/kimicode-fnos'+api+'/ws',origin=lan,cookie=cookie,timeout=5)) as ws:
+                cookie='kimicode_web_session='+entry['value']
+                direct('/app/kimicode'+api+'/meta',cookie=cookie)
+                with closing(websocket.create_connection(lan.replace('http:','ws:')+'/app/kimicode'+api+'/ws',origin=lan,cookie=cookie,timeout=5)) as ws:
                     assert ws.getstatus()==101
-                    direct('/app/kimicode-fnos/web/_logout','',cookie=cookie,expected=204)
+                    direct('/app/kimicode/web/_logout','',cookie=cookie,expected=204)
                     try:
                         while ws.recv():pass
                     except websocket.WebSocketConnectionClosedException:pass
-                direct('/app/kimicode-fnos'+api+'/meta',cookie=cookie,expected=401)
+                direct('/app/kimicode'+api+'/meta',cookie=cookie,expected=401)
                 assert_unauthorized_ws(api,cookie)
                 browser.close()
             request('/api/service/stop',{},expected=204)
@@ -517,19 +517,19 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             log_in('fnos-web-test-pass',expected=401)
             _,login_headers=log_in('fnos-web-new-pass')
             replacement=login_headers['set-cookie'].split(';')[0]
-            direct('/app/kimicode-fnos'+api+'/meta',cookie=replacement)
+            direct('/app/kimicode'+api+'/meta',cookie=replacement)
             request('/api/service/stop',{},expected=204)
             with sync_playwright() as tool:
                 browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':390,'height':844})
-                page.goto(origin+'/app/kimicode-fnos/#overview');page.locator('#web-access-enabled').uncheck()
+                page.goto(origin+'/app/kimicode/#overview');page.locator('#web-access-enabled').uncheck()
                 page.get_by_role('button',name='保存访问设置',exact=True).click()
                 page.get_by_text('已关闭内网工作台鉴权并清除访问密码。',exact=True).wait_for()
                 cleared=request('/api/web-access')
                 assert cleared['auth_enabled'] is False and cleared['password_configured'] is False
                 browser.close()
             api=start(version,hold=False)
-            direct('/app/kimicode-fnos'+api+'/meta')
+            direct('/app/kimicode'+api+'/meta')
             print('LAN-only proxy, gateway-only management, optional cookie authentication, password rotation, HTTP/WS and mobile UI passed.',flush=True)
             return api
 
@@ -538,7 +538,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             with sync_playwright() as tool:
                 browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
                 context=browser.new_context(extra_http_headers=HEADERS,viewport={'width':1440,'height':900},color_scheme='light')
-                page=context.new_page();page.goto(origin+'/app/kimicode-fnos/#providers')
+                page=context.new_page();page.goto(origin+'/app/kimicode/#providers')
                 page.get_by_role('button',name='新增供应商',exact=True).first.click()
                 page.get_by_role('button',name='DeepSeek',exact=True).click()
                 assert page.locator('#provider-id').input_value()=='deepseek'
@@ -622,7 +622,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                 assert detail['has_api_key'] is False and 'api_key' not in detail,detail
                 context.close()
                 context=browser.new_context(extra_http_headers=HEADERS,viewport={'width':375,'height':812},color_scheme='dark',device_scale_factor=2,is_mobile=True,has_touch=True)
-                page=context.new_page();page.goto(origin+'/app/kimicode-fnos/#providers')
+                page=context.new_page();page.goto(origin+'/app/kimicode/#providers')
                 page.get_by_role('button',name='配置',exact=True).click()
                 page.locator('.provider-advanced > summary').first.wait_for()
                 assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'),'provider form must not overflow a 375px viewport'
@@ -675,7 +675,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             with sync_playwright() as tool:
                 browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1280,'height':900})
-                page.goto(origin+'/app/kimicode-fnos/#providers')
+                page.goto(origin+'/app/kimicode/#providers')
                 pending_details=[]
                 def delay_detail(route):
                     if route.request.method=='GET':pending_details.append(route)
@@ -754,7 +754,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
 
         def attachment_environment_roundtrip(api, model):
             report=b'# Report\n\nFNOS_ATTACHMENT_READ_OK\n'
-            boundary='----kimicode-fnos-fnOS-markdown-test'
+            boundary='----kimicode-fnOS-markdown-test'
             multipart=(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="report.md"\r\n'
                        'Content-Type: text/markdown\r\n\r\n').encode()+report+f'\r\n--{boundary}--\r\n'.encode()
             uploaded=request(api+'/files',multipart,content_type=f'multipart/form-data; boundary={boundary}')['data']
@@ -946,7 +946,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             with sync_playwright() as tool:
                 browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1440,'height':900})
-                page.goto(origin+'/app/kimicode-fnos/#providers')
+                page.goto(origin+'/app/kimicode/#providers')
                 page.get_by_role('button',name='新增供应商',exact=True).first.click()
                 page.locator('#provider-id').fill('a2a-probe-provider')
                 page.locator('#provider-base-url').fill(base)
@@ -1033,7 +1033,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             with sync_playwright() as tool:
                 browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1280,'height':800})
-                page.goto(origin+'/app/kimicode-fnos/#providers')
+                page.goto(origin+'/app/kimicode/#providers')
                 page.get_by_role('button',name='新增供应商',exact=True).first.wait_for()
                 assert not page.get_by_text('请先启动 Kimi 服务',exact=False).count()
                 page.get_by_role('button',name='新增供应商',exact=True).first.click()
@@ -1064,7 +1064,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             with sync_playwright() as tool:
                 browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1280,'height':800})
-                page.goto(origin+'/app/kimicode-fnos/#providers')
+                page.goto(origin+'/app/kimicode/#providers')
                 row=page.locator('.provider-row').filter(has_text='offline-noop-provider')
                 row.get_by_role('button',name='配置',exact=True).click()
                 page.get_by_role('button',name='保存更改',exact=True).click()
@@ -1081,7 +1081,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             with sync_playwright() as tool:
                 browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':375,'height':812})
-                page.goto(origin+'/app/kimicode-fnos/#authorization')
+                page.goto(origin+'/app/kimicode/#authorization')
                 row=page.locator('.info-row').filter(has_text=str(second))
                 row.get_by_role('button',name='移除授权',exact=True).click()
                 dialog=page.get_by_role('dialog',name='确认移除工作区授权',exact=True)
@@ -1121,7 +1121,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                     selected.append(json.loads(route.request.post_data)['id'])
                     route.fulfill(status=204,body='')
                 page.route('**/api/engines/select',select)
-                page.goto(origin+'/app/kimicode-fnos/')
+                page.goto(origin+'/app/kimicode/')
                 page.get_by_role('button',name='管理',exact=True).click()
                 assert page.locator('dialog[open]').count()==0,'service versions must stay inline'
                 page.locator('.engine-row').first.wait_for()
@@ -1251,7 +1251,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                 for scheme in ('light','dark'):
                     context=browser.new_context(extra_http_headers=HEADERS,viewport=viewport,color_scheme=scheme,device_scale_factor=2 if label=='mobile' else 1,is_mobile=label=='mobile',has_touch=label=='mobile')
                     page=context.new_page()
-                    page.goto(origin+'/app/kimicode-fnos/')
+                    page.goto(origin+'/app/kimicode/')
                     page.get_by_text('尚未下载版本',exact=True).wait_for()
                     # Surfaces key off html[data-theme]; mirror the emulated scheme onto the attribute so both mechanisms agree.
                     page.evaluate('scheme => { document.documentElement.dataset.theme = scheme }',scheme)
@@ -1313,7 +1313,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
         with sync_playwright() as tool:
             browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
             page=browser.new_page(extra_http_headers=HEADERS)
-            page.goto(origin+'/app/kimicode-fnos/')
+            page.goto(origin+'/app/kimicode/')
             page.get_by_text('项目授权',exact=True).click()
             page.get_by_text('已授权工作区',exact=True).wait_for()
             for item in projects: page.get_by_text(str(item),exact=True).wait_for(state='visible')

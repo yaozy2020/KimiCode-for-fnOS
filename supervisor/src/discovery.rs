@@ -1202,7 +1202,7 @@ mod tests {
         let send = |router: Router, method: axum::http::Method, body: Value| async move {
             let req = axum::http::Request::builder()
                 .method(method)
-                .uri("/app/kimicode-fnos/api/providers:discover")
+                .uri("/app/kimicode/api/providers:discover")
                 .header(header::HOST, "127.0.0.1")
                 .header(header::ORIGIN, "http://127.0.0.1")
                 .header(header::CONTENT_TYPE, "application/json")
@@ -1289,7 +1289,7 @@ mod tests {
         let send = |router: Router, body: Value| async move {
             let req = axum::http::Request::builder()
                 .method(axum::http::Method::POST)
-                .uri("/app/kimicode-fnos/api/providers:discover")
+                .uri("/app/kimicode/api/providers:discover")
                 .header(header::HOST, "127.0.0.1")
                 .header(header::ORIGIN, "http://127.0.0.1")
                 .header(header::CONTENT_TYPE, "application/json")

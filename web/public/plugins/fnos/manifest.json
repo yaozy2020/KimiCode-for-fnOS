@@ -2,6 +2,6 @@
   "id": "fnos",
   "name": "飞牛工作区与文件通道",
   "version": "0.1.0",
-  "client": "/app/kimicode-fnos/plugins/fnos/client.js",
+  "client": "/app/kimicode/plugins/fnos/client.js",
   "capabilities": ["workspace-state", "nas-file-upload"]
 }

@@ -23,9 +23,9 @@ use crate::{
     proxy,
 };
 
-const PREFIX: &str = "/app/kimicode-fnos/web";
-const LOGIN: &str = "/app/kimicode-fnos/web/_login";
-const COOKIE: &str = "kimicode-fnos_web_session";
+const PREFIX: &str = "/app/kimicode/web";
+const LOGIN: &str = "/app/kimicode/web/_login";
+const COOKIE: &str = "kimicode_web_session";
 const SESSION_TTL: Duration = Duration::from_secs(4 * 60 * 60);
 const LOGIN_TTL: Duration = Duration::from_secs(10 * 60);
 const LIMIT: usize = 128;
@@ -271,16 +271,16 @@ pub fn router(app: App) -> Router {
     Router::new()
         .route(
             "/",
-            get(|| async { Redirect::temporary("/app/kimicode-fnos/web/") }),
+            get(|| async { Redirect::temporary("/app/kimicode/web/") }),
         )
         .route(
             PREFIX,
-            get(|| async { Redirect::temporary("/app/kimicode-fnos/web/") }),
+            get(|| async { Redirect::temporary("/app/kimicode/web/") }),
         )
         .route(LOGIN, get(login_page).post(login))
-        .route("/app/kimicode-fnos/web/_logout", post(logout))
-        .route("/app/kimicode-fnos/web/", any(proxy::handle))
-        .route("/app/kimicode-fnos/web/{*path}", any(proxy::handle))
+        .route("/app/kimicode/web/_logout", post(logout))
+        .route("/app/kimicode/web/", any(proxy::handle))
+        .route("/app/kimicode/web/{*path}", any(proxy::handle))
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(app.clone(), gate))
@@ -372,7 +372,7 @@ async fn gate(State(app): State<App>, mut request: Request, next: Next) -> Respo
             .map_or(state.settings.port, |server| server.port);
         request_origin(request.headers(), port)?;
         let path = request.uri().path();
-        if path != "/" && path != PREFIX && !path.starts_with("/app/kimicode-fnos/web/") {
+        if path != "/" && path != PREFIX && !path.starts_with("/app/kimicode/web/") {
             return Ok(StatusCode::NOT_FOUND.into_response());
         }
         let upgrade = request.headers().contains_key(header::UPGRADE);
@@ -391,7 +391,7 @@ async fn gate(State(app): State<App>, mut request: Request, next: Next) -> Respo
             return Err(ApiError::new(StatusCode::FORBIDDEN, "不接受跨站工作台请求"));
         }
         state.expire();
-        if path != LOGIN && path != "/app/kimicode-fnos/web/_logout" {
+        if path != LOGIN && path != "/app/kimicode/web/_logout" {
             let grant = if state.settings.auth_enabled {
                 session_cookie(request.headers())
                     .and_then(|token| state.sessions.get(token))
@@ -475,17 +475,17 @@ fn password_matches(expected: &str, actual: &str) -> bool {
 
 fn safe_next(value: &str) -> String {
     if value.len() <= 4096
-        && value.starts_with("/app/kimicode-fnos/web/")
+        && value.starts_with("/app/kimicode/web/")
         && !value.contains(['\\', '\r', '\n', '%'])
         && !value.starts_with(LOGIN)
-        && !value.starts_with("/app/kimicode-fnos/web/_logout")
+        && !value.starts_with("/app/kimicode/web/_logout")
         && !value
             .split(['/', '?', '#'])
             .any(|part| matches!(part, "." | ".."))
     {
         value.to_owned()
     } else {
-        "/app/kimicode-fnos/web/".to_owned()
+        "/app/kimicode/web/".to_owned()
     }
 }
 
@@ -538,7 +538,7 @@ async fn login_page(
     request: Request,
 ) -> Result<Response, ApiError> {
     if !app.web_access.0.lock().await.settings.auth_enabled {
-        return Ok(Redirect::to("/app/kimicode-fnos/web/").into_response());
+        return Ok(Redirect::to("/app/kimicode/web/").into_response());
     }
     let next = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
         .find(|(name, _)| name == "next")
@@ -563,7 +563,7 @@ async fn login(
     let mut state = app.web_access.0.lock().await;
     state.expire();
     if !state.settings.auth_enabled {
-        return Ok(Redirect::to("/app/kimicode-fnos/web/").into_response());
+        return Ok(Redirect::to("/app/kimicode/web/").into_response());
     }
     if !state
         .challenges
@@ -648,7 +648,7 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Response {
     response.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_static(
-            "kimicode-fnos_web_session=; Path=/app/kimicode-fnos/web/; HttpOnly; SameSite=Strict; Max-Age=0",
+            "kimicode_web_session=; Path=/app/kimicode/web/; HttpOnly; SameSite=Strict; Max-Age=0",
         ),
     );
     response
@@ -815,11 +815,11 @@ mod tests {
         let (_root, app) = app(Settings::default()).await;
         let router = router(app);
         for path in [
-            "/app/kimicode-fnos/",
-            "/app/kimicode-fnos/api/status",
-            "/app/kimicode-fnos/api/web-access",
-            "/app/kimicode-fnos/api/project",
-            "/app/kimicode-fnos/plugins/fnos/client.js",
+            "/app/kimicode/",
+            "/app/kimicode/api/status",
+            "/app/kimicode/api/web-access",
+            "/app/kimicode/api/project",
+            "/app/kimicode/plugins/fnos/client.js",
             "/api/status",
         ] {
             let mut request = request(path, None);
@@ -838,7 +838,7 @@ mod tests {
         let response = router.clone().oneshot(request("/", None)).await.unwrap();
         assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
         let response = router
-            .oneshot(request("/app/kimicode-fnos/web/", None))
+            .oneshot(request("/app/kimicode/web/", None))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -897,7 +897,7 @@ mod tests {
         let router = router(app.clone());
         let response = router
             .clone()
-            .oneshot(request("/app/kimicode-fnos/web/sessions/example", None))
+            .oneshot(request("/app/kimicode/web/sessions/example", None))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -908,7 +908,7 @@ mod tests {
                 .starts_with(LOGIN)
         );
         for upgrade in [false, true] {
-            let mut request = request("/app/kimicode-fnos/web/api/v1/ws", None);
+            let mut request = request("/app/kimicode/web/api/v1/ws", None);
             if upgrade {
                 request
                     .headers_mut()
@@ -922,7 +922,7 @@ mod tests {
                 StatusCode::UNAUTHORIZED
             );
         }
-        let wrong = login_request(&router, "wrong-password", "/app/kimicode-fnos/web/").await;
+        let wrong = login_request(&router, "wrong-password", "/app/kimicode/web/").await;
         assert_eq!(
             router.clone().oneshot(wrong).await.unwrap().status(),
             StatusCode::UNAUTHORIZED
@@ -930,14 +930,14 @@ mod tests {
         let valid = login_request(
             &router,
             "fnos-test-pass",
-            "/app/kimicode-fnos/web/sessions/example",
+            "/app/kimicode/web/sessions/example",
         )
         .await;
         let response = router.clone().oneshot(valid).await.unwrap();
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(
             response.headers()[header::LOCATION],
-            "/app/kimicode-fnos/web/sessions/example"
+            "/app/kimicode/web/sessions/example"
         );
         let set_cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
         assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"));
@@ -946,13 +946,13 @@ mod tests {
         assert_eq!(
             router
                 .clone()
-                .oneshot(request("/app/kimicode-fnos/web/api/v1/meta", Some(&cookie)))
+                .oneshot(request("/app/kimicode/web/api/v1/meta", Some(&cookie)))
                 .await
                 .unwrap()
                 .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
-        let mut duplicate = request("/app/kimicode-fnos/web/api/v1/meta", Some(&cookie));
+        let mut duplicate = request("/app/kimicode/web/api/v1/meta", Some(&cookie));
         duplicate
             .headers_mut()
             .append(header::COOKIE, cookie.parse().unwrap());
@@ -970,7 +970,7 @@ mod tests {
             .next()
             .unwrap()
             .clone();
-        let mut logout = request("/app/kimicode-fnos/web/_logout", Some(&cookie));
+        let mut logout = request("/app/kimicode/web/_logout", Some(&cookie));
         *logout.method_mut() = Method::POST;
         assert_eq!(
             router.clone().oneshot(logout).await.unwrap().status(),
@@ -979,7 +979,7 @@ mod tests {
         assert!(grant.closed.is_cancelled());
         assert_eq!(
             router
-                .oneshot(request("/app/kimicode-fnos/web/api/v1/meta", Some(&cookie)))
+                .oneshot(request("/app/kimicode/web/api/v1/meta", Some(&cookie)))
                 .await
                 .unwrap()
                 .status(),
@@ -1020,17 +1020,17 @@ mod tests {
     fn login_redirects_stay_inside_the_workspace() {
         for next in [
             "//evil.example",
-            "/app/kimicode-fnos/web/../../api/status",
-            "/app/kimicode-fnos/web/%2f%2fevil",
-            "/app/kimicode-fnos/web/\\evil",
-            "/app/kimicode-fnos/web/_login",
-            "/app/kimicode-fnos/",
+            "/app/kimicode/web/../../api/status",
+            "/app/kimicode/web/%2f%2fevil",
+            "/app/kimicode/web/\\evil",
+            "/app/kimicode/web/_login",
+            "/app/kimicode/",
         ] {
-            assert_eq!(safe_next(next), "/app/kimicode-fnos/web/");
+            assert_eq!(safe_next(next), "/app/kimicode/web/");
         }
         assert_eq!(
-            safe_next("/app/kimicode-fnos/web/sessions/test?view=chat"),
-            "/app/kimicode-fnos/web/sessions/test?view=chat"
+            safe_next("/app/kimicode/web/sessions/test?view=chat"),
+            "/app/kimicode/web/sessions/test?view=chat"
         );
     }
 }

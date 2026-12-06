@@ -77,53 +77,45 @@ def check(fpk):
         finally:
             if data.exists():
                 hook('main', 'stop')
-        migration_check(root)
+        package_identity_check(root)
 
 
-def migration_check(package):
-    root = package / 'migration-case'
+def package_identity_check(package):
+    root = package / 'identity-case'
     root.mkdir()
-    old = root / 'old-appdata'
-    old.mkdir()
-    (root / 'old').symlink_to(old, target_is_directory=True)
-    for name in ['private', 'private/kimi', 'cache', 'snapshots']:
-        (old / name).mkdir()
-        (old / name).chmod(0o700)
-    marker = old / 'private/kimi/sentinel'
-    marker.write_text('legacy account/session sentinel')
-    env = {'PATH': '/usr/bin:/bin', 'KIMICODE_TEST_ROOT': str(root),
+    foreign = root / 'foreign-appdata'
+    (foreign / 'private').mkdir(parents=True)
+    sentinel = foreign / 'private/data'
+    sentinel.write_text('separate package data')
+    (root / 'old').symlink_to(foreign, target_is_directory=True)
+    env = {'PATH': '/usr/bin:/bin', 'TRIM_APPNAME': 'kimicode', 'KIMICODE_TEST_ROOT': str(root),
            'TRIM_DATA_SHARE_PATHS': str(root / 'share')}
 
-    def hook(name, expected=0):
-        result = subprocess.run([str(package / 'cmd' / name)], env=env,
+    def hook(name, expected=0, **extra):
+        result = subprocess.run([str(package / 'cmd' / name)], env=env | extra,
                                 capture_output=True, text=True, timeout=40)
         assert result.returncode == expected, (name, result.returncode, result.stderr)
+        return result
 
     hook('install_init')
-    assert marker.read_text() == 'legacy account/session sentinel'
-    assert not (root / 'new').exists(), 'pre-install must not migrate legacy data'
+    assert not (root / 'new').exists(), 'pre-install must not create platform paths'
     (root / 'target').symlink_to(package / 'target', target_is_directory=True)
-    (root / 'new').mkdir()
+    data = root / 'new'
+    data.mkdir()
     (root / 'share').mkdir()
-    # A recorded old service blocks migration until it has been stopped.
-    (old / 'runtime').mkdir()
-    (old / 'runtime/supervisor.pid').write_text('synthetic running record')
-    hook('install_callback', expected=1)
-    assert marker.exists() and not (root / 'new/private').exists()
-    (old / 'runtime/supervisor.pid').unlink()
+    assert '应用名称无效' in hook('install_callback', 1, TRIM_APPNAME='kimicode-fnos').stderr
+    marker = data / '.kimicode-fnos-migrated'
+    marker.touch()
+    assert '私有数据曾迁出' in hook('install_callback', 1).stderr
+    assert not (data / 'private').exists()
+    marker.unlink()
     hook('install_callback')
-    migrated = root / 'new/private/kimi/sentinel'
-    assert migrated.read_text() == 'legacy account/session sentinel' and not marker.exists()
+    saved = data / 'private/kimi/sentinel'
+    saved.write_text('data of kimicode')
     hook('install_callback')
-    assert migrated.read_text() == 'legacy account/session sentinel', 'repeated callback must preserve migrated data'
-    # If the old application creates new data after migration, fail without
-    # overwriting either copy or pretending the second migration succeeded.
-    (old / 'private').mkdir()
-    (old / 'private/new-data').write_text('new legacy data')
-    hook('install_callback', expected=1)
-    assert migrated.read_text() == 'legacy account/session sentinel'
-    assert (old / 'private/new-data').read_text() == 'new legacy data'
-    print('Install phases passed: pre-install with absent platform paths, deferred migration, old-service guard, repeated callback and conflict preservation.')
+    assert saved.read_text() == 'data of kimicode'
+    assert sentinel.read_text() == 'separate package data'
+    print('Packaged identity checks passed: foreign identity rejected, migrated-out data guarded, existing and separate package data retained.')
 
 
 if __name__ == '__main__':

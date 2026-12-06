@@ -19,7 +19,7 @@ const address = computed(() => {
   const parts = location.hostname.split('.').map(Number)
   const privateHost = parts.length === 4 && parts.every(part => Number.isInteger(part) && part >= 0 && part <= 255)
     && (parts[0] === 10 || parts[0] === 127 || (parts[0] === 192 && parts[1] === 168) || (parts[0] === 172 && parts[1]! >= 16 && parts[1]! <= 31))
-  return privateHost ? `http://${location.hostname}:${activePort}/app/kimicode-fnos/web/` : null
+  return privateHost ? `http://${location.hostname}:${activePort}/app/kimicode/web/` : null
 })
 
 async function refresh(): Promise<void> {
@@ -74,7 +74,7 @@ watch(() => props.stopped, () => { void refresh() }, { immediate: true })
       <div v-if="state?.error" class="notice notice-warn" role="status">{{ state.error }}</div>
       <template v-if="state?.listening_port">
         <p v-if="address" class="card-note"><a :href="address" target="_blank" rel="noopener noreferrer">打开内网工作台<span class="sr-only">（在新窗口打开）</span></a><br /><code class="web-access-address">{{ address }}</code></p>
-        <p v-else class="card-note">内网地址：<code class="web-access-address">http://NAS内网IP:{{ state.listening_port }}/app/kimicode-fnos/web/</code></p>
+        <p v-else class="card-note">内网地址：<code class="web-access-address">http://NAS内网IP:{{ state.listening_port }}/app/kimicode/web/</code></p>
       </template>
       <p v-else-if="!loading && state && !state.error" class="card-note">此运行环境未开启独立反代监听。</p>
       <p class="card-note">飞牛网关入口沿用管理员身份，无需重复输入此密码；“从 NAS 选择”仍需从飞牛入口使用，普通附件上传不受影响。</p>
@@ -86,7 +86,7 @@ watch(() => props.stopped, () => { void refresh() }, { immediate: true })
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7" /></svg>
           </span>
         </summary>
-        <form aria-labelledby="web-access-title" method="post" action="/app/kimicode-fnos/api/web-access" @submit.prevent="save">
+        <form aria-labelledby="web-access-title" method="post" action="/app/kimicode/api/web-access" @submit.prevent="save">
           <fieldset :disabled="!editable" class="web-access-fields">
             <legend class="sr-only">内网反代设置</legend>
             <div class="field">

@@ -320,7 +320,7 @@ async fn fnos_authorized(path: &Path) -> Result<bool, ()> {
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CONNECTION, "close")
         .body(Body::from(
-            r#"{"req":"trim.file.getSharedAccessibleFolders","appName":"kimicode-fnos","data":{}}"#,
+            r#"{"req":"trim.file.getSharedAccessibleFolders","appName":"kimicode","data":{}}"#,
         ))
         .map_err(|_| ())?;
     let response = sender.send_request(request).await.map_err(|_| ())?;

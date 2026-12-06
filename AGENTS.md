@@ -4,7 +4,7 @@
 
 ## 交付边界
 
-- 面向 x86 fnOS 管理员的 `kimicode-fnos` FPK；支持开发者签名，不自动宣称正式稳定版。版本以 `app/manifest` 为准，基线 Web 以 `scripts/kimi-2.9.0.lock` 为准；`workspace_available` / `workspace_message` 必须反映真实能力。
+- 面向 x86 fnOS 管理员的 `kimicode` FPK（展示名 `Kimi Code`）；支持开发者签名，不自动宣称正式稳定版。版本以 `app/manifest` 为准，基线 Web 以 `scripts/kimi-2.9.0.lock` 为准；`workspace_available` / `workspace_message` 必须反映真实能力。
 - 轻量 FPK 不内置引擎，随附适配基线 Web；首装从「服务版本」在线下载并显式启用官方稳定版，不恢复离线包导入或项目签名体系。管理页无引擎也可用，Kimi 登录不是启动条件。
 - 安装使用电脑/手机浏览器 WebUI 或 CLI；签名包是否可在 APP 内安装须以新包真机结果为准，不沿用旧未签名包的 10900 结论。开发者证书和私钥保留在仓库外的受控路径，私钥不入库、不随包分发。
 - 控制台只维护授权列表，原生 Kimi Web 切换工作区；保留原生聊天、上传和编辑器，NAS 选择通过独立插件扩展。独立域名、多人共用和 ARM 不在首版范围。
@@ -25,7 +25,7 @@
 ```bash
 bash scripts/validate.sh
 bash scripts/build.sh
-python3 -B scripts/test-engine-candidate.py scripts/out/kimicode-fnos-<版本>-x86.fpk
+python3 -B scripts/test-engine-candidate.py scripts/out/kimicode-<版本>-x86.fpk
 ```
 
 - `validate` 覆盖源码审计、Python/namespace 回归、Rust fmt/check/test/clippy、安装引导状态回归和 Vue 构建。候选脚本使用实际 FPK、官方引擎、隔离执行器和 Chromium；OAuth 设备码及实际模型调用是可选探测，未运行不得声称通过。

@@ -57,7 +57,7 @@ impl Config {
             "TRIM_PKGVAR",
             "TRIM_APPVAR",
         ])?
-        .unwrap_or_else(|| "/var/apps/kimicode-fnos/var".into());
+        .unwrap_or_else(|| "/var/apps/kimicode/var".into());
         let data = crate::storage::private_dir(&data)?;
         let kimi_home = env_path(&["KIMI_CODE_HOME"])?.unwrap_or_else(|| data.join("kimi"));
         let kimi_home = crate::storage::private_dir(&kimi_home)?;

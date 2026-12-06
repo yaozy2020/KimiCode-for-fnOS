@@ -1157,19 +1157,14 @@ mod tests {
         let app = App::new(config.clone()).await.unwrap();
         let router = crate::api::router(app);
 
-        let (status, list, _) = send_json(
-            &router,
-            Method::GET,
-            "/app/kimicode-fnos/api/providers",
-            None,
-        )
-        .await;
+        let (status, list, _) =
+            send_json(&router, Method::GET, "/app/kimicode/api/providers", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(list["code"], 0);
         assert_eq!(list["data"]["items"], json!([]));
 
         let (status, models, _) =
-            send_json(&router, Method::GET, "/app/kimicode-fnos/api/models", None).await;
+            send_json(&router, Method::GET, "/app/kimicode/api/models", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(models["code"], 0);
         assert_eq!(models["data"]["items"], json!([]));
@@ -1177,7 +1172,7 @@ mod tests {
         let (status, created, created_text) = send_json(
             &router,
             Method::POST,
-            "/app/kimicode-fnos/api/providers",
+            "/app/kimicode/api/providers",
             Some(json!({
                 "id": "fnos-test",
                 "type": "openai",
@@ -1220,7 +1215,7 @@ mod tests {
         let (status, detail, detail_text) = send_json(
             &router,
             Method::GET,
-            "/app/kimicode-fnos/api/providers/fnos-test",
+            "/app/kimicode/api/providers/fnos-test",
             None,
         )
         .await;
@@ -1231,19 +1226,14 @@ mod tests {
         assert!(!detail_text.contains("sk-secret-create"));
         assert!(detail["data"].get("api_key").is_none());
 
-        let (status, list, list_text) = send_json(
-            &router,
-            Method::GET,
-            "/app/kimicode-fnos/api/providers",
-            None,
-        )
-        .await;
+        let (status, list, list_text) =
+            send_json(&router, Method::GET, "/app/kimicode/api/providers", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(list["data"]["items"].as_array().unwrap().len(), 1);
         assert!(!list_text.contains("sk-secret-create"));
 
         let (status, models, _) =
-            send_json(&router, Method::GET, "/app/kimicode-fnos/api/models", None).await;
+            send_json(&router, Method::GET, "/app/kimicode/api/models", None).await;
         assert_eq!(status, StatusCode::OK);
         let items = models["data"]["items"].as_array().unwrap();
         assert_eq!(items.len(), 2);
@@ -1259,7 +1249,7 @@ mod tests {
         let (status, deleted, _) = send_json(
             &router,
             Method::DELETE,
-            "/app/kimicode-fnos/api/providers/fnos-test",
+            "/app/kimicode/api/providers/fnos-test",
             None,
         )
         .await;
@@ -1269,7 +1259,7 @@ mod tests {
         let (status, missing_detail, _) = send_json(
             &router,
             Method::GET,
-            "/app/kimicode-fnos/api/providers/fnos-test",
+            "/app/kimicode/api/providers/fnos-test",
             None,
         )
         .await;
@@ -1279,23 +1269,18 @@ mod tests {
         let (status, missing_delete, _) = send_json(
             &router,
             Method::DELETE,
-            "/app/kimicode-fnos/api/providers/fnos-test",
+            "/app/kimicode/api/providers/fnos-test",
             None,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(missing_delete["code"], 40412);
 
-        let (_, list_after, _) = send_json(
-            &router,
-            Method::GET,
-            "/app/kimicode-fnos/api/providers",
-            None,
-        )
-        .await;
+        let (_, list_after, _) =
+            send_json(&router, Method::GET, "/app/kimicode/api/providers", None).await;
         assert_eq!(list_after["data"]["items"], json!([]));
         let (_, models_after, _) =
-            send_json(&router, Method::GET, "/app/kimicode-fnos/api/models", None).await;
+            send_json(&router, Method::GET, "/app/kimicode/api/models", None).await;
         assert_eq!(models_after["data"]["items"], json!([]));
     }
 
@@ -1339,7 +1324,7 @@ extra_model = "keep-model"
         let (status, updated, updated_text) = send_json(
             &router,
             Method::PUT,
-            "/app/kimicode-fnos/api/providers/p1",
+            "/app/kimicode/api/providers/p1",
             Some(json!({
                 "id": "p1",
                 "type": "openai",
@@ -1380,7 +1365,7 @@ extra_model = "keep-model"
         assert!(raw.contains("adaptive_thinking = true"));
 
         let (_, models, _) =
-            send_json(&router, Method::GET, "/app/kimicode-fnos/api/models", None).await;
+            send_json(&router, Method::GET, "/app/kimicode/api/models", None).await;
         let m1 = models["data"]["items"]
             .as_array()
             .unwrap()
@@ -1396,7 +1381,7 @@ extra_model = "keep-model"
         let (status, updated, updated_text) = send_json(
             &router,
             Method::PUT,
-            "/app/kimicode-fnos/api/providers/p1",
+            "/app/kimicode/api/providers/p1",
             Some(json!({
                 "type": "openai",
                 "api_key": "sk-rotated",
@@ -1416,7 +1401,7 @@ extra_model = "keep-model"
         let (status, cleared, _) = send_json(
             &router,
             Method::PUT,
-            "/app/kimicode-fnos/api/providers/p1",
+            "/app/kimicode/api/providers/p1",
             Some(json!({
                 "type": "openai",
                 "api_key": "",
@@ -1445,7 +1430,7 @@ extra_model = "keep-model"
         let (status, p1, _) = send_json(
             &router,
             Method::POST,
-            "/app/kimicode-fnos/api/providers",
+            "/app/kimicode/api/providers",
             Some(json!({
                 "id": "p1",
                 "type": "vertexai",
@@ -1465,7 +1450,7 @@ extra_model = "keep-model"
         let (status, p2, _) = send_json(
             &router,
             Method::POST,
-            "/app/kimicode-fnos/api/providers",
+            "/app/kimicode/api/providers",
             Some(json!({
                 "id": "p2",
                 "type": "openai",
@@ -1481,7 +1466,7 @@ extra_model = "keep-model"
         let (_, p1_put, _) = send_json(
             &router,
             Method::PUT,
-            "/app/kimicode-fnos/api/providers/p1",
+            "/app/kimicode/api/providers/p1",
             Some(json!({
                 "type": "vertexai",
                 "default_model": "m2",
@@ -1498,7 +1483,7 @@ extra_model = "keep-model"
         let (_, p1_put2, _) = send_json(
             &router,
             Method::PUT,
-            "/app/kimicode-fnos/api/providers/p1",
+            "/app/kimicode/api/providers/p1",
             Some(json!({
                 "type": "vertexai",
                 "models": [{ "model": "m2", "max_context_size": 100000 }]
@@ -1516,11 +1501,11 @@ extra_model = "keep-model"
         let router_no_engine = crate::api::router(app_no_engine);
 
         for (method, uri, body) in [
-            (Method::GET, "/app/kimicode-fnos/api/providers", None),
-            (Method::GET, "/app/kimicode-fnos/api/models", None),
+            (Method::GET, "/app/kimicode/api/providers", None),
+            (Method::GET, "/app/kimicode/api/models", None),
             (
                 Method::POST,
-                "/app/kimicode-fnos/api/providers",
+                "/app/kimicode/api/providers",
                 Some(json!({
                     "id": "p1",
                     "type": "openai",
@@ -1550,7 +1535,7 @@ extra_model = "keep-model"
         let (bad_json_status, _) = send_raw(
             &router,
             Method::POST,
-            "/app/kimicode-fnos/api/providers",
+            "/app/kimicode/api/providers",
             Some(b"{not-json".to_vec()),
         )
         .await;
@@ -1559,7 +1544,7 @@ extra_model = "keep-model"
         let (unknown_field_status, _, _) = send_json(
             &router,
             Method::POST,
-            "/app/kimicode-fnos/api/providers",
+            "/app/kimicode/api/providers",
             Some(json!({
                 "id": "p1",
                 "type": "openai",
@@ -1584,7 +1569,7 @@ extra_model = "keep-model"
             let (status, payload, _) = send_json(
                 &router,
                 Method::POST,
-                "/app/kimicode-fnos/api/providers",
+                "/app/kimicode/api/providers",
                 Some(invalid_body),
             )
             .await;
@@ -1596,7 +1581,7 @@ extra_model = "keep-model"
         let (status, _, _) = send_json(
             &router,
             Method::POST,
-            "/app/kimicode-fnos/api/providers",
+            "/app/kimicode/api/providers",
             Some(json!({
                 "id": "p1",
                 "type": "openai",
@@ -1610,7 +1595,7 @@ extra_model = "keep-model"
         let (status, dup, _) = send_json(
             &router,
             Method::POST,
-            "/app/kimicode-fnos/api/providers",
+            "/app/kimicode/api/providers",
             Some(json!({
                 "id": "p1",
                 "type": "anthropic",
@@ -1628,18 +1613,13 @@ extra_model = "keep-model"
         // Corrupt config.toml fails explicitly and is never silently overwritten.
         let corrupt = "default_model = [\n";
         write_private_config(&config.kimi_home, corrupt);
-        let (status, _, _) = send_json(
-            &router,
-            Method::GET,
-            "/app/kimicode-fnos/api/providers",
-            None,
-        )
-        .await;
+        let (status, _, _) =
+            send_json(&router, Method::GET, "/app/kimicode/api/providers", None).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         let (status, _, _) = send_json(
             &router,
             Method::POST,
-            "/app/kimicode-fnos/api/providers",
+            "/app/kimicode/api/providers",
             Some(json!({
                 "id": "p2",
                 "type": "openai",
@@ -1661,13 +1641,8 @@ extra_model = "keep-model"
             fs::Permissions::from_mode(0o644),
         )
         .unwrap();
-        let (status, _, _) = send_json(
-            &router,
-            Method::GET,
-            "/app/kimicode-fnos/api/providers",
-            None,
-        )
-        .await;
+        let (status, _, _) =
+            send_json(&router, Method::GET, "/app/kimicode/api/providers", None).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -1731,7 +1706,7 @@ api_key = "sk-offline"
             send_json(
                 &router_clone,
                 Method::POST,
-                "/app/kimicode-fnos/api/providers",
+                "/app/kimicode/api/providers",
                 Some(json!({
                     "id": "queued-provider",
                     "type": "openai",
@@ -1752,13 +1727,8 @@ api_key = "sk-offline"
         let upstream = Upstream::test_loopback(addr, "upstream-test-token-123456");
         app.set_test_running(upstream, PathBuf::from(dir.path()))
             .await;
-        let (status, payload, text) = send_json(
-            &router,
-            Method::GET,
-            "/app/kimicode-fnos/api/providers",
-            None,
-        )
-        .await;
+        let (status, payload, text) =
+            send_json(&router, Method::GET, "/app/kimicode/api/providers", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(payload["data"]["items"][0]["id"], "online-provider");
         assert!(!text.contains("sk-upstream-secret"));
