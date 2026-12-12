@@ -4,6 +4,7 @@ import io
 import json
 import importlib.util
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -45,6 +46,111 @@ class Opener:
 
 
 class WorktreePatchTest(unittest.TestCase):
+    def test_legacy_npm_keeps_official_source_without_worktree_capability(self):
+        source = 'environmentId: body.environment_id, // upstream legacy environment binding'
+        for version in ['2.8.1', '2.8.0', '2.7.3', '2.7.2']:
+            with self.subTest(version=version):
+                adapted, marker = engine_store.adapt_npm_source(source, version)
+                self.assertEqual(adapted, source)
+                self.assertIsNone(marker)
+        for version in ['2.9.0', '2.9.1', '3.0.0']:
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, 'anchor'):
+                engine_store.adapt_npm_source(source, version)
+        with self.assertRaisesRegex(ValueError, 'anchor'):
+            engine_store.adapt_npm_source('unrecognized layout', '2.8.1')
+        with self.assertRaisesRegex(ValueError, 'anchor'):
+            engine_store.adapt_npm_source(source + source, '2.8.1')
+
+    def mailbox_source(self):
+        anchors = [old for old, _ in engine_store.WORKTREE_REPLACEMENTS
+                   if 'hasPendingRequests() {' not in old]
+        return '\n'.join(anchors) + '''
+            hasPendingWork: this.hasPendingWork(this.actor.state),
+		hasPendingRequests() {
+			if (this.disposing) return false;
+			return this.loop.state.hasPendingWork;
+		}
+		hasPendingWork(state) {
+			if (!this.open()) return false;
+			if (state.status !== "idle" || state.pendingContinue !== void 0) return true;
+			if (this.durable.unfinished !== void 0 || this.hasPendingCompletions || this.completionHandoff) return true;
+			if (this.mailbox.hasTrigger) return true;
+			return !this.held && this.mailbox.hasReminders;
+		}
+					this.loop.flushReminders();
+					await this.loop.close();
+					await this.turns.drain();
+					await this.journal.settled();'''
+
+    def test_mailbox_worktree_preserves_native_reminder_flush(self):
+        source = self.mailbox_source()
+        patched, marker = engine_store.adapt_npm_source(source, '2.10.0')
+        self.assertEqual(marker, 'fnos-worktree-v1')
+        self.assertIn('environmentId: body.environment_id', patched)
+        self.assertIn('failedEnvironmentCwd: nextEnvironmentCwd', patched)
+        self.assertNotIn('pendingReminderAgents', patched)
+        self.assertNotIn('pendingDiagnostics', patched)
+        self.assertEqual(patched.count('this.loop.flushReminders();'), 1)
+        self.assertIn('snapshot.queue.length > 0', patched)
+        self.assertIn('TURN_AGENT_BUSY', patched)
+
+    def test_mailbox_move_only_exempts_reminders(self):
+        patched, _ = engine_store.adapt_npm_source(self.mailbox_source(), '2.10.0')
+        methods = patched[patched.index('hasPendingRequests() {'):patched.index('this.loop.flushReminders();')]
+        program = 'class Loop {\n' + methods + '''
+        }
+        const assert = require('node:assert/strict');
+        function check(overrides, expected = true) {
+            const loop = Object.assign(new Loop(), {
+                open: () => true, durable: {}, actor: {state: {status: 'idle'}},
+                state: {resetting: false}, mailbox: {hasReminders: true},
+            }, overrides);
+            const service = Object.assign(new Loop(), {loop, disposing: false});
+            assert.equal(service.hasBlockingRequestsForMove(), expected);
+            return loop;
+        }
+        const reminders = check({}, false);
+        assert.equal(reminders.hasPendingWork(reminders.actor.state), true);
+        check({mailbox: {}}, false);
+        check({mailbox: {hasReminders: true, hasTrigger: true}});
+        check({actor: {state: {status: 'running'}}});
+        check({actor: {state: {status: 'idle', pendingContinue: {}}}});
+        check({durable: {unfinished: {}}});
+        check({state: {resetting: true}});
+        check({hasPendingCompletions: true});
+        check({completionHandoff: true});
+        check({open: () => false});
+        '''
+        subprocess.run([engine_store.node_program(), '-e', program], check=True, timeout=10)
+
+    def test_mailbox_rejects_incomplete_ambiguous_or_wrong_version(self):
+        source = self.mailbox_source()
+        for bad in [source.replace('this.mailbox.hasTrigger', 'other'),
+                    source.replace('this.loop.flushReminders();', ''),
+                    source.replace('this.loop.state.hasPendingWork', 'other'),
+                    source.replace('this.actor.state', 'other'),
+                    source + source, engine_store.WORKTREE_MARKER + source,
+                    '\n'.join(old for old, _ in engine_store.WORKTREE_REPLACEMENTS)]:
+            with self.assertRaisesRegex(ValueError, 'anchor'):
+                engine_store.adapt_npm_source(bad, '2.10.0')
+        with self.assertRaisesRegex(ValueError, 'anchor'):
+            engine_store.adapt_npm_source(source, '2.9.1')
+
+    def test_installer_errors_are_structured_without_exception_text(self):
+        import errno
+        import urllib.error
+        for error, code in [(ValueError('worktree adaptation anchor is missing or ambiguous'), 'adaptation_unsupported'),
+                            (ValueError('Kimi 2.9 needs Node.js 24.16 or newer'), 'node_required'),
+                            (ValueError('official npm package integrity mismatch'), 'integrity_mismatch'),
+                            (OSError(errno.ENOSPC, 'sensitive-path'), 'disk_full'),
+                            (PermissionError('sensitive-path'), 'permission_denied'),
+                            (urllib.error.URLError('secret-url'), 'network_error')]:
+            with self.subTest(code=code):
+                result = engine_store.failure_payload(error)
+                self.assertEqual(result['error']['code'], code)
+                self.assertNotIn('sensitive', json.dumps(result))
+                self.assertNotIn('secret-url', json.dumps(result))
+
     def test_native_fallback_preserves_installs_without_node(self):
         expected = {'id': '2.9.0-o1', 'runtime': None}
         with mock.patch.object(engine_store, 'baseline_root'), \
@@ -103,12 +209,46 @@ class InstallSourceTest(unittest.TestCase):
 
     def test_catalog_keeps_legacy_default_and_supports_both_variants(self):
         entry = {'id': '2.9.0-o1', 'version': '2.9.0', 'device_login': False, 'source': 'official'}
-        with mock.patch.object(engine_store, 'official_entry', return_value=entry):
+        with mock.patch.object(engine_store, 'official_entry', return_value=entry), \
+             mock.patch.object(engine_store, 'official_history', return_value=[]):
             self.assertEqual(engine_store.catalog(Path('/tmp')), [entry])
             for runtime in ['node', 'native']:
                 item = engine_store.catalog(Path('/tmp'), runtime)[0]
                 self.assertEqual(item['id'], '2.9.0-o1-' + runtime)
                 self.assertEqual(item['runtime'], runtime)
+
+    def test_catalog_includes_older_versions_and_skips_prereleases(self):
+        entry = {'id': '2.9.0-o1', 'version': '2.9.0', 'device_login': False, 'source': 'official'}
+        packument = {
+            'versions': {'2.9.0': {}, '2.8.1': {}, '2.8.0': {}, '2.8.0-canary.1': {}, 'not-a-version': {}},
+            'dist-tags': {'latest': '2.9.0'},
+        }
+        with mock.patch.object(engine_store, 'official_entry', return_value=entry), \
+             mock.patch.object(engine_store, 'download') as download:
+            download.side_effect = lambda url, path, *args: Path(path).write_text(json.dumps(packument))
+            items = engine_store.catalog(Path('/tmp'))
+            self.assertEqual([item['id'] for item in items], ['2.9.0-o1', '2.8.1-o1', '2.8.0-o1'])
+            native = engine_store.catalog(Path('/tmp'), 'native')
+            self.assertEqual([item['id'] for item in native], ['2.9.0-o1-native', '2.8.1-o1-native', '2.8.0-o1-native'])
+
+    def test_npm_history_excludes_external_dependency_releases(self):
+        entry = {'id':'2.9.1-o1', 'version':'2.9.1', 'device_login':False, 'source':'official'}
+        versions = {'versions': {version:{} for version in ['2.9.1','2.8.1','2.8.0','2.7.3','2.7.2']}}
+        with mock.patch.object(engine_store, 'official_entry', return_value=entry), mock.patch.object(engine_store, 'download') as download:
+            download.side_effect = lambda url, path, *args: path.write_text(json.dumps(versions))
+            self.assertEqual([item['version'] for item in engine_store.catalog(Path('/tmp'), 'node')], ['2.9.1','2.8.1','2.8.0'])
+        with mock.patch.object(engine_store, 'download') as download:
+            with self.assertRaisesRegex(ValueError, 'external dependencies'):
+                engine_store.install_official('2.7.3-o1-node', Path('/unused'), Path('/unused'), 'npmjs')
+            download.assert_not_called()
+
+    def test_catalog_falls_back_to_latest_when_history_unavailable(self):
+        entry = {'id': '2.9.0-o1', 'version': '2.9.0', 'device_login': False, 'source': 'official'}
+        with mock.patch.object(engine_store, 'official_entry', return_value=entry), \
+             mock.patch.object(engine_store, 'download', side_effect=OSError('offline')):
+            self.assertEqual(engine_store.catalog(Path('/tmp')), [entry])
+            native = engine_store.catalog(Path('/tmp'), 'native')
+            self.assertEqual(native[0]['id'], '2.9.0-o1-native')
 
     def npm_payload(self):
         data = '\n'.join(old for old, _ in engine_store.WORKTREE_REPLACEMENTS).encode()
@@ -148,6 +288,15 @@ class InstallSourceTest(unittest.TestCase):
             self.assertEqual(calls[1][1], {'registry.npmmirror.com', 'cdn.npmmirror.com'})
             self.assertEqual(calls[3][1], {'registry.npmjs.org'})
             self.assertTrue(calls[3][0].startswith('https://registry.npmjs.org/'))
+
+    def test_native_manifest_network_error_has_its_own_stage(self):
+        import urllib.error
+        with mock.patch.object(engine_store, 'baseline_root'), \
+             mock.patch.object(engine_store, 'download', side_effect=urllib.error.URLError('private-url')), \
+             self.assertRaises(urllib.error.URLError) as caught:
+            engine_store.install_native('2.10.0-o1-native', Path('/unused'), Path('/unused'))
+        self.assertEqual(engine_store.failure_payload(caught.exception),
+                         {'error': {'code': 'network_error', 'stage': 'manifest'}})
 
     def test_native_manifest_checksums_and_runtime_are_published_separately(self):
         binary = b'official native binary'

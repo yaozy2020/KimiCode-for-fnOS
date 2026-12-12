@@ -167,10 +167,16 @@ pub async fn handle(
     }
 }
 
-pub fn read_provider_api_key(
+pub struct ProviderConnection {
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub provider_type: String,
+}
+
+pub fn read_provider_connection(
     kimi_home: &Path,
     provider_id: &str,
-) -> Result<Option<String>, LookupError> {
+) -> Result<ProviderConnection, LookupError> {
     let Some(document) =
         load_document_if_exists(kimi_home).map_err(|_| LookupError::ConfigInvalid)?
     else {
@@ -184,11 +190,25 @@ pub fn read_provider_api_key(
         .get(provider_id)
         .and_then(Item::as_table_like)
         .ok_or(LookupError::NotFound)?;
-    Ok(provider
+    let api_key = provider
         .get("api_key")
         .and_then(Item::as_str)
         .filter(|key| !key.trim().is_empty())
-        .map(str::to_owned))
+        .map(str::to_owned);
+    let base_url = provider
+        .get("base_url")
+        .and_then(Item::as_str)
+        .map(str::to_owned);
+    let provider_type = provider
+        .get("type")
+        .and_then(Item::as_str)
+        .ok_or(LookupError::ConfigInvalid)?
+        .to_owned();
+    Ok(ProviderConnection {
+        api_key,
+        base_url,
+        provider_type,
+    })
 }
 
 async fn read_request_body(body: axum::body::Body) -> Result<axum::body::Bytes, ApiError> {

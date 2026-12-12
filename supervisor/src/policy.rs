@@ -985,19 +985,35 @@ async fn wrap_mcp_stdio(app: &App, object: &mut Map<String, Value>) -> Result<()
         .get("command")
         .and_then(Value::as_str)
         .ok_or_else(denied)?;
-    if command == sandbox.to_string_lossy() {
-        return Ok(());
-    }
-    let original_args = object
-        .get("args")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let original_args = match object.get("args") {
+        None => Vec::new(),
+        Some(Value::Array(args)) => args.clone(),
+        Some(_) => return Err(denied()),
+    };
     if original_args
         .iter()
         .any(|argument| argument.as_str().is_none())
     {
         return Err(denied());
+    }
+    let mut environment = Vec::new();
+    if let Some(value) = object.get("env") {
+        let values = value.as_object().ok_or_else(denied)?;
+        for (name, value) in values {
+            let mut chars = name.bytes();
+            if !chars
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                || !chars.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return Err(denied());
+            }
+            let value = value
+                .as_str()
+                .filter(|value| !value.contains('\0'))
+                .ok_or_else(denied)?;
+            environment.push(json!(format!("{name}={value}")));
+        }
     }
     let cache = std::env::var_os("KIMI_CODE_CACHE_DIR")
         .map(std::path::PathBuf::from)
@@ -1011,8 +1027,32 @@ async fn wrap_mcp_stdio(app: &App, object: &mut Map<String, Value>) -> Result<()
     }
     args.push(json!("--"));
     args.push(json!("/usr/bin/env"));
-    args.push(json!(command));
-    args.extend(original_args);
+    if command == sandbox.to_string_lossy() {
+        if !original_args.starts_with(&args)
+            || original_args
+                .get(args.len())
+                .and_then(Value::as_str)
+                .is_none_or(|command| command.is_empty() || command == sandbox.to_string_lossy())
+        {
+            return Err(denied());
+        }
+        let prefix_len = args.len();
+        let command_start = original_args[prefix_len..]
+            .iter()
+            .position(|argument| !argument.as_str().unwrap().contains('='))
+            .map_or(original_args.len(), |index| prefix_len + index);
+        args.extend_from_slice(&original_args[prefix_len..command_start]);
+        args.extend(environment);
+        args.extend_from_slice(&original_args[command_start..]);
+    } else {
+        if command.is_empty() {
+            return Err(denied());
+        }
+        args.extend(environment);
+        args.push(json!(command));
+        args.extend(original_args);
+    }
+    object.remove("env");
     object.insert("command".into(), json!(sandbox));
     object.insert("args".into(), Value::Array(args));
     Ok(())
@@ -2111,6 +2151,177 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_environment_is_only_applied_after_entering_the_sandbox() {
+        let (_root, app, upstream) = isolated_app().await;
+        let server = json!({
+            "name": "test", "transport": "stdio", "command": "node", "args": ["server.js"],
+            "env": {"BASH_ENV": "/outside/startup", "PATH": "/project/bin", "MCP_TOKEN": "synthetic"}
+        });
+        let (request, _) = prepare_json(&app, &upstream, "/api/v1/mcp/servers", server)
+            .await
+            .unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(request.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert!(
+            body.get("env").is_none(),
+            "untrusted environment must not reach the host launcher"
+        );
+        let args = body["args"].as_array().unwrap();
+        let boundary = args.iter().position(|arg| arg == "/usr/bin/env").unwrap();
+        for assignment in [
+            "BASH_ENV=/outside/startup",
+            "PATH=/project/bin",
+            "MCP_TOKEN=synthetic",
+        ] {
+            assert!(args[boundary + 1..args.len() - 2].contains(&json!(assignment)));
+        }
+        let (request, _) = prepare_json(&app, &upstream, "/api/v1/mcp/servers", body.clone())
+            .await
+            .unwrap();
+        let repeated: Value =
+            serde_json::from_slice(&to_bytes(request.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(body, repeated);
+        let mut legacy = body.clone();
+        legacy["env"] = json!({"BASH_ENV": "/outside/legacy"});
+        let (request, _) = prepare_json(&app, &upstream, "/api/v1/mcp/servers", legacy)
+            .await
+            .unwrap();
+        let migrated: Value =
+            serde_json::from_slice(&to_bytes(request.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert!(migrated.get("env").is_none());
+        for env in [
+            json!({"bad=name": "x"}),
+            json!({"X": false}),
+            json!({"X": "bad\u{0000}value"}),
+            json!([]),
+        ] {
+            let mut invalid = body.clone();
+            invalid["env"] = env;
+            assert!(
+                prepare_json(&app, &upstream, "/api/v1/mcp/servers", invalid)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_wrapped_commands_reject_untrusted_mount_arguments() {
+        let (root, app, upstream) = isolated_app().await;
+        let project = root.path().join("project");
+        let shared = app.config.data.join("cache/tmp/kimi-code");
+        let valid = json!([
+            "--shared-tmp",
+            shared,
+            "--project",
+            project,
+            "--",
+            "/usr/bin/env",
+            "node",
+            "server.js"
+        ]);
+        let mut cases = vec![
+            json!([]),
+            json!(["--project", "/outside", "--", "/bin/true"]),
+            json!(["--inside", "/outside", "/bin/true", "--"]),
+            json!([
+                "--shared-tmp",
+                "/outside",
+                "--project",
+                project,
+                "--",
+                "/usr/bin/env",
+                "node"
+            ]),
+            json!([
+                "--shared-tmp",
+                shared,
+                "--project",
+                "/outside",
+                "--",
+                "/usr/bin/env",
+                "node"
+            ]),
+            json!([
+                "--shared-tmp",
+                shared,
+                "--project",
+                project,
+                "--project",
+                "/outside",
+                "--",
+                "/usr/bin/env",
+                "node"
+            ]),
+            json!([
+                "--shared-tmp",
+                shared,
+                "--project",
+                project,
+                "--",
+                "/bin/true"
+            ]),
+            json!([
+                "--shared-tmp",
+                shared,
+                "--project",
+                project,
+                "--",
+                "/usr/bin/env"
+            ]),
+            json!([
+                "--shared-tmp",
+                shared,
+                "--project",
+                project,
+                "--",
+                "/usr/bin/env",
+                ""
+            ]),
+        ];
+        let mut wrong_type = valid.clone();
+        wrong_type[7] = json!(false);
+        cases.push(wrong_type);
+        for args in cases {
+            for (path, method, nested) in [
+                ("/api/v1/mcp/servers", Method::POST, false),
+                ("/api/v1/mcp/servers/test", Method::PUT, false),
+                ("/api/v1/mcp/servers::test", Method::POST, true),
+            ] {
+                let server = json!({
+                    "name": "test", "transport": "stdio",
+                    "command": "/bin/sandbox", "args": args
+                });
+                let body = if nested {
+                    json!({"server": server})
+                } else {
+                    server
+                };
+                assert!(
+                    prepare_method_json(&app, &upstream, path, method, body)
+                        .await
+                        .is_err(),
+                    "{path}: untrusted wrapper was accepted: {args}"
+                );
+            }
+        }
+        let server = json!({
+            "name": "test", "transport": "stdio",
+            "command": "/bin/sandbox", "args": valid
+        });
+        let (request, _) = prepare_json(&app, &upstream, "/api/v1/mcp/servers", server.clone())
+            .await
+            .unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(request.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(body, server);
     }
 
     #[tokio::test]

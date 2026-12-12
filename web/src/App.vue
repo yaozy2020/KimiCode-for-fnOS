@@ -9,6 +9,7 @@ import SetupGuide from './views/SetupGuide.vue'
 import EnginesPanel from './views/EnginesPanel.vue'
 import ProvidersPanel from './views/ProvidersPanel.vue'
 import WebAccessPanel from './views/WebAccessPanel.vue'
+import ActionLink from './components/ActionLink.vue'
 import KimiIcon from './views/KimiIcon.vue'
 import { authorizeProject, readProjectAuthorization } from './projectPicker'
 import { getSetupStep } from './setup'
@@ -61,6 +62,51 @@ const confirmedPath = ref('')
 const pickedPaths = ref<string[]>([])
 const projectError = ref('')
 const dialogError = ref('')
+const engineLogUrl = `${import.meta.env.BASE_URL}api/logs/engine`
+const engineLogStreamUrl = `${import.meta.env.BASE_URL}api/logs/stream`
+interface LiveLogLine { time: string; text: string; count: number }
+const liveLogs = ref<LiveLogLine[]>([])
+const autoScrollLogs = ref(true)
+const logListEl = ref<HTMLElement | null>(null)
+let logSource: EventSource | null = null
+
+function appendLogLine(raw: string) {
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue
+    const time = line.slice(0, 19)
+    const text = line.slice(20) || line
+    const last = liveLogs.value[liveLogs.value.length - 1]
+    if (last && last.text === text) {
+      last.count += 1
+    } else {
+      liveLogs.value.push({ time, text, count: 1 })
+      if (liveLogs.value.length > 200) liveLogs.value.splice(0, liveLogs.value.length - 200)
+    }
+  }
+  if (autoScrollLogs.value) {
+    void nextTick(() => {
+      if (logListEl.value) logListEl.value.scrollTop = logListEl.value.scrollHeight
+    })
+  }
+}
+
+function logLevel(text: string): 'error' | 'info' {
+  return /失败|错误|无法|拒绝|不存在/.test(text) ? 'error' : 'info'
+}
+
+function startLogStream() {
+  if (logSource) return
+  logSource = new EventSource(engineLogStreamUrl)
+  logSource.onmessage = event => appendLogLine(event.data)
+}
+
+function stopLogStream() {
+  logSource?.close()
+  logSource = null
+}
+
+onUnmounted(stopLogStream)
+
 const logs = ref<string | null>(null)
 const logsError = ref('')
 const logsLoading = ref(false)
@@ -119,6 +165,7 @@ watch(view, async (next, previous) => {
   actionError.value = ''
   if (next === 'device') void refreshDevice()
   if (next === 'logs') void refreshLogs()
+  else stopLogStream()
   if (previous === 'device') {
     device.value = null
     deviceError.value = ''
@@ -195,8 +242,14 @@ async function refreshLogs(): Promise<void> {
   if (logsLoading.value) return
   logsLoading.value = true
   logsError.value = ''
+  liveLogs.value = []
+  stopLogStream()
   try {
     logs.value = await getLogs()
+    for (const line of (logs.value ?? '').split('\n')) {
+      if (line.trim()) appendLogLine(line)
+    }
+    startLogStream()
   } catch (error) {
     logsError.value = errorMessage(error)
     if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
@@ -493,9 +546,7 @@ onUnmounted(() => {
               <button class="btn-outline btn-sm" type="button" @click="copyCode">复制用户码</button>
             </div>
             <div class="address-action">
-              <a class="btn btn-outline btn-sm" :href="deviceCode.url" target="_blank" rel="noopener noreferrer">
-                打开 Kimi 验证页<span class="sr-only">（在新标签页打开）</span>
-              </a>
+              <ActionLink :href="deviceCode.url" new-window>打开 Kimi 验证页</ActionLink>
               <code class="card-note action-address">{{ deviceCode.url }}</code>
             </div>
             <p class="card-note">等待 Kimi 确认授权<span v-if="expiresIn !== null">，剩余 {{ expirationLabel }}</span>。</p>
@@ -587,7 +638,7 @@ onUnmounted(() => {
             <p v-else class="card-note">部分工作区缺少读写权限或授权已失效，请前往“项目授权”检查。</p>
           </div>
           <div class="card-actions">
-            <a v-if="canOpen" class="btn btn-primary btn-sm" :href="WORKSPACE_URL">进入工作台</a>
+            <ActionLink v-if="canOpen" :href="WORKSPACE_URL" variant="primary">进入工作台</ActionLink>
             <button v-if="status.workspace_available && (status.service === 'stopped' || status.service === 'error')" class="btn-primary btn-sm" type="button" :disabled="!!action || !!statusError || !canUseProject" @click="updateService('start', $event)">
               {{ action === 'start' ? '启动中…' : '启动服务' }}
             </button>
@@ -633,8 +684,8 @@ onUnmounted(() => {
           <div class="card-body">
             <div class="info-row"><span class="info-label">当前管理员</span><strong class="info-val">{{ currentAdmin?.username }}</strong></div>
             <div class="info-row"><span class="info-label">Kimi 账号</span><span class="info-val is-text" :class="{ 'is-muted': !status.authenticated }">{{ status.authenticated ? '已登录' : '未登录（可在管理页或工作台登录）' }}</span></div>
-            <div v-if="appVersion" class="info-row"><span class="info-label">外壳版本</span><strong class="info-val">{{ appVersion }}</strong></div>
-            <p v-if="appVersion" class="card-note">外壳（飞牛应用）与 Kimi 引擎分别定版；升级外壳不会重新安装已启用的引擎。</p>
+            <div v-if="appVersion" class="info-row"><span class="info-label">应用版本</span><strong class="info-val">{{ appVersion }}</strong></div>
+            <p v-if="appVersion" class="card-note">飞牛应用与 Kimi Code 服务版本独立更新；升级应用会保留已启用的服务版本。</p>
             <div class="actions">
               <button v-if="!status.authenticated" class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" @click="requestedView = 'device'">账号登录（可选）</button>
               <button class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" @click="showSection('providers', '#providers')">自定义供应商</button>
@@ -658,10 +709,12 @@ onUnmounted(() => {
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8m-8 4h5"/></svg>
             最近日志
           </h2>
-          <button class="btn-outline btn-xs" type="button" :disabled="logsLoading" @click="refreshLogs">{{ logsLoading ? '读取中…' : '刷新日志' }}</button>
+          <button class="btn-outline btn-sm" type="button" :disabled="logsLoading" @click="refreshLogs">{{ logsLoading ? '读取中…' : '刷新日志' }}</button>
+          <ActionLink :href="engineLogUrl">下载 Kimi 日志</ActionLink>
+          <label class="log-autoscroll"><input v-model="autoScrollLogs" type="checkbox" />自动滚动</label>
         </div>
         <div class="card-body">
-          <p class="card-note">日志仅记录运维所需信息，不包含内部令牌、账号凭证与访问密码。</p>
+          <p class="card-note">日志仅记录运维所需信息，不包含内部令牌、账号凭证与访问密码；管理操作失败会记下路由、状态与原因。Kimi 日志按凭据形态脱敏后下载，最多包含末尾 8 MB。</p>
           <div v-if="status?.error" class="notice notice-warn">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
             <span>{{ status.error }}</span>
@@ -670,7 +723,13 @@ onUnmounted(() => {
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5m0 3h.01"/></svg>
             <span>{{ logsError }}</span>
           </div>
-          <pre v-if="logs" tabindex="0" aria-label="最近日志内容">{{ logs }}</pre>
+          <div v-if="liveLogs.length" ref="logListEl" class="log-list" role="log" aria-live="polite" aria-label="实时日志内容">
+            <p v-for="(entry, index) in liveLogs" :key="index" class="log-line" :class="logLevel(entry.text)">
+              <span class="log-time">{{ entry.time }}</span>
+              <span class="log-text">{{ entry.text }}</span>
+              <span v-if="entry.count > 1" class="log-repeat">（重复 {{ entry.count }} 次）</span>
+            </p>
+          </div>
           <p v-else-if="logsLoading" class="card-note" role="status">正在读取管理日志…</p>
           <div v-else-if="!logsError" class="empty">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h9"/></svg>

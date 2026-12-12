@@ -3,6 +3,38 @@
   window.__kimiFnosPlugin = true
 
   const BASE = '/app/kimicode/'
+  // 写操作令牌：入口页注入时同步可取（WebSocket 握手也要用），临期时同源重取。
+  let csrfToken = document.querySelector('meta[name="kimi-csrf"]')?.content || ''
+  let csrfExpiresAt = csrfToken ? Date.now() + 1500 * 1000 : 0
+  let csrfPending = null
+
+  function refreshCsrf() {
+    if (csrfToken && Date.now() + 60 * 1000 < csrfExpiresAt) return Promise.resolve(csrfToken)
+    if (!csrfPending) {
+      csrfPending = fetch(`${BASE}api/csrf`, { credentials: 'same-origin', cache: 'no-store' })
+        .then(response => {
+          if (!response.ok) throw new Error('csrf')
+          return response.json()
+        })
+        .then(data => {
+          csrfToken = typeof data?.token === 'string' ? data.token : ''
+          csrfExpiresAt = Date.now() + (Number(data?.expires_in) || 0) * 1000
+          return csrfToken
+        })
+        .catch(() => csrfToken)
+        .finally(() => { csrfPending = null })
+    }
+    return csrfPending
+  }
+
+  const isWrite = method => !['GET', 'HEAD', 'OPTIONS'].includes(String(method || 'GET').toUpperCase())
+  const sameOrigin = url => {
+    try { return new URL(url, location.href).origin === location.origin } catch { return false }
+  }
+  // WebSocket 用 ws/wss，源与页面不同；按主机（含端口）判断即可。
+  const sameHost = url => {
+    try { return new URL(url, location.href).host === location.host } catch { return false }
+  }
   const STORAGE_KEY = 'kimicode.fnos-file-authorization'
   let projectPaths = []
   let uploading = false
@@ -236,6 +268,67 @@
       render()
     }
   }
+
+  // 给同源写请求补令牌：原生工作台不会自己带，桌面浏览器又没有可用的来源校验信号。
+  const nativeFetch = window.fetch
+  const sendWithToken = (input, init, token) => {
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+    if (token) headers.set('X-Kimicode-CSRF', token)
+    if (input instanceof Request) return nativeFetch.call(window, new Request(input, { ...init, headers }))
+    return nativeFetch.call(window, input, { ...init, headers })
+  }
+  const dropCsrf = () => { csrfToken = ''; csrfExpiresAt = 0 }
+  window.fetch = function (input, init) {
+    const url = typeof input === 'string' || input instanceof URL ? String(input) : input?.url ?? ''
+    const method = init?.method ?? (input && typeof input === 'object' && 'method' in input ? input.method : 'GET')
+    if (!isWrite(method) || !sameOrigin(url)) return nativeFetch.call(window, input, init)
+    return refreshCsrf().then(token => sendWithToken(input, init, token).then(response => {
+      if (response.status !== 403) return response
+      // 令牌失效：重取后再试一次；Request 的请求体不可重放，只作废令牌。
+      dropCsrf()
+      if (input instanceof Request) return response
+      return refreshCsrf().then(fresh => sendWithToken(input, init, fresh))
+    }))
+  }
+
+  const nativeOpen = XMLHttpRequest.prototype.open
+  const nativeSend = XMLHttpRequest.prototype.send
+  XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+    this.fnosWrite = isWrite(method) && sameOrigin(url)
+    return nativeOpen.call(this, method, url, ...rest)
+  }
+  XMLHttpRequest.prototype.send = function (body) {
+    if (!this.fnosWrite) return nativeSend.call(this, body)
+    const request = this
+    request.addEventListener('load', () => { if (request.status === 403) dropCsrf() }, { once: true })
+    refreshCsrf().then(token => {
+      if (token) {
+        try { request.setRequestHeader('X-Kimicode-CSRF', token) } catch { /* 已发送 */ }
+      }
+      nativeSend.call(request, body)
+    })
+  }
+
+  const nativeWebSocket = window.WebSocket
+  const CSRF_PROTOCOL_PREFIX = 'kimi-csrf.'
+  function KimiWebSocket(url, protocols) {
+    const target = new URL(url, location.href)
+    const offered = protocols === undefined ? [] : (Array.isArray(protocols) ? [...protocols] : [protocols])
+    // 令牌走子协议：握手头不进访问日志；服务端必须从提供的子协议里选一个。
+    if (csrfToken && sameHost(url)) offered.push(`${CSRF_PROTOCOL_PREFIX}${csrfToken}`)
+    const socket = offered.length
+      ? new nativeWebSocket(target.toString(), offered)
+      : new nativeWebSocket(target.toString())
+    let opened = false
+    socket.addEventListener('open', () => { opened = true })
+    // 握手失败多半是令牌失效：作废它，让应用的重连重新领取。
+    socket.addEventListener('error', () => { if (!opened) dropCsrf() })
+    return socket
+  }
+  KimiWebSocket.prototype = nativeWebSocket.prototype
+  Object.setPrototypeOf(KimiWebSocket, nativeWebSocket)
+  window.WebSocket = KimiWebSocket
+  window.setInterval(refreshCsrf, 600 * 1000)
 
   const selected = readAuthorization()
   loadState().then(() => {

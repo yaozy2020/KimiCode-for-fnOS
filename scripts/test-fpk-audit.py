@@ -76,6 +76,10 @@ class SignatureTests(unittest.TestCase):
     def test_valid_signature_and_exact_coverage(self):
         self.verify(self.signed_files())
 
+    def test_valid_signature_without_build_certificate_environment(self):
+        with self.archive(self.signed_files()) as archive, patch.dict(os.environ, clear=True):
+            audit.verify_signature(archive, {member.name: member for member in archive.getmembers()})
+
     def test_rejects_payload_change_missing_coverage_and_extra_file(self):
         for change in ['payload', 'missing', 'extra']:
             files = self.signed_files()
@@ -109,10 +113,13 @@ class SignatureTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.verify(files)
 
-    def test_signed_mode_never_skips_archive_owner_check(self):
+    def test_only_unsigned_archives_require_normalized_root_ownership(self):
+        with self.archive({'data': b'x'}, owner=1000) as archive:
+            entries, _ = audit.tar_entries(archive, signed=True)
+            self.assertEqual(entries[0][0], 'data')
         with self.archive({'data': b'x'}, owner=1000) as archive:
             with self.assertRaisesRegex(ValueError, '属主'):
-                audit.tar_entries(archive, signed=True)
+                audit.tar_entries(archive)
 
     def test_normalizer_refuses_to_invalidate_signed_package(self):
         source, destination = self.root / 'signed.fpk', self.root / 'normalized.fpk'
@@ -131,6 +138,16 @@ class DesktopEntryTests(unittest.TestCase):
         manifest = audit.manifest_info((ROOT / 'app/manifest').read_bytes())
         self.assertEqual(manifest['appname'], 'kimicode')
         self.assertEqual(manifest['display_name'], 'Kimi Code')
+
+    def test_store_listing_metadata_is_required(self):
+        contents = (ROOT / 'app/manifest').read_text()
+        manifest = audit.manifest_info(contents.encode())
+        for field in ('desc', 'maintainer', 'maintainer_url', 'changelog'):
+            self.assertTrue(manifest[field].strip())
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                incomplete = '\n'.join(line for line in contents.splitlines()
+                                       if not line.startswith(field + ' '))
+                audit.manifest_info(incomplete.encode())
 
     def test_audit_rejects_editable_admin_visibility(self):
         config = json.loads((ROOT / 'app/ui/config').read_bytes())
@@ -175,6 +192,54 @@ class InstallPhaseTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn('找不到飞牛分配的数据目录', result.stderr)
             self.assertFalse((root / 'new').exists())
+
+
+class SnapshotRetentionTests(unittest.TestCase):
+    def test_upgrade_keeps_only_three_recent_generated_snapshots(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            root = Path(directory)
+            private = root / 'private'
+            snapshots = root / 'snapshots'
+            private.mkdir(mode=0o700)
+            snapshots.mkdir(mode=0o700)
+            private.chmod(0o700)
+            snapshots.chmod(0o700)
+            (private / 'sentinel').write_text('preserve')
+            for stamp in ['20200101T000000Z', '20200201T000000Z', '20200301T000000Z']:
+                (snapshots / f'upgrade-{stamp}.fixtureA.tar.gz').write_bytes(b'old')
+            (snapshots / 'README').write_text('not a generated snapshot')
+            script = 'set -euo pipefail; source "$1"; data_root="$2"; private="$2/private"; snapshots="$2/snapshots"; snapshot_data'
+            result = subprocess.run(['bash', '--noprofile', '--norc', '-c', script, 'test', str(ROOT / 'cmd/lifecycle'), str(root)],
+                                    env={'PATH': '/usr/bin:/bin', 'HOME': str(root)}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            archives = list(snapshots.glob('upgrade-*.tar.gz'))
+            self.assertEqual(len(archives), 3)
+            self.assertFalse((snapshots / 'upgrade-20200101T000000Z.fixtureA.tar.gz').exists())
+            self.assertTrue((snapshots / 'upgrade-20200201T000000Z.fixtureA.tar.gz').exists())
+            self.assertTrue((snapshots / 'upgrade-20200301T000000Z.fixtureA.tar.gz').exists())
+            self.assertEqual((snapshots / 'README').read_text(), 'not a generated snapshot')
+
+    def test_snapshot_cleanup_rejects_symlinks_without_touching_targets(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            root = Path(directory)
+            private = root / 'private'
+            snapshots = root / 'snapshots'
+            private.mkdir()
+            snapshots.mkdir()
+            private.chmod(0o700)
+            snapshots.chmod(0o700)
+            (private / 'sentinel').write_text('preserve')
+            outside = root / 'outside'
+            outside.write_text('keep')
+            (snapshots / 'upgrade-20200101T000000Z.fixtureA.tar.gz').symlink_to(outside)
+            script = 'set -euo pipefail; source "$1"; data_root="$2"; private="$2/private"; snapshots="$2/snapshots"; snapshot_data'
+            result = subprocess.run(['bash', '--noprofile', '--norc', '-c', script, 'test',
+                                     str(ROOT / 'cmd/lifecycle'), str(root)],
+                                    env={'PATH': '/usr/bin:/bin', 'HOME': str(root)},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('快照目录包含不安全的文件', result.stderr)
+            self.assertEqual(outside.read_text(), 'keep')
 
 
 class SharedDirectoryTests(unittest.TestCase):

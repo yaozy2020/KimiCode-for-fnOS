@@ -36,6 +36,17 @@ test('工作台不可用时不宣称设置完成', () => {
   assert.equal(getSetupStep(state({ workspace_available: false })), 2)
 })
 
+test('引导完成后服务停止不再重复提示', () => {
+  assert.equal(getSetupStep(state({ service: 'stopped', setup_completed: true })), null)
+  assert.equal(getSetupStep(state({ service: 'starting', setup_completed: true })), null)
+})
+
+test('引导完成后缺版本、缺工作区或工作台不可用仍会重新出现', () => {
+  assert.equal(getSetupStep(state({ engine_installed: false, projects: [], setup_completed: true })), 0)
+  assert.equal(getSetupStep(state({ projects: [], setup_completed: true })), 1)
+  assert.equal(getSetupStep(state({ workspace_available: false, setup_completed: true })), 2)
+})
+
 test('版本、工作区和服务均就绪后结束引导', () => {
   assert.equal(getSetupStep(state()), null)
 })

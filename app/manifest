@@ -1,10 +1,12 @@
 appname                    = kimicode
-version                    = 0.21.0
+version                    = 1.1.1
 display_name               = Kimi Code
-desc                       = 在飞牛 NAS 上管理 Kimi Code，使用已授权的项目目录和 Kimi 账号打开工作台。
+desc                       = 在飞牛 NAS 上管理 Kimi Code：在线下载并校验官方服务版本，授权项目目录后使用原生工作台聊天、上传与编辑，支持桌面和手机浏览器。<br>问题反馈：QQ 群 464279226。
 platform                   = x86
 source                     = thirdparty
 maintainer                 = KimiCode-for-fnOS
+maintainer_url             = https://github.com/yaozy2020/KimiCode-for-fnOS
+changelog                  = 修复 Kimi Code 2.10.0 工作台启动时出现的全局搜索配置告警，保留旧版服务的搜索能力。升级后无需修改配置或重新下载服务。
 desktop_uidir              = ui
 desktop_applaunchname      = kimicode.console
 os_min_version             = 1.2.0401

@@ -76,7 +76,7 @@ pub fn serve(root: &Path, relative: &str, head: bool) -> Result<Response, ApiErr
         response.headers_mut().insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
             ),
         );
         response.headers_mut().insert(
@@ -172,12 +172,12 @@ mod tests {
         let html = serve(root.path(), "index.html", false)
             .map_err(|_| "html serve failed")
             .unwrap();
-        assert!(
-            html.headers()[header::CONTENT_SECURITY_POLICY]
-                .to_str()
-                .unwrap()
-                .contains("object-src 'none'")
-        );
+        let csp = html.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("object-src 'none'"));
+        assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval';"));
+        assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
         assert_eq!(
             html.headers()[header::REFERRER_POLICY],
             HeaderValue::from_static("same-origin")

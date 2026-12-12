@@ -30,6 +30,14 @@ const MAX_RESPONSE: usize = 32 * 1024 * 1024;
 const MAX_MESSAGE: usize = 100 * 1024 * 1024;
 const MAX_QUERY: usize = 8192;
 const WS_BEARER_PROTOCOL_PREFIX: &str = "kimi-code.bearer.";
+// 原生工作台把会话内容顶对齐，输入框绝对定位浮在底部并按整块容器预留内边距；手机上
+// 最后一条消息与输入框之间会留出整块空白。移动端让输入框参与流式布局，不再预留底部
+// 空间，内容贴底并只留 8px；内容不再滚到输入框下方，渐隐遮罩同步关闭。桌面保持上游
+// 行为。这条样式在 serve 时注入，与服务版本自带的 web 副本无关。
+const MOBILE_TRANSCRIPT_STYLE: &str = "<style>.con.mobile .chat-main .chat{justify-content:flex-end;padding-bottom:8px}.con.mobile .chat-main .chat .sending-placeholder{padding-bottom:0}.con.mobile .chat-main .chat-dock{position:relative;inset:auto}.con.mobile .chat-main .chat-dock::before{display:none}.con.mobile .chat-main .chat-dock .composer{padding-top:0}.con.mobile .chat-main .content-wrap{padding-bottom:0!important}</style>";
+// 飞牛 App 的 WebView 已经位于应用标题栏下方，仍会上报顶部安全区；原生移动端顶栏把它
+// 当成上内边距，页眉上方就多出一条空白。只在控制台入口清零，内网入口保留浏览器自身行为。
+const CONSOLE_SAFE_TOP_STYLE: &str = "<style>html:root{--safe-top:0px!important}</style>";
 
 pub async fn handle(
     State(app): State<App>,
@@ -77,7 +85,12 @@ pub async fn handle(
         if access.is_some() {
             web_access::check_origin(request.headers())?;
         } else {
-            app.check_origin(request.headers()).await?;
+            let verified = request
+                .extensions()
+                .get::<crate::api::CsrfVerified>()
+                .is_some();
+            app.check_origin_unless_verified(request.headers(), verified)
+                .await?;
         }
     }
     if upgrade {
@@ -92,12 +105,22 @@ pub async fn handle(
         return websocket(app, upstream, ws, access).await;
     }
     if !service && let Some(root) = upstream.workspace_root.as_deref() {
+        let relative = decoded.trim_start_matches('/');
+        let token = if access.is_none() && is_page_route(relative) {
+            request
+                .extensions()
+                .get::<Account>()
+                .and_then(|account| app.issue_csrf(&account.uid))
+        } else {
+            None
+        };
         return workspace_file(
             root,
             &decoded,
             request,
             &upstream.instance,
             access.is_none(),
+            token.as_deref(),
         )
         .await;
     }
@@ -204,12 +227,20 @@ fn invalid_path() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "无效的工作台路径")
 }
 
+fn is_page_route(relative: &str) -> bool {
+    relative.is_empty()
+        || relative == "admin/sessions"
+        || relative.starts_with("sessions/")
+        || relative == "index.html"
+}
+
 async fn workspace_file(
     root: &Path,
     decoded: &str,
     request: Request,
     instance: &str,
     gateway: bool,
+    token: Option<&str>,
 ) -> Result<Response, ApiError> {
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
         return Err(ApiError::new(
@@ -218,10 +249,8 @@ async fn workspace_file(
         ));
     }
     let relative = decoded.trim_start_matches('/');
-    let page_route =
-        relative.is_empty() || relative == "admin/sessions" || relative.starts_with("sessions/");
     let head = request.method() == Method::HEAD;
-    if page_route || relative == "index.html" {
+    if is_page_route(relative) {
         let response = static_files::serve(root, "index.html", false)?;
         let (mut parts, body) = response.into_parts();
         let bytes = to_bytes(body, 1024 * 1024)
@@ -232,26 +261,20 @@ async fn workspace_file(
         } else {
             ""
         };
+        let console_style = if gateway { CONSOLE_SAFE_TOP_STYLE } else { "" };
+        // 工作台页面的写操作令牌：页面内同步可取，WebSocket 握手也能带上。
+        let token_meta = token
+            .map(|token| format!("<meta name=\"kimi-csrf\" content=\"{token}\">"))
+            .unwrap_or_default();
         let html = std::str::from_utf8(&bytes)
             .map_err(|_| unavailable("工作台入口无效"))?
             .replacen(
                 "<head>",
-                &format!("<head><meta name=\"fnos-instance\" content=\"{instance}\">{plugin}"),
+                &format!(
+                    "<head><meta name=\"fnos-instance\" content=\"{instance}\">{token_meta}{MOBILE_TRANSCRIPT_STYLE}{console_style}{plugin}"
+                ),
                 1,
             );
-        let csp = parts
-            .headers
-            .get(header::CONTENT_SECURITY_POLICY)
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| unavailable("工作台安全策略缺失"))?
-            .replace(
-                "script-src 'self' 'unsafe-inline';",
-                "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval';",
-            );
-        parts.headers.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_str(&csp).map_err(|_| unavailable("工作台安全策略无效"))?,
-        );
         let length = html.len();
         parts.headers.insert(
             header::CONTENT_LENGTH,
@@ -412,7 +435,7 @@ async fn forward(
     timeout(Duration::from_secs(5 * 60), async {
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
-            .map_err(|_| unavailable)?;
+            .map_err(|_| unavailable.clone())?;
         let connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
         let mut request = Request::builder()
             .method(parts.method)
@@ -421,7 +444,7 @@ async fn forward(
             .header(header::AUTHORIZATION, upstream.bearer.clone())
             .header(header::CONNECTION, "close")
             .body(body)
-            .map_err(|_| unavailable)?;
+            .map_err(|_| unavailable.clone())?;
         copy_headers(
             &parts.headers,
             request.headers_mut(),
@@ -443,7 +466,7 @@ async fn forward(
         let response = sender
             .send_request(request)
             .await
-            .map_err(|_| unavailable)?;
+            .map_err(|_| unavailable.clone())?;
         let (upstream_parts, body) = response.into_parts();
         if upstream_parts.status.is_informational()
             || upstream_parts.status.is_redirection()
@@ -481,7 +504,7 @@ async fn forward(
         } else {
             let body = to_bytes(Body::new(body), MAX_RESPONSE)
                 .await
-                .map_err(|_| unavailable)?;
+                .map_err(|_| unavailable.clone())?;
             let body = if upstream_parts.status.is_success()
                 || matches!(transform, policy::Transform::Providers)
             {
@@ -632,15 +655,35 @@ pub async fn probe_websocket(upstream: &Upstream) -> bool {
 // offered values is echoed back. Only the kap bearer protocol is supported, and the
 // token shape mirrors Upstream::read_boot so arbitrary client input is never reflected.
 fn echo_bearer_protocol(mut upgrade: WebSocketUpgrade) -> WebSocketUpgrade {
-    let requested = upgrade
+    let offered: Vec<String> = upgrade
         .requested_protocols()
         .filter_map(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .collect();
+    // 浏览器要求：客户端提供了子协议，服务端就必须选中其中一个，否则握手失败。
+    let selected = offered
+        .iter()
         .find(|value| valid_bearer_protocol(value))
+        .or_else(|| {
+            offered.iter().find(|value| {
+                value
+                    .strip_prefix(crate::api::CSRF_SUBPROTOCOL_PREFIX)
+                    .is_some_and(valid_csrf_protocol_token)
+            })
+        })
         .and_then(|value| HeaderValue::from_str(value).ok());
-    if let Some(protocol) = requested {
+    if let Some(protocol) = selected {
         upgrade.set_selected_protocol(protocol);
     }
     upgrade
+}
+
+fn valid_csrf_protocol_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 128
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
 }
 
 fn valid_bearer_protocol(value: &str) -> bool {
@@ -670,7 +713,7 @@ async fn websocket(
             request.headers_mut().insert(header::ORIGIN, origin);
             let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
             client_async_with_config(request, stream, Some(config)).await.map_err(|_| ())
-        }) => result.map_err(|_| unavailable)?.map_err(|_| unavailable)?.0,
+        }) => result.map_err(|_| unavailable.clone())?.map_err(|_| unavailable.clone())?.0,
     };
     Ok(echo_bearer_protocol(upgrade)
         .max_message_size(MAX_MESSAGE)
@@ -988,6 +1031,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_entry_injects_csrf_token_only_when_provided() {
+        let root = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            root.path().join("index.html"),
+            "<html><head></head><body></body></html>",
+        )
+        .unwrap();
+        let with_token = workspace_file(
+            root.path(),
+            "/",
+            Request::new(Body::empty()),
+            "abc-123",
+            true,
+            Some("token-abc"),
+        )
+        .await
+        .unwrap();
+        let body = to_bytes(with_token.into_body(), 4096).await.unwrap();
+        assert!(
+            body.windows(b"kimi-csrf".len())
+                .any(|part| part == b"kimi-csrf"),
+            "入口页必须带上写操作令牌"
+        );
+        let without = workspace_file(
+            root.path(),
+            "/",
+            Request::new(Body::empty()),
+            "abc-123",
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let body = to_bytes(without.into_body(), 4096).await.unwrap();
+        assert!(
+            !body
+                .windows(b"kimi-csrf".len())
+                .any(|part| part == b"kimi-csrf"),
+            "没有令牌时不应注入"
+        );
+    }
+
+    #[tokio::test]
     async fn gateway_html_injection_preserves_security_headers_and_head_semantics() {
         let root = tempfile::TempDir::new().unwrap();
         std::fs::write(
@@ -1002,12 +1088,14 @@ mod tests {
                 Request::new(Body::empty()),
                 "abc-123",
                 gateway,
+                None,
             )
             .await
             .unwrap();
             let csp = get.headers()[header::CONTENT_SECURITY_POLICY]
                 .to_str()
-                .unwrap();
+                .unwrap()
+                .to_owned();
             assert!(csp.contains("'wasm-unsafe-eval'"));
             assert!(
                 !csp.split_whitespace()
@@ -1016,16 +1104,41 @@ mod tests {
             assert!(get.headers().contains_key(header::REFERRER_POLICY));
             let length = get.headers()[header::CONTENT_LENGTH].clone();
             let body = to_bytes(get.into_body(), 4096).await.unwrap();
+            assert!(
+                body.windows(b"justify-content:flex-end".len())
+                    .any(|part| part == b"justify-content:flex-end"),
+                "移动端会话贴底样式必须随入口页注入"
+            );
+            for rule in [
+                b".chat-dock{position:relative".as_slice(),
+                b".content-wrap{padding-bottom:0!important".as_slice(),
+                b".chat-dock::before{display:none".as_slice(),
+            ] {
+                assert!(
+                    body.windows(rule.len()).any(|part| part == rule),
+                    "移动端压掉输入框上方空隙的样式必须完整注入"
+                );
+            }
+            assert!(
+                csp.contains("style-src 'self' 'unsafe-inline'"),
+                "注入的内联样式需要 CSP 放行"
+            );
             assert_eq!(
                 body.windows(b"plugins/fnos".len())
                     .any(|part| part == b"plugins/fnos"),
                 gateway
             );
+            assert_eq!(
+                body.windows(b"--safe-top:0px".len())
+                    .any(|part| part == b"--safe-top:0px"),
+                gateway,
+                "只有控制台入口清零顶部安全区"
+            );
             let request = Request::builder()
                 .method(Method::HEAD)
                 .body(Body::empty())
                 .unwrap();
-            let head = workspace_file(root.path(), "/", request, "abc-123", gateway)
+            let head = workspace_file(root.path(), "/", request, "abc-123", gateway, None)
                 .await
                 .unwrap();
             assert_eq!(head.headers()[header::CONTENT_LENGTH], length);

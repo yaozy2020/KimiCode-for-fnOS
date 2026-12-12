@@ -209,6 +209,30 @@ impl IntoResponse for DiscoverRejection {
     }
 }
 
+fn stored_key_for_url(
+    stored_api_key: Option<String>,
+    stored_base_url: Option<&str>,
+    stored_provider_type: Option<&str>,
+    request_api_key: Option<&str>,
+    provider_type: &str,
+    resolved_base_url: &str,
+) -> Result<Option<String>, DiscoverError> {
+    if request_api_key.is_some() {
+        return Ok(None);
+    }
+    let Some(key) = stored_api_key else {
+        return Ok(None);
+    };
+    if stored_provider_type != Some(provider_type)
+        || resolve_base_url(provider_type, stored_base_url)? != resolved_base_url
+    {
+        return Err(DiscoverError::invalid(
+            "供应商协议或 Base URL 已变化，请重新输入 API Key",
+        ));
+    }
+    Ok(Some(key))
+}
+
 pub async fn discover(
     State(app): State<App>,
     Extension(caller): Extension<Account>,
@@ -234,27 +258,43 @@ pub async fn discover(
                         "无法读取指定的供应商配置",
                     )
                 })?;
-                extract_stored_api_key(&detail, input.api_key.as_deref())?
+                stored_key_for_url(
+                    extract_stored_api_key(&detail, input.api_key.as_deref())?,
+                    detail
+                        .get("data")
+                        .and_then(|data| data.get("base_url"))
+                        .and_then(Value::as_str),
+                    detail
+                        .get("data")
+                        .and_then(|data| data.get("type"))
+                        .and_then(Value::as_str),
+                    input.api_key.as_deref(),
+                    &input.provider_type,
+                    &resolved_base_url,
+                )?
             }
             ProviderTarget::Offline {
                 kimi_home,
                 _operation,
             } => {
-                let stored = offline_providers::read_provider_api_key(&kimi_home, provider_id)
+                let stored = offline_providers::read_provider_connection(&kimi_home, provider_id)
                     .map_err(|_| {
-                        DiscoverError::new(
-                            StatusCode::BAD_GATEWAY,
-                            DiscoverErrorKind::Invalid,
-                            None,
-                            "无法读取指定的供应商配置",
-                        )
-                    })?;
+                    DiscoverError::new(
+                        StatusCode::BAD_GATEWAY,
+                        DiscoverErrorKind::Invalid,
+                        None,
+                        "无法读取指定的供应商配置",
+                    )
+                })?;
                 drop(_operation);
-                if input.api_key.is_some() {
-                    None
-                } else {
-                    stored
-                }
+                stored_key_for_url(
+                    stored.api_key,
+                    stored.base_url.as_deref(),
+                    Some(&stored.provider_type),
+                    input.api_key.as_deref(),
+                    &input.provider_type,
+                    &resolved_base_url,
+                )?
             }
         }
     } else {
@@ -1144,6 +1184,75 @@ mod tests {
     }
 
     #[test]
+    fn stored_provider_defaults_do_not_follow_a_changed_request_protocol() {
+        let key = || Some("synthetic-stored-key".to_owned());
+        let requested_url = resolve_base_url("anthropic", None).unwrap();
+        assert!(
+            stored_key_for_url(
+                key(),
+                None,
+                Some("openai"),
+                None,
+                "anthropic",
+                &requested_url
+            )
+            .is_err()
+        );
+        let original_url = resolve_base_url("openai", None).unwrap();
+        assert_eq!(
+            stored_key_for_url(key(), None, Some("openai"), None, "openai", &original_url).unwrap(),
+            key()
+        );
+        assert!(
+            stored_key_for_url(
+                key(),
+                Some("http://127.0.0.1:1234/v1"),
+                Some("openai"),
+                None,
+                "openai",
+                "http://127.0.0.1:5678/v1"
+            )
+            .is_err()
+        );
+        assert!(
+            stored_key_for_url(
+                key(),
+                Some(&original_url),
+                Some("openai"),
+                None,
+                "anthropic",
+                &original_url
+            )
+            .is_err()
+        );
+        assert!(stored_key_for_url(key(), None, None, None, "openai", &original_url).is_err());
+        assert!(
+            stored_key_for_url(
+                key(),
+                None,
+                Some("openai"),
+                Some("new-key"),
+                "anthropic",
+                &requested_url
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            stored_key_for_url(
+                key(),
+                None,
+                Some("openai"),
+                Some(""),
+                "anthropic",
+                &requested_url
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
     fn provider_id_and_stored_key_fallback_follow_security_contract() {
         assert_eq!(validate_provider_id("custom-1").unwrap(), "custom-1");
         assert_eq!(validate_provider_id("my provider").unwrap(), "my provider");
@@ -1316,17 +1425,6 @@ mod tests {
 
         // 2. Engine installed + service stopped -> reads stored key from config.toml.
         install_mock_engine_for_discover(&config, "2.8.1-o1");
-        let cfg_path = config.kimi_home.join("config.toml");
-        std::fs::write(
-            &cfg_path,
-            r#"[providers.p1]
-type = "openai"
-api_key = "sk-offline-stored"
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
         let (model_addr, model_requests) = spawn_mock_server(vec![
             MockReply::json(StatusCode::OK, json!({"data": [{"id": "offline-model-1"}]})),
             MockReply::json(
@@ -1343,6 +1441,20 @@ api_key = "sk-offline-stored"
             ),
         ])
         .await;
+
+        let cfg_path = config.kimi_home.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"[providers.p1]
+type = "openai"
+api_key = "sk-offline-stored"
+base_url = "http://{model_addr}"
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         let app = App::new(config).await.unwrap();
         let router = crate::api::router(app.clone());
@@ -1365,6 +1477,17 @@ api_key = "sk-offline-stored"
             serde_json::from_str::<Value>(&text).unwrap(),
             json!({"items": [{"id": "offline-model-1"}]})
         );
+
+        let changed_url = send(
+            router.clone(),
+            json!({
+                "provider_id": "p1",
+                "type": "openai",
+                "base_url": "http://127.0.0.1:9"
+            }),
+        )
+        .await;
+        assert_eq!(changed_url.status(), StatusCode::BAD_REQUEST);
 
         // 2b. Explicit api_key overrides stored key.
         let resp = send(
@@ -1419,13 +1542,22 @@ api_key = "sk-offline-stored"
         }
 
         // 3. Service running -> uses upstream provider detail rather than offline config.toml.
-        let (upstream_addr, _) = spawn_mock_server(vec![MockReply::json(
-            StatusCode::OK,
-            json!({
-                "code": 0,
-                "data": { "id": "p1", "type": "openai", "api_key": "sk-from-upstream" }
-            }),
-        )])
+        let (upstream_addr, _) = spawn_mock_server(vec![
+            MockReply::json(
+                StatusCode::OK,
+                json!({
+                    "code": 0,
+                    "data": { "id": "p1", "type": "openai", "api_key": "sk-from-upstream", "base_url": format!("http://{model_addr}") }
+                }),
+            ),
+            MockReply::json(
+                StatusCode::OK,
+                json!({
+                    "code": 0,
+                    "data": { "id": "p1", "type": "openai", "api_key": "sk-from-upstream", "base_url": format!("http://{model_addr}") }
+                }),
+            ),
+        ])
         .await;
         let upstream =
             crate::process::Upstream::test_loopback(upstream_addr, "upstream-discover-token-1234");
@@ -1433,7 +1565,7 @@ api_key = "sk-offline-stored"
             .await;
 
         let resp = send(
-            router,
+            router.clone(),
             json!({
                 "provider_id": "p1",
                 "type": "openai",
@@ -1451,5 +1583,18 @@ api_key = "sk-offline-stored"
             recorded[3].headers.get(header::AUTHORIZATION).unwrap(),
             "Bearer sk-from-upstream"
         );
+        drop(recorded);
+
+        let changed_url = send(
+            router,
+            json!({
+                "provider_id": "p1",
+                "type": "openai",
+                "base_url": "http://127.0.0.1:9"
+            }),
+        )
+        .await;
+        assert_eq!(changed_url.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(model_requests.lock().unwrap().len(), 4);
     }
 }

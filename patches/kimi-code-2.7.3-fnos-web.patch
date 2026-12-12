@@ -55,41 +55,26 @@ index 988c3b1..6f64c3f 100644
      alias: [
        {
 diff --git a/packages/app-client/src/client/sessionRoute.ts b/packages/app-client/src/client/sessionRoute.ts
-index 6cc27cc..a62fb5e 100644
 --- a/packages/app-client/src/client/sessionRoute.ts
 +++ b/packages/app-client/src/client/sessionRoute.ts
-@@ -9,8 +9,21 @@ import {
- } from '@moonshot-ai/app-core/lib';
- import type { ExtendedState } from './types';
- 
-+function basePath(): string {
+@@ -44,3 +44,9 @@
++function sessionBase(path: string): string {
 +  const prefix = '/app/kimicode/web';
-+  return window.location.pathname === prefix || window.location.pathname.startsWith(`${prefix}/`) ? prefix : '';
-+}
-+
-+function withBasePath(path: string): string {
-+  return `${basePath()}${path}`;
++  return path === prefix || path.startsWith(`${prefix}/`) ? prefix : '';
 +}
 +
  export function routeLocation(): Pick<Location, 'pathname'> {
 -  return { pathname: stripRcDevicePrefix(window.location.pathname) };
-+  const pathname = stripRcDevicePrefix(window.location.pathname);
-+  if (basePath() && pathname.startsWith(`${basePath()}/`)) {
-+    return { pathname: pathname.slice(basePath().length) };
-+  }
-+  return { pathname };
++  const path = window.location.pathname;
++  return { pathname: stripRcDevicePrefix(path.slice(sessionBase(path).length) || '/') };
  }
- 
- export interface SessionRouteDeps {
-@@ -27,7 +40,7 @@ export function createSessionRoute(rawState: ExtendedState, deps: SessionRouteDe
-     if (mode === 'none') return;
-     if (typeof window === 'undefined' || !window.history) return;
-     if (routeLocation().pathname === target) return;
--    const carried = withRcQuery(target, window.location.search);
-+    const carried = withRcQuery(withBasePath(target), window.location.search);
-     try {
-       if (mode === 'push') window.history.pushState(null, '', carried);
-       else window.history.replaceState(null, '', carried);
+@@ -74,5 +80,5 @@ export function createSessionRoute(rawState: ExtendedState, deps: SessionRouteDe
+     if (router) return router;
+     const r = createRouter({
+-      history: createWebHistory('/'),
++      history: createWebHistory(sessionBase(window.location.pathname) || '/'),
+       routes: [{ path: '/:pathMatch(.*)*', component: { render: () => null } }],
+     });
 diff --git a/packages/vite-preset/src/index.ts b/packages/vite-preset/src/index.ts
 index ba3a25b..c297b39 100644
 --- a/packages/vite-preset/src/index.ts

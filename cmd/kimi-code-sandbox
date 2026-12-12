@@ -10,7 +10,9 @@ sandbox_inside() {
     local root=$1 program=$2
     shift 2
     local -a projects=()
-    local source target device node_root='' shared_tmp='' sandbox_path
+    local source target device shared_tmp='' sandbox_path runtime_bins='' runtime_libs='' canonical suite
+    local -a runtime_roots=()
+    local -A mounted_runtimes=()
     if [[ ${1:-} == --shared-tmp ]]; then
         shared_tmp=$2
         shift 2
@@ -40,14 +42,29 @@ sandbox_inside() {
         mount -o remount,bind,ro "$target"
     done
 
-    for source in /vol*/@appcenter/nodejs_v24; do
-        [[ -d $source && -x $source/bin/node && -e $source/bin/npm ]] || continue
-        node_root=$source
-        target="$root$node_root"
+    # Reuse only recognized runtime packages, never mount @appcenter wholesale.
+    shopt -s nullglob
+    runtime_roots=(/var/apps/{nodejs_v*,python3*,git,go,golang,rust,jdk*,java*,php8*}/target
+                   /vol*/@appcenter/{nodejs_v*,python3*,git,go,golang,rust,jdk*,java*,php8*})
+    shopt -u nullglob
+    for source in "${runtime_roots[@]}"; do
+        [[ -d $source/bin ]] || continue
+        canonical=$(realpath -e -- "$source") || continue
+        [[ $canonical =~ ^/vol[1-9][0-9]*/@appcenter/(nodejs_v[0-9]+|python3[0-9]*|git|go|golang|rust|jdk[0-9]*|java[0-9]*|php8[0-9]*)$ ]] || continue
+        [[ -z ${mounted_runtimes[$canonical]:-} ]] || continue
+        mounted_runtimes[$canonical]=1
+        target="$root$canonical"
         mkdir -p -- "$target"
-        mount --bind "$node_root" "$target"
+        mount --bind "$canonical" "$target"
         mount -o remount,bind,ro "$target"
-        break
+        runtime_bins="$canonical/bin${runtime_bins:+:$runtime_bins}"
+        if [[ -d $canonical/lib ]]; then
+            runtime_libs="$canonical/lib${runtime_libs:+:$runtime_libs}"
+        fi
+        # fnOS entry scripts use /var/apps/<suite>/target shebangs.
+        suite=${canonical##*/}
+        mkdir -p -- "$root/var/apps/$suite"
+        ln -s -- "$canonical" "$root/var/apps/$suite/target"
     done
 
     engine_root="${program%/*}"
@@ -93,11 +110,12 @@ sandbox_inside() {
     rmdir /.oldroot
 
     sandbox_path=/usr/local/bin:/usr/bin:/bin
-    if [[ -n $node_root ]]; then
-        sandbox_path="$node_root/bin:$sandbox_path"
+    if [[ -n $runtime_bins ]]; then
+        sandbox_path="$runtime_bins:$sandbox_path"
     fi
     exec /usr/bin/env -i \
         PATH="$sandbox_path" \
+        LD_LIBRARY_PATH="$runtime_libs" \
         HOME=/tmp/kimicode-fnos-home \
         TMPDIR=/tmp \
         USER=root \
@@ -125,6 +143,7 @@ while [[ ${1:-} == --project ]]; do
     [[ $# -ge 2 ]] || fail '--project 缺少目录'
     project=$(realpath -e -- "$2") || fail '项目目录不可访问'
     [[ -d $project ]] || fail '项目路径必须是目录'
+    [[ $project != / ]] || fail '不能把宿主根目录作为项目'
     projects+=("$project")
     shift 2
 done

@@ -1,12 +1,26 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import KimiIcon from './KimiIcon.vue'
+import { authorizedFetch } from '../api'
 
 const PAGE_SIZE = 10
 const catalogAction = `${import.meta.env.BASE_URL}api/engines/catalog`
 const props = defineProps<{ stopped: boolean; autostart?: boolean }>()
 const emit = defineEmits<{ changed: [] }>()
 interface Release { id: string; version: string; source?: string; runtime?: string; download_source?: string; installed?: boolean }
+interface Tool { id: string; name: string; available: boolean; path: string | null; version: string | null; reason: string | null }
+interface Environment { host: Tool[]; sandbox: Tool[] | null; sandbox_status: string; node_installer: { available: boolean; path: string | null; version: string | null; reason: string | null } }
+const environment = ref<Environment | null>(null), environmentBusy = ref(false), environmentError = ref('')
+const reasonNames: Record<string, string> = { missing: '未安装或未找到', permission: '无执行权限', probe_failed: '版本探测失败', node_missing: '未找到 Node.js', node_permission: '包账号无执行权限', node_version: '版本低于 24.16', node_probe_failed: '版本探测失败' }
+async function probeEnvironment() {
+  if (environmentBusy.value) return
+  environmentBusy.value = true; environmentError.value = ''
+  try { environment.value = await call('/environment') }
+  catch (reason) { environmentError.value = reason instanceof Error ? reason.message : '环境探测失败' }
+  finally { environmentBusy.value = false }
+}
+function sandboxTool(id: string) { return environment.value?.sandbox?.find(tool => tool.id === id) }
+function toolState(tool: Tool | undefined) { return tool?.available ? `${tool.version} · ${tool.path}` : reasonNames[tool?.reason || ''] || '未验证' }
 const runtime = ref<'node' | 'native'>('node')
 const npmSource = ref<'npmjs' | 'npmmirror'>('npmjs')
 const downloadSource = computed(() => runtime.value === 'native' ? 'official' : npmSource.value)
@@ -37,7 +51,7 @@ const currentOnPage = computed(() => rows.value.some(item => item.id === current
 const firstActivation = computed(() => props.stopped && !current.value && total.value === 1)
 
 async function call(path = '', body?: BodyInit) {
-  const response = await fetch(`${import.meta.env.BASE_URL}api/engines${path}`, {
+  const response = await authorizedFetch(`${import.meta.env.BASE_URL}api/engines${path}`, {
     method: body === undefined ? 'GET' : 'POST', body, cache: 'no-store', mode: 'same-origin',
     headers: typeof body === 'string' ? {'Content-Type':'application/json'} : {},
   })
@@ -89,13 +103,42 @@ function check() {
     notice.value = '已获取最新官方版本列表。'
   })
 }
+const pendingDownload = ref<string | null>(null)
+const cancellingDownload = ref(false)
+let cancelRequested = false
 function download(id: string) {
+  pendingDownload.value = id
   void run(`正在下载并校验版本 ${id}…`, async () => {
-    await call('/download', JSON.stringify({id, download_source: downloadSource.value}))
-    available.value = available.value.filter(item => item.id !== id)
-    emit('changed')
-    notice.value = current.value ? '版本已下载并校验完成，可在停止服务后切换。' : '版本已下载并校验完成，请点击「启用此版本」继续。'
+    try {
+      await call('/download', JSON.stringify({id, download_source: downloadSource.value}))
+      if (cancelRequested) return
+      available.value = available.value.filter(item => item.id !== id)
+      emit('changed')
+      notice.value = current.value ? '版本已下载并校验完成，可在停止服务后切换。' : '版本已下载并校验完成，请点击「启用此版本」继续。'
+    } catch (reason) {
+      if (!cancelRequested) throw reason
+    } finally {
+      pendingDownload.value = null
+      cancelRequested = false
+    }
   })
+}
+async function cancelDownload() {
+  const id = pendingDownload.value
+  if (!id || cancellingDownload.value) return
+  cancelRequested = true
+  cancellingDownload.value = true
+  notice.value = ''; error.value = ''
+  try {
+    await call('/cancel', JSON.stringify({ id }))
+    emit('changed')
+    notice.value = `已取消下载 ${id}：安装器已停止，临时目录已清理；已安装版本不受影响。`
+  } catch (reason) {
+    cancelRequested = false
+    error.value = reason instanceof Error ? reason.message : '取消下载失败'
+  } finally {
+    cancellingDownload.value = false
+  }
 }
 function choose(id: string) {
   if (!props.stopped || id === current.value) return
@@ -105,11 +148,24 @@ function choose(id: string) {
     notice.value = '版本已启用。完成项目授权并启动服务后，即可打开工作台。'
   })
 }
+const pendingRemove = ref<string | null>(null)
+function askRemove(id: string) {
+  pendingRemove.value = pendingRemove.value === id ? null : id
+}
+function remove(id: string) {
+  void run(`正在删除版本 ${id}…`, async () => {
+    await call('/remove', JSON.stringify({ id }))
+    pendingRemove.value = null
+    emit('changed')
+    notice.value = `已删除版本 ${id}：只移除了引擎目录，账号、会话与项目数据保留。`
+  })
+}
 function goPage(target: number) {
   if (target < 0 || target >= pageCount.value) return
   void run(`正在读取第 ${target + 1} 页…`, async () => { await refresh(target) }, false)
 }
 onMounted(() => {
+  void probeEnvironment()
   if (props.autostart) check()
   else void reload()
 })
@@ -128,6 +184,23 @@ onMounted(() => {
     </div>
     <div class="card-body">
       <p class="card-note">选择安装方式和下载源，在线获取官方稳定版本；本地校验通过后即可切换，无需先启动服务。</p>
+      <details class="runtime-environment">
+        <summary>本机环境 <span v-if="environment?.node_installer.available">· Node.js {{ environment.node_installer.version }}</span><span v-else-if="environmentBusy">· 探测中…</span></summary>
+        <p class="card-note">复用系统和飞牛已安装工具，不额外安装运行时。项目工具以沙箱内实测结果为准。</p>
+        <button class="btn-outline btn-xs" type="button" :disabled="environmentBusy" @click="probeEnvironment">{{ environmentBusy ? '正在探测…' : '重新探测' }}</button>
+        <p v-if="environmentError" class="card-note" role="alert">{{ environmentError }}</p>
+        <template v-if="environment">
+          <p class="card-note">服务安装使用：{{ environment.node_installer.available ? `${environment.node_installer.version} · ${environment.node_installer.path}` : reasonNames[environment.node_installer.reason || ''] || '未找到可用 Node.js' }}</p>
+          <p v-if="environment.sandbox_status !== 'verified'" class="card-note" role="status">项目沙箱探测未通过，暂不能确认工具在项目中可用。</p>
+          <dl class="runtime-tools">
+            <div v-for="tool in environment.host" :key="tool.id">
+              <dt>{{ tool.name }}</dt>
+              <dd>后台：{{ toolState(tool) }}</dd>
+              <dd>项目：{{ toolState(sandboxTool(tool.id)) }}</dd>
+            </div>
+          </dl>
+        </template>
+      </details>
       <form class="engine-install-options" :action="catalogAction" method="get" aria-label="版本安装选项" @submit.prevent="check">
         <div class="field">
           <label class="field-label" for="engine-runtime">安装方式</label>
@@ -183,8 +256,16 @@ onMounted(() => {
                 <span v-if="row.installed" class="release-meta">{{ installLabel(row) }}</span>
                 <span v-else-if="row.source === 'official'" class="release-meta">{{ row.runtime === 'native' ? '原生二进制' : 'npm / Node.js' }} · {{ sourceNames[downloadSource] }} · 下载后本地校验</span>
               </div>
-              <button v-if="!row.installed" class="btn-outline btn-sm" type="button" :disabled="busy" @click="download(row.id)">下载 {{ row.id }}</button>
+              <button v-if="!row.installed" class="btn-outline btn-sm" type="button" :disabled="busy" :aria-label="`下载 ${row.id}`" @click="download(row.id)">下载</button>
               <button v-else-if="row.id !== current" class="btn-sm" :class="firstActivation ? 'btn-primary' : 'btn-outline'" type="button" :disabled="busy || !stopped" @click="choose(row.id)">{{ current ? '切换到此版本' : '启用此版本' }}</button>
+              <button v-if="row.installed && row.id !== current" class="btn-outline btn-sm" type="button" :disabled="busy" @click="pendingRemove === row.id ? remove(row.id) : askRemove(row.id)">{{ pendingRemove === row.id ? '确认删除' : '删除' }}</button>
+              <div v-if="pendingDownload === row.id" class="engine-download-progress">
+                <div class="engine-download-heading">
+                  <span class="card-note" role="status">{{ cancellingDownload ? `正在取消下载 ${row.id}…` : `正在下载并校验 ${row.id}…` }}</span>
+                  <button class="btn-outline btn-sm" type="button" :disabled="cancellingDownload" @click="cancelDownload">{{ cancellingDownload ? '正在取消…' : '取消下载' }}</button>
+                </div>
+                <span class="progress-track" aria-hidden="true"><span class="progress-bar"></span></span>
+              </div>
             </li>
           </ul>
           <nav v-if="totalRows > PAGE_SIZE" class="engine-pagination" aria-label="版本分页">
@@ -195,7 +276,7 @@ onMounted(() => {
           <p class="card-note">各版本共用同一份账号凭证、设置、会话记录与工作区文件；切换前会在临时副本中完成预检，预检失败不会影响当前版本。</p>
           <p v-if="items.length && !stopped" class="card-note">切换版本前请先停止服务；在线下载可在服务运行时进行。</p>
         </template>
-        <div v-if="busy" class="busy-state">
+        <div v-if="busy && !pendingDownload" class="busy-state">
           <span class="progress-track" aria-hidden="true"><span class="progress-bar"></span></span>
           <p class="card-note" role="status">{{ stage }}</p>
         </div>
@@ -213,6 +294,11 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.runtime-environment { margin-block: 1rem; padding: .75rem; border: 1px solid var(--border-color, #8885); border-radius: .75rem; }
+.runtime-environment summary { cursor: pointer; font-size: .875rem; }
+.runtime-tools { display: grid; gap: .65rem; font-size: .8rem; }
+.runtime-tools dt { font-weight: 600; }
+.runtime-tools dd { margin-inline: 0; overflow-wrap: anywhere; opacity: .8; }
 .engine-install-options { display: grid; gap: 1rem; margin-block: 1rem; }
 .engine-install-options .field { min-width: 0; width: 100%; }
 .engine-install-options select { min-width: 0; width: 100%; min-height: 48px; font-size: 1rem; }

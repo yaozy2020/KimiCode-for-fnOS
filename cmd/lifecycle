@@ -142,8 +142,7 @@ session_matches() {
 supervisor_alive() {
     read_proc "$pid" && [[ $proc_state != Z && $proc_state != X && $proc_start == "$started" &&
         $proc_group == "$pid" && $proc_session == "$pid" ]] &&
-        [[ $(stat -c %u -- "/proc/$pid" 2>/dev/null) == "$EUID" &&
-            $(stat -Lc %d:%i -- "/proc/$pid/exe" 2>/dev/null) == "$executable" ]]
+        [[ $(stat -Lc %d:%i -- "/proc/$pid/exe" 2>/dev/null) == "$executable" ]]
 }
 
 socket_ready() {
@@ -168,7 +167,8 @@ live_groups() {
     session_matches || return 0
     listing=$(ps -s "$pid" -o pgid=,euid=,stat=) || result=$?
     (( result <= 1 )) || fail '无法检查受管进程组。'
-    awk -v uid="$EUID" '$1 > 1 && $2 == uid && $3 !~ /^[ZX]/ { print $1 }' <<< "$listing" | sort -un
+    # 按会话枚举，不按脚本用户过滤：supervisor 与后代属于包账号，不是 root。
+    awk '$1 > 1 && $3 !~ /^[ZX]/ { print $1 }' <<< "$listing" | sort -un
 }
 
 wait_for_exit() {
@@ -205,7 +205,37 @@ stop_supervisor() {
             fi
         fi
     fi
+    # 进程记录失效（机器重启、旧版本格式不同）时按程序身份回收旧会话，
+    # 避免升级把旧 supervisor 和它的引擎/沙箱留成孤儿进程。
+    reap_legacy_supervisor
     rm -f -- "$pid_file" || fail '无法清除 supervisor 进程记录。'
+}
+
+reap_legacy_supervisor() {
+    local expected process victim attempts remaining
+    expected=$(stat -Lc %d:%i -- "$supervisor" 2>/dev/null) || return 0
+    for process in /proc/[0-9]*; do
+        [[ $(stat -Lc %d:%i -- "$process/exe" 2>/dev/null) == "$expected" ]] || continue
+        victim=${process##*/}
+        read_proc "$victim" || continue
+        kill -TERM -- "-$proc_group" 2>/dev/null || true
+    done
+    attempts=30
+    while (( attempts > 0 )); do
+        remaining=0
+        for process in /proc/[0-9]*; do
+            [[ $(stat -Lc %d:%i -- "$process/exe" 2>/dev/null) == "$expected" ]] || continue
+            remaining=$((remaining + 1))
+        done
+        (( remaining == 0 )) && return 0
+        sleep 0.1
+        attempts=$((attempts - 1))
+    done
+    for process in /proc/[0-9]*; do
+        [[ $(stat -Lc %d:%i -- "$process/exe" 2>/dev/null) == "$expected" ]] || continue
+        read_proc "${process##*/}" || continue
+        kill -KILL -- "-$proc_group" 2>/dev/null || true
+    done
 }
 
 start_supervisor() {
@@ -283,6 +313,26 @@ snapshot_data() {
         rm -f -- "$temp"
         fail '无法创建并保存私有数据快照，升级已中止。'
     fi
+    prune_snapshots
+}
+
+prune_snapshots() {
+    local snapshot name
+    local -a archives=()
+    shopt -s nullglob
+    for snapshot in "$snapshots"/upgrade-*.tar.gz; do
+        name=${snapshot##*/}
+        [[ $name =~ ^upgrade-[0-9]{8}T[0-9]{6}Z\.[A-Za-z0-9]{8}\.tar\.gz$ ]] || continue
+        [[ -f $snapshot && ! -L $snapshot && -O $snapshot ]] || fail '升级快照目录包含不安全的文件。'
+        archives+=("$snapshot")
+    done
+    shopt -u nullglob
+    (( ${#archives[@]} > 3 )) || return 0
+    mapfile -t archives < <(printf '%s\n' "${archives[@]}" | sort -r)
+    for snapshot in "${archives[@]:3}"; do
+        rm -f -- "$snapshot" || fail '无法清理历史升级快照。'
+    done
+    sync -f -- "$snapshots" || fail '无法保存升级快照清理结果。'
 }
 
 preserve_bundled_engine() {

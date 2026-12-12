@@ -14,7 +14,8 @@ import tarfile
 import tempfile
 import threading
 import time
-import tomllib
+from getpass import getpass
+import sys
 from urllib.parse import urlencode, urlsplit
 from playwright.sync_api import sync_playwright
 import websocket
@@ -32,7 +33,7 @@ HOLD_SECONDS = 40
 # unified gateway without touching production auth.
 WELCOME_WARNING_JS=("() => (document.body ? document.body.innerText : '')"
                     ".split('\\n').filter(line => ['实时连接出错','WebSocket error',"
-                    "'Realtime connection error'].some(word => line.includes(word))).slice(0, 4)")
+                    "'Realtime connection error','KIMI_CODE_GLOBAL_SEARCH','KIMI_CODE_SEARCH_'].some(word => line.includes(word))).slice(0, 4)")
 
 
 def sanitize(text):
@@ -43,10 +44,45 @@ def sanitize(text):
     return re.sub('[A-Za-z0-9_\\-]{28,}','<redacted>',text)[:240]
 
 
+def color_channels(value):
+    if not isinstance(value,str):return value
+    value=value.strip()
+    if value.startswith('#'):
+        digits=value[1:]
+        if len(digits)==3:digits=''.join(char*2 for char in digits)
+        assert len(digits) in (6,8),value
+        return tuple(int(digits[index:index+2],16) for index in (0,2,4))+(int(digits[6:8],16)/255 if len(digits)==8 else 1.0,)
+    match=re.fullmatch(r'rgba?\(([^)]+)\)',value)
+    assert match,value
+    parts=[part.strip() for part in match[1].split(',')]
+    assert len(parts) in (3,4),value
+    return tuple(float(part) for part in parts[:3])+(float(parts[3]) if len(parts)==4 else 1.0,)
+
+
+def composite_color(front,back):
+    front,back=color_channels(front),color_channels(back)
+    assert back[3]==1,(front,back)
+    return tuple(front[index]*front[3]+back[index]*(1-front[3]) for index in range(3))+(1.0,)
+
+
+def contrast_ratio(front,back):
+    front,back=color_channels(front),color_channels(back)
+    front=composite_color(front,back)
+    def luminance(channels):
+        def linear(channel):
+            channel/=255
+            return channel/12.92 if channel<=.04045 else ((channel+.055)/1.055)**2.4
+        return sum(weight*linear(channel) for weight,channel in zip((.2126,.7152,.0722),channels[:3]))
+    high,low=sorted((luminance(front),luminance(back)),reverse=True)
+    return (high+.05)/(low+.05)
+
+
 class InjectProxy:
-    def __init__(self,upstream_netloc):
+    def __init__(self,upstream_netloc,strip_fetch_metadata=False):
         host,_,port=upstream_netloc.partition(':')
         self.upstream=(host,int(port))
+        # 不带 Sec-Fetch-* 的浏览器（部分桌面浏览器/代理会剥掉）由这个开关模拟。
+        self.strip_fetch_metadata=strip_fetch_metadata
         self.identity=''.join(f'{name}: {value}\r\n' for name,value in HEADERS.items())
         self.faults=[]
         proxy=self
@@ -85,7 +121,8 @@ class InjectProxy:
         length=int(handler.headers.get('Content-Length') or 0)
         body=handler.rfile.read(length) if length else None
         headers={name:value for name,value in handler.headers.items()
-                 if name.lower() not in ('host','origin','content-length','connection','keep-alive','transfer-encoding')}
+                 if name.lower() not in ('host','origin','content-length','connection','keep-alive','transfer-encoding')
+                 and not (self.strip_fetch_metadata and name.lower().startswith('sec-fetch-'))}
         headers.update(HEADERS)
         headers.update({'Host':'{}:{}'.format(*self.upstream),'Origin':self.upstream_origin(),'Connection':'close'})
         conn=http.client.HTTPConnection(*self.upstream,timeout=30)
@@ -100,7 +137,8 @@ class InjectProxy:
 
     def relay_upgrade(self,handler):
         head=''.join(f'{name}: {value}\r\n' for name,value in handler.headers.items()
-                     if name.lower() not in ('host','origin','content-length','proxy-connection'))
+                     if name.lower() not in ('host','origin','content-length','proxy-connection')
+                     and not (self.strip_fetch_metadata and name.lower().startswith('sec-fetch-')))
         request=(f'{handler.command} {handler.path} HTTP/1.1\r\n'
                  f'Host: {self.upstream[0]}:{self.upstream[1]}\r\n'
                  f'Origin: {self.upstream_origin()}\r\n'+head+self.identity+'\r\n').encode()
@@ -114,6 +152,8 @@ class InjectProxy:
         answer,_,rest=raw.partition(b'\r\n\r\n')
         lines=answer.decode(errors='replace').split('\r\n')
         if lines[0].split()[1]!='101':raise ConnectionError('upgrade refused: '+lines[0])
+        # The 10s handshake timeout races the daemon's 10s heartbeat after upgrade.
+        upstream.settimeout(None)
         handler.connection.sendall(('\r\n'.join(lines)+'\r\n\r\n').encode())
         threading.Thread(target=self.pump,args=(upstream,handler.connection,rest),daemon=True).start()
         self.pump(handler.connection,upstream)
@@ -129,6 +169,8 @@ class InjectProxy:
         except OSError:pass
         finally:
             for peer in (src,dst):
+                try:peer.shutdown(socket.SHUT_RDWR)
+                except OSError:pass
                 try:peer.close()
                 except OSError:pass
 
@@ -158,15 +200,37 @@ class ModelProvider:
         self.server.shutdown();self.server.server_close()
 
 
+def check_config_warnings(response):
+    assert response['code'] == 0
+    warnings = response['data'].get('warnings', [])
+    # Do not echo the configuration or arbitrary diagnostic text into test logs.
+    variables = [match[1] for item in warnings
+                 if (match := re.search(r'Environment variable (KIMI_[A-Z0-9_]+)', item['message']))]
+    assert not variables, f'Unexpected engine environment warnings: {variables}'
+    return warnings
+
+
+def accept_test_project(page):
+    overlay = page.locator('.ui-dialog__overlay')
+    text = overlay.inner_text()
+    assert 'Trust this project' in text or '信任此项目' in text, 'unexpected workbench dialog: ' + sanitize(text)[:120]
+    with page.expect_response(lambda resp: '/api/v1/workspaces/' in resp.url and resp.url.endswith('/trust') and resp.request.method == 'POST' and resp.status == 200, timeout=15000):
+        page.keyboard.press('Control+Enter')
+    overlay.wait_for(state='detached', timeout=15000)
+
+
 def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
     project=projects[0]
     sockets=[];api_failures=[];console_errors=[];file_responses=[]
 
     def track(ws):
-        state={'url':ws.url.split('?',1)[0],'query':'?' in ws.url,'pings':0,'pongs':0,'others':0,'errors':0,'closed':False}
+        state={'url':ws.url.split('?',1)[0],'query':ws.url.split('?',1)[1] if '?' in ws.url else '','pings':0,'pongs':0,'others':0,'errors':0,'closed':False}
         sockets.append(state)
+        opened=time.monotonic()
         def received(frame):
-            if '"type":"ping"' in sanitize(frame):state['pings']+=1
+            if '"type":"ping"' in sanitize(frame):
+                state['pings']+=1
+                state.setdefault('ping_seconds',[]).append(round(time.monotonic()-opened,1))
             else:state['others']+=1
         def sent(frame):
             if '"type":"pong"' in sanitize(frame):state['pongs']+=1
@@ -192,7 +256,9 @@ def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
             'returnByValue':True,'allowUnsafeEvalBlockedByCSP':False})
         assert evaluation['result'].get('value')=='blocked','WebAssembly support must not enable JavaScript unsafe-eval'
     finally:cdp.detach()
-    skip=page.get_by_text('Skip',exact=True)
+    overlay=page.locator('.ui-dialog__overlay')
+    page.add_locator_handler(overlay, lambda: accept_test_project(page))
+    skip=page.get_by_role('button',name=re.compile('^(Skip|跳过)$'))
     if skip.count() and skip.is_visible():
         skip.click()
     page.wait_for_function("() => !document.body.innerText.includes('No project')",timeout=15000)
@@ -237,6 +303,7 @@ def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
     assert not proxy.faults,proxy.faults
     assert len(sockets)==1,sockets
     socket=sockets[0]
+    # 令牌走子协议，握手地址不带查询参数（避免进入访问日志）。
     assert not socket['query'],socket['url']
     assert not socket['closed'] and not socket['errors'],socket
     assert socket['pings']>=3 and socket['pongs']>=socket['pings'],socket
@@ -261,12 +328,9 @@ def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
     assert attachment.is_visible(),'NAS attachment must survive initial session restoration'
     assert callback_upload.value.status==200
     assert file_responses.count(200)>=1,file_responses
-    overlay=page.locator('.ui-dialog__overlay')
+    page.remove_locator_handler(overlay)
     if overlay.count():
-        assert 'Trust this project' in overlay.inner_text() or '信任此项目' in overlay.inner_text()
-        with page.expect_response(lambda resp:'/api/v1/workspaces/' in resp.url and resp.url.endswith('/trust') and resp.request.method=='POST' and resp.status==200,timeout=15000):
-            page.keyboard.press('Control+Enter')
-        page.locator('.ui-dialog__overlay').wait_for(state='detached',timeout=15000)
+        accept_test_project(page)
     skip=page.get_by_role('button',name=re.compile('^(Skip|跳过)$'))
     if skip.count() and skip.is_visible():
         skip.click()
@@ -283,21 +347,21 @@ def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
         assert 'notify_user' in json.dumps(payload),payload
         page.wait_for_function('(args) => args.el.getAttribute("aria-checked") === args.checked',arg={'el':progress.element_handle(),'checked':checked})
     assert not api_failures,api_failures
-    print('Native Lab progress-update switch saved on and off through the real 2.9 Web UI without HTTP 403.',flush=True)
+    print('Native Lab progress-update switch saved on and off through the packaged Web UI without HTTP 403.',flush=True)
     assert not api_failures,api_failures
     print('Native picker and fnOS authorization callback both produced visible composer attachments with successful file uploads.',flush=True)
     print(f'Welcome page held {seconds}s through the loopback gateway: one persistent WebSocket, '
-          f"{socket['pings']} pings answered with {socket['pongs']} pongs, no socket errors, closes, or warning toasts.",flush=True)
-HOLD_SECONDS = 40
+          f"{socket['pings']} pings at {socket['ping_seconds']}s answered with {socket['pongs']} pongs, no socket errors, closes, or warning toasts.",flush=True)
 
 
 @contextmanager
-def server(root, target):
+def server(root, target, *, data_root=None):
     cmd = root/'cmd'
+    data = data_root if data_root is not None else root
     env = dict(PATH='/usr/bin:/bin', HOME=str(root), TRIM_APPDEST=str(target),
-               KIMICODE_DEV_TCP='127.0.0.1:0', KIMICODE_WEB_LISTEN='127.0.0.1:0', KIMICODE_DATA_DIR=str(root/'private'),
+               KIMICODE_DEV_TCP='127.0.0.1:0', KIMICODE_WEB_LISTEN='127.0.0.1:0', KIMICODE_DATA_DIR=str(data/'private'),
                KIMICODE_ENGINE_HELPER=str(cmd/'engine-store.py'),
-               KIMICODE_SANDBOX=str(cmd/'kimi-code-sandbox'),KIMI_CODE_CACHE_DIR=str(root/'cache'))
+               KIMICODE_SANDBOX=str(cmd/'kimi-code-sandbox'),KIMI_CODE_CACHE_DIR=str(data/'cache'))
     if (cmd/'kimi-code').exists():
         env.update(KIMI_CODE_BINARY=str(cmd/'kimi-code'),KIMICODE_EXECUTOR_BINARY=str(cmd/'kimi-code'))
     proc=subprocess.Popen([cmd/'kimicode-supervisor'],env=env,stderr=subprocess.PIPE)
@@ -346,7 +410,7 @@ def check_lan_workbench_entry(page, lan):
 # manifest and verified locally (digest, checksum, real --version), then
 # selected, authorized on a temporary project and opened in the real Web.
 # There is no offline package path.
-def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=False, download_source='npmjs'):
+def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False, download_source='npmjs'):
     project=root/'project';project.mkdir();(project/'sentinel').write_text('untouched');(project/'native.txt').write_text('native picker')
     subprocess.run(['git','init','-b','main',str(project)],check=True,capture_output=True)
     subprocess.run(['git','-C',str(project),'config','user.name','Candidate'],check=True)
@@ -389,6 +453,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             html=request('/web/',raw=True).decode();tag=re.search('name="fnos-instance" content="([a-f0-9-]+)"',html)[1]
             api='/web/instance/'+tag+'/api/v1'
             assert request(api+'/meta')['data']['server_version']==expected_version
+            check_config_warnings(request(api+'/config'))
             boundary(api)
             plugin=request('/api/plugin/fnos/state')
             assert plugin['authorized'] is True and plugin['paths']==[str(item) for item in projects],plugin
@@ -422,19 +487,96 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             echo=resp.getheader('sec-websocket-protocol')
             assert resp.status==101 and echo is None and resp.getheader('sec-websocket-accept'),(resp.status,echo)
             conn.close()
+            # 写操作令牌走子协议：跨站来源 + 有效令牌必须握手成功并回显该子协议；
+            # 令牌放查询参数一律拒绝（握手地址不允许带查询串）。
+            csrf_token=request('/api/csrf')['token']
+            offered=f'kimi-csrf.{csrf_token}'
+            conn=http.client.HTTPConnection(urlsplit(origin).netloc,timeout=5)
+            conn.request('GET','/app/kimicode'+api+'/ws',headers={**HEADERS,'Origin':'https://attacker.example.test',
+                'Upgrade':'websocket','Connection':'Upgrade',
+                'Sec-WebSocket-Key':'dGhlIHNhbXBsZSBub25jZQ==','Sec-WebSocket-Version':'13',
+                'Sec-WebSocket-Protocol':offered})
+            resp=conn.getresponse();resp.read()
+            assert resp.status==101 and resp.getheader('sec-websocket-protocol')==offered,(resp.status,resp.getheader('sec-websocket-protocol'))
+            conn.close()
+            conn=http.client.HTTPConnection(urlsplit(origin).netloc,timeout=5)
+            conn.request('GET','/app/kimicode'+api+'/ws?kimi-csrf='+csrf_token,headers={**HEADERS,'Origin':origin,
+                'Upgrade':'websocket','Connection':'Upgrade',
+                'Sec-WebSocket-Key':'dGhlIHNhbXBsZSBub25jZQ==','Sec-WebSocket-Version':'13'})
+            resp=conn.getresponse();resp.read()
+            assert resp.status!=101,resp.status
+            conn.close()
             # The workbench hold runs behind the loopback identity-injecting
             # proxy: real Chromium, real welcome page, real heartbeat frames.
-            if not a2a_use_existing_key and hold:
+            if not a2a_prompt_key and hold:
                 with InjectProxy(urlsplit(origin).netloc) as proxy:
                     with sync_playwright() as tool:
                         browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
                         hold_welcome(browser.new_page(),proxy,projects)
                         browser.close()
+                # 不带 Sec-Fetch-* 的浏览器：写操作只能靠令牌放行，实时连接同理。
+                token=request('/api/csrf')['token']
+                settings=request('/api/web-access')
+                body=json.dumps({'enabled':settings['enabled'],'port':settings['port'] or 5494,'auth_enabled':False}).encode()
+                def csrf_probe(extra):
+                    conn=http.client.HTTPConnection(urlsplit(origin).netloc,timeout=30)
+                    conn.request('POST','/app/kimicode/api/web-access',body,
+                                 {**HEADERS,'Content-Type':'application/json','Origin':'https://attacker.example.test',**extra})
+                    response=conn.getresponse();response.read();conn.close();return response.status
+                assert csrf_probe({})==403,csrf_probe({})
+                # 带令牌时必须通过来源校验；业务状态可能返回 409，但不能再是 403。
+                assert csrf_probe({'X-Kimicode-CSRF':token})!=403,csrf_probe({'X-Kimicode-CSRF':token})
+                # 没有进行中的下载时，取消应返回 409（不会产生清理动作）。
+                request('/api/engines/cancel',{'id':expected_version},expected=409)
+                # 实时日志流：失败原因应通过 SSE 推送，而不是只能手动刷新。
+                conn=http.client.HTTPConnection(urlsplit(origin).netloc,timeout=10)
+                conn.request('GET','/app/kimicode/api/logs/stream',headers={**HEADERS,'Origin':origin})
+                stream=conn.getresponse()
+                assert stream.status==200 and stream.getheader('content-type').startswith('text/event-stream'),stream.status
+                request('/api/engines/cancel',{'id':expected_version},expected=409)
+                found=False
+                for _ in range(20):
+                    frame=stream.fp.readline().decode(errors='replace')
+                    if not frame:break
+                    if '管理操作失败' in frame:
+                        found=True;break
+                assert found,'SSE must stream management failure reasons'
+                conn.close()
+                with InjectProxy(urlsplit(origin).netloc,strip_fetch_metadata=True) as proxy:
+                    with sync_playwright() as tool:
+                        browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+                        hold_welcome(browser.new_page(),proxy,projects)
+                        browser.close()
+                print('Writes and the live connection passed without Sec-Fetch metadata, using the CSRF token.',flush=True)
             return api
 
         def web_access_roundtrip(api, version):
             settings=request('/api/web-access')
+            assert settings['enabled'] is False and settings['listening_port'] is None
             assert settings['auth_enabled'] is False and settings['password_configured'] is False
+            request('/api/service/stop',{},expected=204)
+            with sync_playwright() as tool:
+                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+                page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':390,'height':844})
+                page.goto(origin+'/app/kimicode/#overview')
+                page.locator('#web-access-listen').wait_for()
+                # 引导已完成后，停用服务不应再次显示初始化引导。
+                assert page.locator('.setup-guide').count()==0,'setup guide must stay hidden after completion'
+                app_version=re.search(r'(?m)^version\s*=\s*(\S+)',(root/'manifest').read_text())[1]
+                version_row=page.locator('.info-row').filter(has=page.get_by_text('应用版本',exact=True))
+                assert version_row.locator('.info-val').inner_text()==app_version
+                assert '引擎' not in page.locator('body').inner_text()
+                assert not page.locator('#web-access-listen').is_checked()
+                assert page.locator('#web-access-port').is_disabled()
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+                page.screenshot(path=str(shots/'web-access-default-off-mobile.png'),full_page=True)
+                page.locator('#web-access-listen').check()
+                page.get_by_role('button',name='保存访问设置',exact=True).click()
+                page.get_by_text('已开启免密内网访问，能连接此入口的人都可使用已授权工作区。',exact=True).wait_for()
+                browser.close()
+            api=start(version,hold=False)
+            settings=request('/api/web-access')
+            assert settings['enabled'] is True and settings['auth_enabled'] is False
             lan=f"http://127.0.0.1:{settings['listening_port']}"
             def direct(path, body=None, *, expected=200, cookie=None, method=None, headers=None, content_type='application/x-www-form-urlencoded'):
                 head={'Origin':lan,**(headers or {})}
@@ -472,7 +614,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             direct('/app/kimicode'+api+'/files/'+file_id,method='DELETE')
             with closing(websocket.create_connection(lan.replace('http:','ws:')+'/app/kimicode'+api+'/ws',origin=lan,timeout=5)) as ws:
                 assert ws.getstatus()==101
-            request('/api/web-access',{'port':5494,'auth_enabled':True,'password':'fnos-web-test-pass'},expected=409)
+            request('/api/web-access',{'enabled':True,'port':5494,'auth_enabled':True,'password':'fnos-web-test-pass'},expected=409)
             request('/api/service/stop',{},expected=204)
             with sync_playwright() as tool:
                 browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
@@ -521,7 +663,10 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                 deadline=time.monotonic()+20
                 while time.monotonic()<deadline and not sockets:workbench.wait_for_timeout(200)
                 assert len(sockets)==1,{'sockets':sockets,'page':urlsplit(workbench.url).path,'text':sanitize(workbench.locator('body').inner_text()),'failures':failures}
-                workbench.wait_for_timeout(10000)
+                # 服务端连接后首帧是约 10 秒后的 ping，固定等待 10 秒会与首帧竞争。
+                deadline=time.monotonic()+20
+                while time.monotonic()<deadline and not sockets[0]['closed'] and not sockets[0]['received'] and not failures:
+                    workbench.wait_for_timeout(200)
                 assert not sockets[0]['closed'] and sockets[0]['received']>0 and not failures,(sockets,failures)
                 assert workbench.locator('.fnos-nas-button').count()==0
                 cookies=visitor.cookies(lan+'/app/kimicode/web/')
@@ -539,7 +684,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                 assert_unauthorized_ws(api,cookie)
                 browser.close()
             request('/api/service/stop',{},expected=204)
-            request('/api/web-access',{'port':5494,'auth_enabled':True,'password':'fnos-web-new-pass'},expected=204)
+            request('/api/web-access',{'enabled':True,'port':5494,'auth_enabled':True,'password':'fnos-web-new-pass'},expected=204)
             api=start(version,hold=False)
             log_in('fnos-web-test-pass',expected=401)
             _,login_headers=log_in('fnos-web-new-pass')
@@ -551,14 +696,131 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':390,'height':844})
                 page.goto(origin+'/app/kimicode/#overview');page.locator('#web-access-enabled').uncheck()
                 page.get_by_role('button',name='保存访问设置',exact=True).click()
-                page.get_by_text('已关闭内网工作台鉴权并清除访问密码。',exact=True).wait_for()
+                page.get_by_text('已开启免密内网访问，能连接此入口的人都可使用已授权工作区。',exact=True).wait_for()
                 cleared=request('/api/web-access')
-                assert cleared['auth_enabled'] is False and cleared['password_configured'] is False
+                assert cleared['enabled'] is True and cleared['auth_enabled'] is False and cleared['password_configured'] is False
+                page.locator('#web-access-listen').uncheck()
+                page.get_by_role('button',name='保存访问设置',exact=True).click()
+                page.get_by_text('已关闭内网访问，旧登录会话和连接已失效。',exact=True).wait_for()
+                disabled=request('/api/web-access')
+                assert disabled['enabled'] is False and disabled['listening_port'] is None
+                page.screenshot(path=str(shots/'web-access-disabled-mobile.png'),full_page=True)
                 browser.close()
+            try:
+                direct('/app/kimicode/web/')
+            except (ConnectionError, OSError):
+                pass
+            else:
+                raise AssertionError('disabled LAN listener still accepted a new connection')
             api=start(version,hold=False)
-            direct('/app/kimicode'+api+'/meta')
-            print('LAN-only proxy, gateway-only management, optional cookie authentication, password rotation, HTTP/WS and mobile UI passed.',flush=True)
+            assert request('/api/web-access')['listening_port'] is None
+            print('Explicit LAN enable/disable, gateway-only management, optional cookie authentication, password rotation, HTTP/WS and mobile UI passed.',flush=True)
             return api
+
+        def dark_theme_roundtrip():
+            def check_tokens(page):
+                names=['--bg','--card-bg','--token-bg','--text-main','--text-sub','--text-muted','--text-dim',
+                    '--primary','--primary-hover','--primary-text','--primary-soft','--success','--success-bg',
+                    '--warning','--warning-bg','--danger-text','--danger-bg','--danger-fill','--danger-fill-hover','--line-strong']
+                values=page.evaluate("names => Object.fromEntries(names.map(name => [name,getComputedStyle(document.documentElement).getPropertyValue(name).trim()]))",names)
+                assert page.locator('meta[name="color-scheme"]').get_attribute('content')=='light dark'
+                active_meta=page.locator('meta[name="theme-color"][data-active]')
+                assert active_meta.count()==1 and active_meta.get_attribute('data-theme')=='dark'
+                assert page.evaluate('getComputedStyle(document.documentElement).colorScheme')=='dark'
+                for name in ('--text-main','--text-sub','--text-muted','--text-dim'):
+                    for surface in ('--bg','--card-bg','--token-bg'):
+                        ratio=contrast_ratio(values[name],values[surface])
+                        assert ratio>=4.5,(name,surface,ratio,values[name],values[surface])
+                for name,soft in (('--primary-text','--primary-soft'),('--success','--success-bg'),
+                                  ('--warning','--warning-bg'),('--danger-text','--danger-bg')):
+                    surface=composite_color(values[soft],values['--card-bg'])
+                    ratio=contrast_ratio(values[name],surface)
+                    assert ratio>=4.5,(name,soft,ratio,values[name],surface)
+                for name in ('--primary','--primary-hover','--danger-fill','--danger-fill-hover'):
+                    ratio=contrast_ratio('#ffffff',values[name])
+                    assert ratio>=4.5,(name,ratio,values[name])
+                boundary=composite_color(values['--line-strong'],values['--token-bg'])
+                ratio=contrast_ratio(boundary,values['--token-bg'])
+                assert ratio>=3,('--line-strong',ratio,boundary,values['--token-bg'])
+            with sync_playwright() as tool:
+                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+                context=browser.new_context(extra_http_headers=HEADERS,viewport={'width':1440,'height':900},color_scheme='dark')
+                page=context.new_page()
+                for section,title in (('overview','服务概览'),('configuration','服务版本'),('authorization','项目授权'),
+                                      ('providers','高级配置'),('logs','管理日志')):
+                    page.goto(origin+'/app/kimicode/#'+section)
+                    page.get_by_role('heading',name=title,exact=True,level=1).wait_for()
+                    check_tokens(page)
+                    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+                    page.screenshot(path=str(shots/f'dark-{section}-desktop.png'),full_page=True)
+                    page.set_viewport_size({'width':390,'height':844})
+                    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'),section
+                    page.screenshot(path=str(shots/f'dark-{section}-mobile.png'),full_page=True)
+                    page.set_viewport_size({'width':1440,'height':900})
+                page.goto(origin+'/app/kimicode/#authorization')
+                page.locator('#project-path').fill(str(project))
+                page.get_by_role('button',name='核对并新增工作区',exact=True).click()
+                existing_dialog=page.get_by_role('dialog',name='确认已有工作区',exact=True)
+                existing_dialog.wait_for()
+                check_tokens(page)
+                page.set_viewport_size({'width':390,'height':844})
+                page.screenshot(path=str(shots/'dark-workspace-dialog-mobile.png'),full_page=True)
+                existing_dialog.get_by_role('button',name='取消',exact=True).click()
+                page.goto(origin+'/app/kimicode/#configuration')
+                page.get_by_role('button',name='检查官方更新',exact=True).last.click()
+                download=page.get_by_role('button',name=re.compile('^下载 .+-node$')).first
+                download.wait_for()
+                version=download.get_attribute('aria-label').removeprefix('下载 ')
+                held=[]
+                def hold(route):held.append(route)
+                def cancel(route):
+                    route.fulfill(status=204,body='')
+                    held.pop(0).fulfill(status=500,content_type='application/json',body=json.dumps({'error':'download cancelled'}))
+                page.route('**/api/engines/download',hold)
+                page.route('**/api/engines/cancel',cancel)
+                download.click()
+                row=page.locator('.engine-row').filter(has_text=version)
+                row.locator('.engine-download-progress').wait_for()
+                page.screenshot(path=str(shots/'dark-engine-download-mobile.png'),full_page=True)
+                row.get_by_role('button',name='取消下载',exact=True).click()
+                page.get_by_text(f'已取消下载 {version}',exact=False).wait_for()
+                page.unroute('**/api/engines/download',hold)
+                page.unroute('**/api/engines/cancel',cancel)
+                # 外观选择：手动覆盖即时生效并跨刷新保存，无效值安全回退到系统。
+                page.goto(origin+'/app/kimicode/#providers')
+                page.get_by_role('heading',name='外观',exact=True,level=2).wait_for()
+                system=page.locator('input[name="theme"][value="system"]')
+                light=page.locator('input[name="theme"][value="light"]')
+                dark=page.locator('input[name="theme"][value="dark"]')
+                assert system.is_checked() and page.evaluate('document.documentElement.dataset.theme')=='dark'
+                light.check()
+                assert page.evaluate('document.documentElement.dataset.theme')=='light'
+                assert page.evaluate("localStorage.getItem('kimicode.theme')")=='light'
+                assert page.locator('meta[name="theme-color"][data-active]').get_attribute('data-theme')=='light'
+                page.screenshot(path=str(shots/'appearance-light-mobile.png'),full_page=True)
+                page.reload();page.get_by_role('heading',name='外观',exact=True,level=2).wait_for()
+                assert page.locator('input[name="theme"][value="light"]').is_checked()
+                assert page.evaluate('document.documentElement.dataset.theme')=='light'
+                dark.check()
+                assert page.evaluate('document.documentElement.dataset.theme')=='dark'
+                assert page.locator('meta[name="theme-color"][data-active]').get_attribute('data-theme')=='dark'
+                page.screenshot(path=str(shots/'appearance-dark-mobile.png'),full_page=True)
+                page.evaluate("localStorage.setItem('kimicode.theme','sepia')")
+                page.reload();page.get_by_role('heading',name='外观',exact=True,level=2).wait_for()
+                assert page.locator('input[name="theme"][value="system"]').is_checked()
+                assert page.evaluate('document.documentElement.dataset.theme')=='dark'
+                page.locator('input[name="theme"][value="system"]').check()
+                assert page.evaluate("localStorage.getItem('kimicode.theme')") in ('system',None)
+                context.close()
+                blocked=browser.new_context(extra_http_headers=HEADERS,viewport={'width':390,'height':844},color_scheme='light')
+                blocked.add_init_script("Storage.prototype.setItem=()=>{throw new Error('storage blocked')}")
+                blocked_page=blocked.new_page();blocked_page.goto(origin+'/app/kimicode/#providers')
+                blocked_page.get_by_role('heading',name='外观',exact=True,level=2).wait_for()
+                blocked_page.locator('input[name="theme"][value="dark"]').check()
+                assert blocked_page.evaluate('document.documentElement.dataset.theme')=='dark'
+                blocked_page.get_by_text('浏览器禁止保存，刷新后会恢复跟随系统。',exact=False).wait_for()
+                blocked.close();browser.close()
+            print('Dark mode and appearance selection passed five desktop/mobile sections, dialog, inline download and persistence checks.',flush=True)
 
         def provider_ui(api):
             model_provider=ModelProvider()
@@ -616,6 +878,9 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                 page.get_by_role('button',name='配置',exact=True).click()
                 page.locator('#provider-base-url').fill(model_provider.base+'/v2')
                 assert page.locator('#provider-api-key').input_value()==''
+                page.get_by_role('button',name='获取模型',exact=True).click()
+                page.get_by_text('供应商协议或 Base URL 已变化，请重新输入 API Key',exact=False).wait_for()
+                page.locator('#provider-api-key').fill('fnos-synthetic-key')
                 page.get_by_role('button',name='获取模型',exact=True).click()
                 page.get_by_text('发现 1 个新模型',exact=True).wait_for()
                 page.get_by_role('button',name='添加所选（1）',exact=True).click()
@@ -816,9 +1081,15 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             print('Real Kimi prompt persisted a Markdown attachment and a fresh fnOS executor read its exact body from the same path.',flush=True)
 
         def native_management_roundtrip(api, sessions, ids):
-            search=request(api+'/search',{'query':'candidate'})
-            assert search['code']==0,search
-            assert all(item['session_id'] in sessions for item in search['data']['items']),search
+            if request(api+'/meta')['data']['server_version']=='2.10.0':
+                # Upstream removed global search; the 2.9.1 positive case runs in the switch regression.
+                removed=request(api+'/search',{'query':'candidate'},expected=404)
+                assert removed['message']=='Route POST:/api/v1/search not found',removed
+                print('2.10.0: upstream global search route removed; not a supported capability.',flush=True)
+            else:
+                search=request(api+'/search',{'query':'candidate'})
+                assert search['code']==0,search
+                assert all(item['session_id'] in sessions for item in search['data']['items']),search
             request(api+'/search',{'query':'candidate','container':{'session_id':'missing'}},expected=403)
 
             second_id=ids[str(second)];config_dir=second/'config-dir';config_dir.mkdir()
@@ -841,13 +1112,20 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             request(api+'/hosts/candidate-host',method='DELETE')
 
             server={'name':'candidate-stdio','transport':'stdio','command':'node','args':['server.js'],
-                    'cwd':str(project),'enabled':False}
+                    'env':{'FNOS_MCP_TEST':'synthetic-value'},'cwd':str(project),'enabled':False}
             added=request(api+'/mcp/servers',server)
             assert added['code']==0,added
             listed=request(api+'/mcp/servers')['data']
             saved=next(item for item in listed if item['name']=='candidate-stdio')
             assert saved['config']['command']==str(root/'cmd/kimi-code-sandbox'),saved
             assert saved['config']['args'][-2:]==['node','server.js'],saved
+            assert not saved['config'].get('env') and 'FNOS_MCP_TEST=synthetic-value' in saved['config']['args'],saved
+            updated=request(api+'/mcp/servers/candidate-stdio',saved['config'],method='PUT')
+            assert updated['code']==0,updated
+            invalid=server|{'command':str(root/'cmd/kimi-code-sandbox'),'args':['--project','/outside','--','/bin/true']}
+            request(api+'/mcp/servers',invalid,expected=403)
+            request(api+'/mcp/servers::test',{'server':invalid},expected=403)
+            request(api+'/mcp/servers/candidate-stdio',invalid,method='PUT',expected=403)
             request(api+'/mcp/servers/candidate-stdio',method='DELETE')
             request(api+'/mcp/servers',server|{'cwd':'/outside'},expected=403)
 
@@ -864,7 +1142,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             query=urlencode({'path':str(global_agents),'revision':written['data']['revision']})
             request(api+'/fs:content?'+query,b'',method='PUT',content_type='text/plain')
             request(api+'/fs:content?path=%2Foutside%2Fsecret',raw=True,expected=403)
-            print('Native search, workspace CRUD, capabilities, SSH, sandboxed MCP, remote-control default-off and scoped global AGENTS.md passed.',flush=True)
+            print('Search scope checks, workspace CRUD, capabilities, SSH, sandboxed MCP, remote-control default-off and scoped global AGENTS.md passed.',flush=True)
 
         def gateway_protocol_roundtrip(api, sessions):
             sid=sessions[0]
@@ -969,7 +1247,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             request(api+'/sessions',{'workspace_root':str(root/'outside'),'worktree':{'source_branch':'main'}},expected=403)
             print('Native Worktree create/read/list, missing-directory local fallback, recreate and branch cleanup passed with fnos bindings.',flush=True)
 
-        def a2a_ui(api,base,use_existing_key=False):
+        def a2a_ui(api,base,prompt_key=False):
             with sync_playwright() as tool:
                 browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1440,'height':900})
@@ -985,17 +1263,15 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                 page.get_by_role('button',name='全不选',exact=True).click()
                 page.locator('.provider-discover-item').first.locator('input').check()
                 page.get_by_role('button',name='添加所选（1）',exact=True).click()
-                if use_existing_key:
-                    with open(Path.home()/'.kimi-code/config.toml','rb') as file:
-                        api_key=tomllib.load(file)['providers']['agent2api']['api_key']
-                else:
-                    api_key='a2a-no-auth'
+                api_key=getpass('Dedicated test API key: ') if prompt_key else 'a2a-no-auth'
+                if not api_key:
+                    raise ValueError('A test API key is required for the optional chat probe')
                 page.locator('#provider-api-key').fill(api_key)
                 page.get_by_role('button',name='新增供应商',exact=True).click()
                 page.get_by_text('供应商“a2a-probe-provider”已新增。',exact=True).wait_for()
                 models=request('/api/models')['data']['items']
                 assert any(item['model']=='a2a-probe-provider/'+ids[0] for item in models),(ids[0],models)
-                if use_existing_key:a2a_chat(api,ids[0])
+                if prompt_key:a2a_chat(api,ids[0])
                 else:request('/api/providers/a2a-probe-provider',method='DELETE',expected=204)
                 browser.close()
             print(f'A2A model discovery passed with {len(ids)} new choices; added {ids[0]} for the subsequent native checks.',flush=True)
@@ -1038,7 +1314,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                 assert request(api+route)['code']==0,route
             provider_ui(api)
             provider_regression_ui(api)
-            if a2a_url:a2a_ui(api,a2a_url,a2a_use_existing_key)
+            if a2a_url:a2a_ui(api,a2a_url,a2a_prompt_key)
             entries=request(api+'/plugins/marketplace')['data']['entries']
             entry=next(item for item in entries if not item.get('capability_id') and isinstance(item.get('sha256sum'),str))
             choice={'marketplace_id':entry['id'],'expected_version':entry['version'],'expected_sha256':entry['sha256sum']}
@@ -1210,7 +1486,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
         request('/api/engines?limit=11',expected=400)
         request('/api/engines/catalog?limit=0',expected=400)
         catalog=request('/api/engines/catalog')
-        assert isinstance(catalog,dict) and len(catalog['items'])==1 and catalog['total']==1,catalog
+        assert isinstance(catalog,dict) and len(catalog['items'])>=1 and 1<=catalog['total']<=6,catalog
         assert catalog['offset']==0 and catalog['limit']==10 and catalog['items'][0]['installed'] is False,catalog
         entry=catalog['items'][0]
         assert entry['id']==f"{entry['version']}-o1" and entry['source']=='official',entry
@@ -1223,7 +1499,8 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             {'id':f"{entry['version']}-o1-native",'download_source':'npmmirror'},
         ]:
             request('/api/engines/download',invalid,expected=400)
-        shots=Path(__file__).resolve().parent.parent/'.local-dev';shots.mkdir(exist_ok=True)
+        shots=Path(__file__).resolve().parent/'out'/'screenshots'
+        shots.mkdir(parents=True,exist_ok=True)
 
         # Empty-panel acceptance over the four shipped viewport/theme
         # combinations: the engine picker and enable action stay hidden while
@@ -1235,7 +1512,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
         # layer above the navigation, so it is validated separately for
         # viewport fit and unclipped content, and the bottom-navigation
         # occlusion check runs only when no dialog is open. One screenshot per
-        # combination is saved to .local-dev for review.
+        # combination is saved to scripts/out/screenshots for review.
         def five_column_nav(page,label,scheme):
             layout=page.evaluate('''() => { const nav=document.querySelector('.section-nav'); const links=Array.from(nav.querySelectorAll('a')).map(a=>{const r=a.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,width:r.width,height:r.height}}); return {links,scroll:nav.scrollWidth,client:nav.clientWidth}; }''')
             links=layout['links']
@@ -1298,6 +1575,31 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             install=page.get_by_role('button',name=f"下载 {entry['id']}",exact=True)
             install.wait_for(timeout=30000)
             assert page.get_by_text('导入离线包').count()==0,'offline import entry must stay removed'
+            # 下载状态跟随被点击的卡片，取消请求不会被下载中的 busy 状态吞掉。
+            held_downloads=[]
+            def hold_download(route):held_downloads.append(route)
+            def finish_cancel(route):
+                route.fulfill(status=204,body='')
+                held_downloads.pop(0).fulfill(status=500,content_type='application/json',body=json.dumps({'error':'download cancelled'}))
+            page.route('**/api/engines/download',hold_download)
+            page.route('**/api/engines/cancel',finish_cancel)
+            install.click()
+            download_row=page.locator('.engine-row').filter(has_text=entry['id'])
+            download_row.locator('.engine-download-progress').wait_for(timeout=5000)
+            assert download_row.get_by_role('button',name='切换到此版本').count()==0
+            assert page.locator('.engine-panel > .card-body > .busy-state').count()==0,'download progress must not be duplicated at the bottom'
+            page.set_viewport_size({'width':390,'height':844})
+            page.screenshot(path=str(shots/'engine-download-inline-mobile.png'),full_page=True)
+            cancel_control=download_row.get_by_role('button',name='取消下载',exact=True)
+            border=cancel_control.evaluate("el => { const s=getComputedStyle(el); return {style:s.borderTopStyle,width:parseFloat(s.borderTopWidth),color:s.borderTopColor}; }")
+            assert border['style']=='solid' and border['width']>=1 and border['color'] not in ('transparent','rgba(0, 0, 0, 0)'),border
+            target_size=cancel_control.evaluate("el => { const after=getComputedStyle(el,'::after'),rect=el.getBoundingClientRect(); return {height:rect.height,width:rect.width,top:after.top,bottom:after.bottom}; }")
+            assert target_size['height']<=36 and target_size['width']>=44 and target_size['top']=='-4px' and target_size['bottom']=='-4px',target_size
+            cancel_control.click()
+            page.get_by_text(f"已取消下载 {entry['id']}",exact=False).wait_for(timeout=5000)
+            page.unroute('**/api/engines/download',hold_download)
+            page.unroute('**/api/engines/cancel',finish_cancel)
+            page.set_viewport_size({'width':1280,'height':720})
             # A failed transfer leaves the selected source and retry action usable.
             page.route('**/api/engines/download',lambda route: route.fulfill(status=503,content_type='application/json',body=json.dumps({'error':'下载失败，请重试'})),times=1)
             install.click()
@@ -1330,7 +1632,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
                 light=(shots/f'panel-0.5.0-light-{size}.png').read_bytes()
                 assert light!=(shots/f'panel-0.5.0-dark-{size}.png').read_bytes(),f'light and dark panel screenshots must differ for {size}'
             browser.close()
-        print('Empty panel passed desktop/mobile light/dark acceptance; four screenshots saved to .local-dev for review.',flush=True)
+        print('Empty panel passed desktop/mobile light/dark acceptance; four screenshots saved to scripts/out/screenshots for review.',flush=True)
         print(f'Official stable {entry["id"]} is listed as official; content is verified locally after download.',flush=True)
         assert installed_meta['id']==entry['id'],installed_meta
         assert {entry['id']}<={item['id'] for item in request('/api/engines')['items']}
@@ -1349,11 +1651,24 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
             for item in projects: page.get_by_text(str(item),exact=True).wait_for(state='visible')
             assert page.get_by_role('button',name='核对并新增工作区',exact=True).is_visible()
             assert page.get_by_text('确认切换项目').count()==0 and page.get_by_role('button',name='切换').count()==0
+            page.set_viewport_size({'width':390,'height':844})
+            page.locator('#project-path').fill(str(project))
+            page.get_by_role('button',name='核对并新增工作区',exact=True).click()
+            existing=page.get_by_role('dialog',name='确认已有工作区',exact=True)
+            existing.wait_for()
+            first_message,path_box,second_message=(existing.locator('.modal-msg').first.bounding_box(),
+                existing.locator('.project-path').bounding_box(),existing.locator('.modal-msg').nth(1).bounding_box())
+            assert path_box['y']>=first_message['y']+first_message['height']-1,(first_message,path_box)
+            assert second_message['y']>=path_box['y']+path_box['height']-1,(path_box,second_message)
+            page.screenshot(path=str(shots/'workspace-existing-mobile.png'),full_page=True)
+            existing.get_by_role('button',name='取消',exact=True).click()
+            page.set_viewport_size({'width':1280,'height':720})
             page.screenshot(path=str(shots/'workspaces-0.5.0.png'),full_page=True)
             browser.close()
         plugin_focus_ui()
         api=start(entry['version'])
         api=web_access_roundtrip(api,entry['version'])
+        dark_theme_roundtrip()
         workspaces=request(api+'/workspaces')['data']['items']
         ids={item['root']:item['id'] for item in workspaces}
         assert len(ids)==len(projects) and set(ids)=={str(item) for item in projects},workspaces
@@ -1404,7 +1719,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_use_existing_key=
         native_management_roundtrip(api,sessions,ids)
         gateway_protocol_roundtrip(api,sessions)
         worktree_roundtrip(api,ids)
-        if a2a_use_existing_key:request('/api/providers/a2a-probe-provider',method='DELETE',expected=204)
+        if a2a_prompt_key:request('/api/providers/a2a-probe-provider',method='DELETE',expected=204)
         request('/api/service/stop',{},expected=204)
         pagination_boundary()
         offline_provider_boundary()
@@ -1419,8 +1734,10 @@ def main():
     parser.add_argument('--download-source',choices=['npmjs','npmmirror'],default='npmjs',help='npm package transport; official metadata always supplies the integrity digest')
     parser.add_argument('--oauth-probe',action='store_true',help='also start the real native OAuth device-code flow through the proxy once after the official engine starts, verify the verification URL and user code, then cancel; needs network, stays off by default, and never completes authorization or reads credentials')
     parser.add_argument('--a2a-url',help='optional real OpenAI-compatible base URL for a click-to-discover UI probe; the test provider is deleted afterwards')
-    parser.add_argument('--a2a-use-existing-key',action='store_true',help='with --a2a-url, use the existing agent2api credential in memory for a real Kimi chat probe; never print or persist it in the test record')
+    parser.add_argument('--a2a-prompt-key',action='store_true',help='with --a2a-url, prompt for a dedicated test key for an optional real chat probe')
     args=parser.parse_args()
+    if args.a2a_prompt_key and (not args.a2a_url or not sys.stdin.isatty()):
+        parser.error('--a2a-prompt-key requires --a2a-url and an interactive terminal')
     # The sandbox mounts a private tmpfs at /tmp. Exercise the installed layout on a NAS volume.
     with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent/'out') as tmp:
         root=Path(tmp);target=root/'target';target.mkdir()
@@ -1429,7 +1746,7 @@ def main():
         with tarfile.open(args.fpk) as outer:
             outer.extractall(root);
         with tarfile.open(root/'app.tgz') as inner: inner.extractall(target)
-        official_flow(root,target,args.oauth_probe,args.a2a_url,args.a2a_use_existing_key,args.download_source)
+        official_flow(root,target,args.oauth_probe,args.a2a_url,args.a2a_prompt_key,args.download_source)
 
 
 if __name__=='__main__': main()

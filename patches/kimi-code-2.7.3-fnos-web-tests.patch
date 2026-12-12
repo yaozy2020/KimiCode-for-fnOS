@@ -1,11 +1,21 @@
 diff --git a/apps/desktop/src/renderer/api/config.test.ts b/apps/desktop/src/renderer/api/config.test.ts
-index 5fc8921..6e79a61 100644
 --- a/apps/desktop/src/renderer/api/config.test.ts
 +++ b/apps/desktop/src/renderer/api/config.test.ts
-@@ -26,6 +26,17 @@ afterEach(() => {
-   vi.unstubAllEnvs();
- });
+@@ -1,3 +1,3 @@
+-import { describe, expect, it, vi } from 'vitest';
+-
++import { afterEach, describe, expect, it, vi } from 'vitest';
++
+ import { EMBEDDED_UI_PREFERENCES_KEY, readKimiApiConfig, serverEndpointLabel, uiPreferencesServerKey } from './config';
+@@ -21,6 +21,22 @@ function setWindowLocationWithSession(search: string, session: Record<string, st
+   });
+ }
  
++afterEach(() => {
++  vi.unstubAllGlobals();
++  vi.unstubAllEnvs();
++});
++
 +describe('fnOS base path', () => {
 +  it('pins API requests to the managed entry and ignores injected origins', () => {
 +    vi.stubEnv('BASE_URL', '/app/kimicode/web/');
@@ -25,47 +35,41 @@ new file mode 100644
 index 0000000..df142f3
 --- /dev/null
 +++ b/packages/app-client/test/sessionRoute.test.ts
-@@ -0,0 +1,42 @@
-+import { afterEach, describe, expect, it, vi } from 'vitest';
-+
+@@ -0,0 +1,36 @@
++import { createPinia, setActivePinia } from 'pinia';
++import { describe, expect, it, vi } from 'vitest';
 +import { createSessionRoute, routeLocation } from '../src/client/sessionRoute';
 +
-+afterEach(() => {
-+  vi.unstubAllGlobals();
-+  vi.unstubAllEnvs();
++vi.mock('vue-router', async (load) => {
++  const router = await load<typeof import('vue-router')>();
++  return { ...router, createWebHistory: router.createMemoryHistory };
 +});
 +
 +describe('fnOS session routes', () => {
-+  it('reads a session from the managed base path', () => {
-+    vi.stubEnv('BASE_URL', '/app/kimicode/web/');
-+    vi.stubGlobal('window', {
-+      location: { pathname: '/app/kimicode/web/sessions/session-1' },
-+    });
-+
-+    expect(routeLocation().pathname).toBe('/sessions/session-1');
++  it.each([
++    ['/app/kimicode/web/sessions/session-1', '/sessions/session-1'],
++    ['/app/kimicode/web', '/'],
++    ['/app/kimicode/web-other', '/app/kimicode/web-other'],
++    ['/sessions/session-1', '/sessions/session-1'],
++  ])('reads %s at the intended base', (pathname, expected) => {
++    vi.stubGlobal('window', { location: { pathname } });
++    expect(routeLocation().pathname).toBe(expected);
 +  });
 +
-+  it('writes session and administration URLs inside the managed base path', () => {
-+    vi.stubEnv('BASE_URL', '/app/kimicode/web/');
-+    const pushState = vi.fn();
-+    const location = { pathname: '/app/kimicode/web/', search: '' };
-+    vi.stubGlobal('window', {
-+      location,
-+      history: { pushState },
-+    });
++  it.each(['/app/kimicode/web', ''])('keeps navigation under %s', (base) => {
++    setActivePinia(createPinia());
++    const location = { pathname: `${base}/`, search: '' };
++    vi.stubGlobal('window', { location, history: {} });
 +    const state = { mainView: 'chat', activeSessionId: undefined };
-+    const route = createSessionRoute(state as never, {} as never);
-+
++    const route = createSessionRoute(state as never, { beginNavigation: () => 1 } as never);
++    const history = route.sessionRouter().options.history;
 +    route.writeSessionUrl('session 1', 'push');
-+    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode/web/sessions/session%201');
-+
++    expect(history.createHref(history.location)).toBe(`${base}/sessions/session%201`);
 +    route.openSessionAdmin();
-+    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode/web/admin/sessions');
-+
-+    state.mainView = 'chat';
-+    location.pathname = '/app/kimicode/web/admin/sessions';
-+    route.writeSessionUrl(undefined, 'push');
-+    expect(pushState).toHaveBeenLastCalledWith(null, '', '/app/kimicode/web/');
++    expect(history.createHref(history.location)).toBe(`${base}/admin/sessions`);
++    location.pathname = `${base}/admin/sessions`;
++    route.closeSessionAdmin();
++    expect(history.createHref(history.location)).toBe(`${base}/`);
 +  });
 +});
 diff --git a/packages/vite-preset/test/preset.test.ts b/packages/vite-preset/test/preset.test.ts
@@ -104,18 +108,3 @@ index da5067f..b737c03 100644
    it('loads raw icon imports through an internal virtual id', async () => {
      const cfg = kimiRendererViteConfig({ root: '/x', iconsDir: '/x/icons/kimi' });
      const plugins = (cfg.plugins ?? []).flat().filter(Boolean) as any[];
-diff --git a/packages/vite-preset/vitest.config.ts b/packages/vite-preset/vitest.config.ts
-new file mode 100644
-index 0000000..b779422
---- /dev/null
-+++ b/packages/vite-preset/vitest.config.ts
-@@ -0,0 +1,9 @@
-+import { fileURLToPath } from 'node:url';
-+import { defineConfig } from 'vitest/config';
-+
-+export default defineConfig({
-+  root: fileURLToPath(new URL('.', import.meta.url)),
-+  test: {
-+    include: ['test/**/*.test.ts'],
-+  },
-+});

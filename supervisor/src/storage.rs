@@ -48,6 +48,8 @@ pub struct Saved {
     pub projects: Vec<Project>,
     #[serde(default)]
     pub web_access: crate::web_access::Settings,
+    #[serde(default)]
+    pub setup_completed: bool,
 }
 
 pub struct Store {

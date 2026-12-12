@@ -32,7 +32,7 @@ jobs:
           docker run --rm --privileged \
             --volume "$PWD:/src:ro" --workdir /work \
             node:24-bookworm \
-            bash -lc 'apt-get update -qq && apt-get install -y -qq python3 && cp -a /src/. /work/ && chmod 755 cmd/kimi-code-sandbox && python3 -B scripts/test-sandbox.py'
+            bash -lc 'apt-get update -qq && apt-get install -y -qq python3 && cp -a /src/. /work/ && chmod 755 cmd/kimi-code-sandbox && python3 -B scripts/test-sandbox.py && python3 -B scripts/test-runtime-environment.py'
       - name: Run project checks
         run: bash scripts/validate.sh
         env:
@@ -72,23 +72,7 @@ jobs:
           FPK_OUT="$RUNNER_TEMP/kimi-second" bash scripts/build.sh
           version=$(awk -F= '$1 ~ /^version[[:blank:]]*$/ {gsub(/[[:blank:]]/, "", $2); print $2}' app/manifest)
           package="kimicode-${version}-x86.fpk"
+          test -s "$RUNNER_TEMP/kimi-first/$package"
           cmp "$RUNNER_TEMP/kimi-first/$package" "$RUNNER_TEMP/kimi-second/$package"
-          mkdir -p scripts/out
-          cp "$RUNNER_TEMP/kimi-first/$package" "scripts/out/$package"
-      - name: Record candidate checksum and tool identity
-        run: |
-          version=$(awk -F= '$1 ~ /^version[[:blank:]]*$/ {gsub(/[[:blank:]]/, "", $2); print $2}' app/manifest)
-          package="scripts/out/kimicode-${version}-x86.fpk"
-          test -s "$package"
-          (cd scripts/out && sha256sum "kimicode-${version}-x86.fpk" > "kimicode-${version}-x86.fpk.sha256")
-          cp "$RUNNER_TEMP/fnpack/fnpack.json" scripts/out/fnpack.json
-      - name: Upload candidate for manual fnOS acceptance
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: kimicode-candidate-${{ github.sha }}
-          path: |
-            scripts/out/*.fpk
-            scripts/out/*.fpk.sha256
-            scripts/out/fnpack.json
-          if-no-files-found: error
-          retention-days: 14
+          (cd "$RUNNER_TEMP/kimi-first" && sha256sum "$package")
+          cat "$RUNNER_TEMP/fnpack/fnpack.json"

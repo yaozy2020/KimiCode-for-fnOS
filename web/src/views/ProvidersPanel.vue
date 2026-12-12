@@ -5,6 +5,7 @@ import {
   getProvider, getProviderModels, getProviders, updateProvider,
   type DiscoveredModel, type DiscoverErrorInfo, type Provider, type ProviderInput, type ProviderModel,
 } from '../api'
+import { resolvedTheme, setThemePreference, themePreference, type ThemePreference } from '../theme'
 
 interface ModelForm {
   key: number
@@ -35,6 +36,18 @@ const props = defineProps<{
   engineSelected: boolean
 }>()
 const engineReady = computed(() => props.engineInstalled && props.engineSelected)
+const themeChoices: { value: ThemePreference; label: string; description: string }[] = [
+  { value: 'system', label: '跟随系统', description: '随手机或电脑的系统外观自动切换。' },
+  { value: 'light', label: '浅色', description: '始终使用浅色管理页。' },
+  { value: 'dark', label: '暗色', description: '始终使用暗色管理页。' },
+]
+const themeNotice = ref('')
+const resolvedThemeLabel = computed(() => resolvedTheme.value === 'dark' ? '暗色' : '浅色')
+function chooseTheme(value: ThemePreference): void {
+  themeNotice.value = setThemePreference(value)
+    ? `已切换为${resolvedThemeLabel.value}，并保存在此浏览器。`
+    : `已切换为${resolvedThemeLabel.value}；浏览器禁止保存，刷新后会恢复跟随系统。`
+}
 const types = [
   ['openai', 'OpenAI Chat Completions'],
   ['openai_responses', 'OpenAI Responses'],
@@ -522,6 +535,28 @@ onMounted(load)
 
 <template>
   <div class="providers-panel">
+    <section class="card" aria-labelledby="appearance-title">
+      <div class="card-title">
+        <h2 class="card-title-left" id="appearance-title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4"/></svg>
+          外观
+        </h2>
+      </div>
+      <div class="card-body">
+        <fieldset class="theme-options">
+          <legend>管理页外观</legend>
+          <label v-for="choice in themeChoices" :key="choice.value" class="theme-option" :class="{ 'is-selected': themePreference === choice.value }">
+            <input type="radio" name="theme" :value="choice.value" :checked="themePreference === choice.value" @change="chooseTheme(choice.value)" />
+            <span><strong>{{ choice.label }}</strong><small>{{ choice.description }}</small></span>
+          </label>
+        </fieldset>
+        <p class="card-note" role="status">当前显示：{{ resolvedThemeLabel }}。选择保存在当前浏览器，不会改变 Kimi 工作台主题。</p>
+        <p v-if="themeNotice" class="notice notice-info" role="status">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+          <span>{{ themeNotice }}</span>
+        </p>
+      </div>
+    </section>
     <div v-if="!engineReady" class="notice notice-warn" role="status">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
       <span>{{ !engineInstalled ? '请先在“服务版本”安装并启用 Kimi Code，再读取或修改自定义供应商配置。' : '请先在“服务版本”启用要使用的版本，再读取或修改自定义供应商配置。' }}</span>
@@ -786,6 +821,25 @@ onMounted(load)
 
 <style scoped>
 .providers-panel { display: grid; gap: var(--sp-4); container: providers / inline-size; }
+.theme-options { display: grid; gap: var(--sp-2); min-width: 0; margin: 0; padding: 0; border: 0; }
+.theme-options > legend { margin-bottom: var(--sp-2); padding: 0; color: var(--text-main); font-weight: 600; }
+.theme-option {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-3);
+  min-height: 44px;
+  padding: var(--sp-3);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+  background: var(--token-bg);
+  cursor: pointer;
+}
+.theme-option.is-selected { border-color: var(--primary-border); background: var(--primary-soft); }
+.theme-option:focus-within { outline: 2px solid var(--primary-text); outline-offset: 2px; }
+.theme-option input { width: 20px; height: 20px; min-width: 20px; min-height: 20px; margin: 2px 0 0; accent-color: var(--primary); flex: none; }
+.theme-option span { display: grid; gap: 2px; min-width: 0; }
+.theme-option strong { color: var(--text-main); font-weight: 600; }
+.theme-option small { color: var(--text-sub); font-size: var(--fs-sm); line-height: 1.55; }
 .provider-list { display: grid; gap: var(--sp-2); margin: 0; padding: 0; list-style: none; }
 .provider-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-3); padding: var(--sp-3); border: 1px solid var(--hairline); border-radius: var(--r-sm); background: var(--token-bg); }
 .provider-summary { display: grid; gap: 4px; min-width: 0; line-height: 1.45; }
@@ -861,7 +915,8 @@ onMounted(load)
 .provider-delete-confirm { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-3); padding: var(--sp-3); border: 1px solid var(--danger-border); border-radius: var(--r-sm); background: var(--danger-bg); }
 .provider-action-spacer { flex: 1; }
 .provider-form-actions { flex-wrap: wrap; }
-.btn-danger { color: #fff; background: var(--danger-text); border: 1px solid transparent; }
+.btn-danger { color: #fff; background: var(--danger-fill, var(--danger-text)); border: 1px solid transparent; }
+.btn-danger:hover:not(:disabled) { background: var(--danger-fill-hover, var(--danger)); border-color: var(--danger-fill-hover, var(--danger)); }
 @container providers (inline-size > 44rem) {
   .provider-connection-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .provider-model-basic { grid-template-columns: minmax(0, 1.3fr) minmax(0, .8fr); }

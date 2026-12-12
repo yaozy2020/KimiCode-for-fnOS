@@ -26,9 +26,11 @@ export interface Status {
   error: string | null
   workspace_available: boolean
   workspace_message: string | null
+  setup_completed?: boolean
 }
 
 export interface WebAccess {
+  enabled: boolean
   port: number
   listening_port: number | null
   auth_enabled: boolean
@@ -133,6 +135,9 @@ function classifyDiscoverPayload(status: number, data: unknown): DiscoverErrorIn
   if (status === 408 || status === 504 || code === 'timeout' || /timeout|timed out|超时/.test(hint)) {
     return info('timeout', DISCOVER_CATEGORY_LABELS.timeout, '连接供应商模型接口超时，请检查网络连通性或地址是否正确后重试；您仍可在下方手动填写模型。')
   }
+  if (/base_url|base url|地址/.test(hint) && /重新输入/.test(hint) && /api_key|api key|密钥/.test(hint)) {
+    return info('validation', '供应商连接已变化', '供应商协议或 Base URL 已变化，请重新输入 API Key 后再获取模型；您仍可在下方手动填写模型。')
+  }
   if (
     status === 401 || status === 403
     || ['auth', 'unauthorized', 'forbidden', 'invalid_api_key', 'missing_api_key'].includes(code.toLowerCase())
@@ -196,6 +201,48 @@ export function classifyDiscoverError(error: unknown): DiscoverErrorInfo {
   }
 }
 
+// 写操作需要跨站防护令牌：同源领取，绑定当前管理员账号，短期有效。
+let csrf: { token: string; expiresAt: number } | null = null
+
+const READ_METHODS = ['GET', 'HEAD', 'OPTIONS']
+
+export async function csrfToken(): Promise<string> {
+  const now = Date.now()
+  if (csrf && csrf.expiresAt > now + 30_000) return csrf.token
+  const response = await fetch(`${API}/csrf`, {
+    mode: 'same-origin',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!response.ok) {
+    throw new ApiError(response.status, '无法领取访问令牌，请从飞牛桌面重新打开应用后重试。')
+  }
+  const data = object(await response.json())
+  const token = text(data.token)
+  if (!token) throw new ApiError(response.status, '管理服务未返回访问令牌，请从飞牛桌面重新打开应用后重试。')
+  csrf = { token, expiresAt: now + (Number(data.expires_in) || 0) * 1000 }
+  return token
+}
+
+// 所有管理写请求都走这里：补令牌，并在令牌失效（403）时重取一次再试。
+export async function authorizedFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const verb = (init.method ?? 'GET').toUpperCase()
+  const write = !READ_METHODS.includes(verb)
+  const send = async (): Promise<Response> => {
+    const headers = new Headers(init.headers ?? {})
+    if (write) headers.set('X-Kimicode-CSRF', await csrfToken())
+    return fetch(url, { ...init, headers })
+  }
+  let response = await send()
+  if (write && response.status === 403) {
+    csrf = null
+    response = await send()
+  }
+  return response
+}
+
 async function request(
   path: string,
   body?: object,
@@ -203,18 +250,20 @@ async function request(
   options?: RequestOptions,
 ): Promise<{ body: unknown; headers: Headers }> {
   const signal = AbortSignal.timeout(options?.timeoutMs ?? 15_000)
+  const verb = method ?? (body === undefined ? 'GET' : 'POST')
+  const payload = body === undefined ? undefined : JSON.stringify(body)
   let response: Response
   let raw: string
   try {
-    response = await fetch(`${API}${path}`, {
-      method: method ?? (body === undefined ? 'GET' : 'POST'),
+    response = await authorizedFetch(`${API}${path}`, {
+      method: verb,
       mode: 'same-origin',
       credentials: 'same-origin',
       cache: 'no-store',
       headers: body === undefined
         ? { Accept: 'application/json, text/plain' }
         : { Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: payload,
       signal,
     })
     raw = await response.text()
@@ -285,20 +334,20 @@ export async function getWebAccess(): Promise<WebAccess> {
   const value = object(body)
   if (!Number.isInteger(value.port) || (value.port as number) < 1025 || (value.port as number) > 65535
     || (value.listening_port !== null && (!Number.isInteger(value.listening_port) || (value.listening_port as number) < 1 || (value.listening_port as number) > 65535))
-    || typeof value.auth_enabled !== 'boolean' || typeof value.password_configured !== 'boolean'
+    || typeof value.enabled !== 'boolean' || typeof value.auth_enabled !== 'boolean' || typeof value.password_configured !== 'boolean'
     || (value.error !== null && typeof value.error !== 'string')) {
     throw new Error('管理 API 返回了无效的工作台访问设置。')
   }
   return value as unknown as WebAccess
 }
 
-export async function saveWebAccess(value: { port: number; auth_enabled: boolean; password?: string }): Promise<void> {
+export async function saveWebAccess(value: { enabled: boolean; port: number; auth_enabled: boolean; password?: string }): Promise<void> {
   await request('/web-access', value)
 }
 
 export async function getStatus(): Promise<Status> {
   const { body, headers } = await request('/status')
-  const { owner, current_user, authenticated, service, project, projects, kimi_version, engine_installed, error, workspace_available, workspace_message } = object(body)
+  const { owner, current_user, authenticated, service, project, projects, kimi_version, engine_installed, error, workspace_available, workspace_message, setup_completed } = object(body)
   if ((owner !== null && !isAccount(owner)) || typeof authenticated !== 'boolean' || !serviceStates.includes(service)
     || (project !== null && !isProject(project)) || !Array.isArray(projects) || !projects.every(isProject) || typeof kimi_version !== 'string' || typeof engine_installed !== 'boolean' || (error !== null && typeof error !== 'string')
     || typeof workspace_available !== 'boolean' || (workspace_message !== null && typeof workspace_message !== 'string')) {
@@ -307,7 +356,7 @@ export async function getStatus(): Promise<Status> {
   const username = headers.get('X-Trim-Username')
   const uid = headers.get('X-Trim-Userid')
   const account = isAccount(current_user) ? current_user : uid && username ? { uid, username: decodeHeader(username) } : undefined
-  return { owner, current_user: account, authenticated, service: service as ServiceState, project, projects, kimi_version, engine_installed, error, workspace_available, workspace_message }
+  return { owner, current_user: account, authenticated, service: service as ServiceState, project, projects, kimi_version, engine_installed, error, workspace_available, workspace_message, setup_completed: setup_completed === true }
 }
 
 function decodeHeader(value: string): string {

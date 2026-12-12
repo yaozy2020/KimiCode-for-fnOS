@@ -48,6 +48,25 @@ def check(fpk):
             hook('main', 'start')
             hook('main', 'status')
             hook('main', 'invalid', expected=1)
+            # 进程记录失效（机器重启、旧版本格式不同）时也必须按程序身份回收旧进程，
+            # 否则升级会把旧 supervisor 留成孤儿进程，并和新的会话争用同一份 home。
+            hook('main', 'start')
+            pid_files = list(data.rglob('supervisor.pid'))
+            assert pid_files, 'supervisor 进程记录应存在'
+            for pid_file in pid_files:
+                pid_file.write_text('00000000-0000-0000-0000-000000000000 99999999 1 0:0\n')
+            hook('main', 'stop')
+            # 只检查本用例自己的 supervisor，不能误伤正在运行的正式服务。
+            packaged = str(root / 'cmd/kimicode-supervisor')
+            leftover = []
+            for entry in Path('/proc').glob('[0-9]*'):
+                try:
+                    cmdline = (entry / 'cmdline').read_bytes().decode(errors='replace')
+                except OSError:
+                    continue
+                if cmdline.startswith(packaged):
+                    leftover.append(entry.name)
+            assert not leftover, f'旧进程未被回收: {leftover}'
             marker = data / 'private/kimi/sentinel'
             marker.write_text('keep account and session data')
             hook('upgrade_init')

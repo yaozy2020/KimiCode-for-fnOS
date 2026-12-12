@@ -33,6 +33,7 @@ const LIMIT: usize = 128;
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
+    pub enabled: bool,
     pub port: u16,
     pub auth_enabled: bool,
     pub password: Option<String>,
@@ -41,6 +42,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            enabled: false,
             port: 5494,
             auth_enabled: false,
             password: None,
@@ -51,6 +53,7 @@ impl Default for Settings {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
+    pub enabled: bool,
     pub port: u16,
     pub auth_enabled: bool,
     pub password: Option<String>,
@@ -61,6 +64,13 @@ impl Change {
         let invalid = |message| ApiError::new(StatusCode::BAD_REQUEST, message);
         if self.port < 1025 {
             return Err(invalid("反代端口须为 1025 到 65535"));
+        }
+        if !self.enabled {
+            return Ok(Settings {
+                enabled: false,
+                port: self.port,
+                ..previous.clone()
+            });
         }
         let password = if self.auth_enabled {
             match self.password.filter(|password| !password.is_empty()) {
@@ -84,6 +94,7 @@ impl Change {
             return Err(invalid("启用鉴权前请设置访问密码"));
         }
         Ok(Settings {
+            enabled: self.enabled,
             port: self.port,
             auth_enabled: self.auth_enabled,
             password,
@@ -115,6 +126,13 @@ impl Grant {
 struct Server {
     port: u16,
     task: JoinHandle<()>,
+}
+
+impl Server {
+    async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
 }
 
 impl Drop for Server {
@@ -184,6 +202,7 @@ impl Access {
             .as_ref()
             .is_some_and(|server| server.task.is_finished());
         serde_json::json!({
+            "enabled": state.settings.enabled,
             "port": state.settings.port,
             "listening_port": state.server.as_ref().filter(|server| !server.task.is_finished()).map(|server| server.port),
             "auth_enabled": state.settings.auth_enabled,
@@ -193,6 +212,9 @@ impl Access {
     }
 
     pub async fn prepare(&self, app: &App, settings: &Settings) -> io::Result<Option<TcpListener>> {
+        if !settings.enabled {
+            return Ok(None);
+        }
         let Some(mut address) = app.config.web_listen else {
             return Ok(None);
         };
@@ -227,7 +249,9 @@ impl Access {
         state.reset();
         state.settings = settings;
         state.error = None;
-        if let Some(listener) = listener {
+        let previous = if !state.settings.enabled {
+            state.server.take()
+        } else if let Some(listener) = listener {
             let router = router(app);
             let task = tokio::spawn(async move {
                 if axum::serve(
@@ -240,10 +264,16 @@ impl Access {
                     eprintln!("kimicode-fnos-supervisor: web proxy listener stopped unexpectedly");
                 }
             });
-            state.server = Some(Server {
+            state.server.replace(Server {
                 port: port.expect("bound listener port"),
                 task,
-            });
+            })
+        } else {
+            None
+        };
+        drop(state);
+        if let Some(previous) = previous {
+            previous.stop().await;
         }
         Ok(())
     }
@@ -263,7 +293,11 @@ impl Access {
     pub async fn stop(&self) {
         let mut state = self.0.lock().await;
         state.reset();
-        state.server = None;
+        let server = state.server.take();
+        drop(state);
+        if let Some(server) = server {
+            server.stop().await;
+        }
     }
 }
 
@@ -299,8 +333,11 @@ fn private_address(ip: IpAddr) -> bool {
 
 fn request_origin(headers: &HeaderMap, port: u16) -> Result<url::Url, ApiError> {
     let denied = ApiError::new(StatusCode::FORBIDDEN, "内网反代仅接受 NAS 内网 IP 地址访问");
-    let host = unique(headers, "host").ok().flatten().ok_or(denied)?;
-    let origin = parse_origin(&format!("http://{host}")).ok_or(denied)?;
+    let host = unique(headers, "host")
+        .ok()
+        .flatten()
+        .ok_or(denied.clone())?;
+    let origin = parse_origin(&format!("http://{host}")).ok_or(denied.clone())?;
     let allowed = match origin.host() {
         Some(url::Host::Ipv4(ip)) => private_address(ip.into()),
         Some(url::Host::Ipv6(ip)) => private_address(ip.into()),
@@ -321,13 +358,16 @@ pub fn check_origin(headers: &HeaderMap) -> Result<(), ApiError> {
     ) {
         return Err(denied);
     }
-    let host = unique(headers, "host").ok().flatten().ok_or(denied)?;
+    let host = unique(headers, "host")
+        .ok()
+        .flatten()
+        .ok_or(denied.clone())?;
     let origin = unique(headers, "origin")
         .ok()
         .flatten()
         .and_then(parse_origin)
-        .ok_or(denied)?;
-    let expected = parse_origin(&format!("http://{host}")).ok_or(denied)?;
+        .ok_or(denied.clone())?;
+    let expected = parse_origin(&format!("http://{host}")).ok_or(denied.clone())?;
     if origin.origin() != expected.origin() {
         return Err(denied);
     }
@@ -366,6 +406,9 @@ async fn gate(State(app): State<App>, mut request: Request, next: Next) -> Respo
             ));
         }
         let mut state = app.web_access.0.lock().await;
+        if !state.settings.enabled {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
         let port = state
             .server
             .as_ref()
@@ -440,7 +483,7 @@ async fn gate(State(app): State<App>, mut request: Request, next: Next) -> Respo
     response
 }
 
-fn random_token() -> io::Result<String> {
+pub(crate) fn random_token() -> io::Result<String> {
     let mut bytes = [0_u8; 32];
     let mut offset = 0;
     while offset < bytes.len() {
@@ -682,7 +725,7 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
         let config = Config {
             listen: Listen::Development("127.0.0.1:0".parse().unwrap()),
-            web_listen: None,
+            web_listen: Some("127.0.0.1:0".parse().unwrap()),
             data,
             kimi_home,
             binary: None,
@@ -738,8 +781,84 @@ mod tests {
         request
     }
 
+    #[tokio::test]
+    async fn lan_access_defaults_off_and_legacy_settings_do_not_open_a_listener() {
+        for settings in [
+            Settings::default(),
+            serde_json::from_value(serde_json::json!({
+                "port": 5494,
+                "auth_enabled": true,
+                "password": "fnos-test-pass"
+            }))
+            .unwrap(),
+        ] {
+            let (_root, app) = app(settings).await;
+            app.web_access.start(app.clone()).await;
+            let view = app.web_access.view().await;
+            assert!(view["listening_port"].is_null(), "{view}");
+            assert_eq!(view["enabled"], false);
+            assert!(view["error"].is_null());
+            let response = router(app.clone())
+                .oneshot(request("/app/kimicode/web/", None))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            app.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn disabling_lan_access_closes_listener_and_revokes_existing_grants() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "enabled": true, "port": 5494, "auth_enabled": false
+        }))
+        .unwrap();
+        let (_root, app) = app(settings).await;
+        app.web_access.start(app.clone()).await;
+        let view = app.web_access.view().await;
+        let port = view["listening_port"].as_u64().unwrap() as u16;
+        let grant = {
+            let state = app.web_access.0.lock().await;
+            Grant {
+                closed: state.generation.clone(),
+                expires: None,
+            }
+        };
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        assert_eq!(
+            client
+                .get(format!("http://127.0.0.1:{port}/"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        app.web_access
+            .apply(app.clone(), Settings::default(), None)
+            .await
+            .unwrap();
+        assert!(app.web_access.view().await["listening_port"].is_null());
+        assert!(grant.closed.is_cancelled());
+        assert_eq!(
+            router(app.clone())
+                .oneshot(request("/app/kimicode/web/", None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let rebound = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        drop(rebound);
+        app.shutdown().await;
+    }
+
     fn secured() -> Settings {
         Settings {
+            enabled: true,
             auth_enabled: true,
             password: Some("fnos-test-pass".into()),
             ..Settings::default()
@@ -753,6 +872,7 @@ mod tests {
         for port in [0, 80, 1024] {
             assert!(
                 Change {
+                    enabled: true,
                     port,
                     auth_enabled: false,
                     password: None
@@ -763,6 +883,7 @@ mod tests {
         }
         assert!(
             Change {
+                enabled: true,
                 port: 5494,
                 auth_enabled: true,
                 password: None
@@ -773,6 +894,7 @@ mod tests {
         for password in ["short", "        ", "line\nbreak"] {
             assert!(
                 Change {
+                    enabled: true,
                     port: 5494,
                     auth_enabled: true,
                     password: Some(password.into())
@@ -782,6 +904,7 @@ mod tests {
             );
         }
         let saved = Change {
+            enabled: true,
             port: 5494,
             auth_enabled: true,
             password: Some("八个中文字符密码".into()),
@@ -790,6 +913,7 @@ mod tests {
         .unwrap();
         assert!(saved.auth_enabled);
         let retained = Change {
+            enabled: true,
             port: 5494,
             auth_enabled: true,
             password: None,
@@ -797,7 +921,29 @@ mod tests {
         .settings(&saved)
         .unwrap();
         assert_eq!(retained.password, saved.password);
+        let disabled = Change {
+            enabled: false,
+            port: saved.port,
+            auth_enabled: false,
+            password: None,
+        }
+        .settings(&saved)
+        .unwrap();
+        assert!(!disabled.enabled);
+        assert!(disabled.auth_enabled);
+        assert_eq!(disabled.password, saved.password);
+        let reopened = Change {
+            enabled: true,
+            port: saved.port,
+            auth_enabled: true,
+            password: None,
+        }
+        .settings(&disabled)
+        .unwrap();
+        assert!(reopened.enabled);
+        assert_eq!(reopened.password, saved.password);
         let cleared = Change {
+            enabled: true,
             port: 5494,
             auth_enabled: false,
             password: None,
@@ -812,7 +958,11 @@ mod tests {
 
     #[tokio::test]
     async fn lan_proxy_never_exposes_management_even_with_forged_gateway_headers() {
-        let (_root, app) = app(Settings::default()).await;
+        let (_root, app) = app(Settings {
+            enabled: true,
+            ..Settings::default()
+        })
+        .await;
         let router = router(app);
         for path in [
             "/app/kimicode/",
@@ -846,7 +996,11 @@ mod tests {
 
     #[tokio::test]
     async fn lan_proxy_rejects_public_peers_dns_rebinding_and_cross_origin_writes() {
-        let (_root, app) = app(Settings::default()).await;
+        let (_root, app) = app(Settings {
+            enabled: true,
+            ..Settings::default()
+        })
+        .await;
         let router = router(app);
         for ip in [
             "203.0.113.5:1234",

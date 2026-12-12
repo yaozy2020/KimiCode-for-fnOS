@@ -32,6 +32,51 @@ const WORKSPACE: &str = "/app/kimicode/web/";
 const WORKSPACE_UNAVAILABLE: &str =
     "项目工具系统隔离与 Kimi Web 子路径适配尚未通过 fnOS 真机验收，生产工作台暂未开放";
 const ENGINE_UNAVAILABLE: &str = "尚未启用 Kimi Code，请在服务版本页下载并启用可用版本";
+const CSRF_TTL_SECS: u64 = 1800;
+const CSRF_MAX_TOKENS: usize = 256;
+const CSRF_HEADER: &str = "x-kimicode-csrf";
+pub(crate) const CSRF_SUBPROTOCOL_PREFIX: &str = "kimi-csrf.";
+
+// 中间件已用令牌放行的写请求；代理层据此跳过重复的来源校验。
+#[derive(Clone, Copy)]
+pub(crate) struct CsrfVerified;
+
+// 写操作的跨站防护令牌：同源 GET 领取，绑定管理员账号，短期有效。
+#[derive(Default)]
+struct CsrfStore {
+    tokens: VecDeque<(String, String, u64)>,
+}
+
+impl CsrfStore {
+    fn issue(&mut self, uid: &str, now: u64) -> Option<String> {
+        self.prune(now);
+        let token = web_access::random_token().ok()?;
+        while self.tokens.len() >= CSRF_MAX_TOKENS {
+            self.tokens.pop_front();
+        }
+        self.tokens
+            .push_back((token.clone(), uid.to_owned(), now + CSRF_TTL_SECS));
+        Some(token)
+    }
+
+    fn validate(&mut self, token: &str, uid: &str, now: u64) -> bool {
+        self.prune(now);
+        self.tokens
+            .iter()
+            .any(|(value, owner, _)| value == token && owner == uid)
+    }
+
+    fn prune(&mut self, now: u64) {
+        self.tokens.retain(|(_, _, expires_at)| *expires_at > now);
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
 
 #[derive(Clone)]
 pub struct App(Arc<Shared>);
@@ -41,9 +86,10 @@ pub struct Shared {
     pub web_access: web_access::Access,
     store: Store,
     bundled: Option<Release>,
-    install: Mutex<()>,
+    install: Arc<Mutex<()>>,
     operation: Arc<Mutex<()>>,
     state: Mutex<Runtime>,
+    csrf: std::sync::Mutex<CsrfStore>,
 }
 
 impl std::ops::Deref for App {
@@ -60,7 +106,10 @@ struct Runtime {
     group: Option<Group>,
     upstream: Option<Upstream>,
     login: Option<device::Login>,
-    logs: VecDeque<String>,
+    download: Option<(String, tokio_util::sync::CancellationToken)>,
+    logs: VecDeque<(u64, String)>,
+    log_seq: u64,
+    log_path: Option<PathBuf>,
     known_origins: VecDeque<url::Origin>,
     shutdown: bool,
 }
@@ -93,18 +142,80 @@ impl Service {
     }
 }
 
+const LOG_LIMIT: usize = 500;
+const LOG_FILE_LIMIT: u64 = 512 * 1024;
+
+fn format_local(secs: u64) -> String {
+    let time = secs as _;
+    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut parts) }.is_null() {
+        return secs.to_string();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        parts.tm_year + 1900,
+        parts.tm_mon + 1,
+        parts.tm_mday,
+        parts.tm_hour,
+        parts.tm_min,
+        parts.tm_sec
+    )
+}
+
 impl Runtime {
-    fn log(&mut self, event: &'static str) {
+    fn log(&mut self, event: impl Into<String>) {
         // Event text comes exclusively from this program. Upstream output,
         // request input and even filesystem errors may contain credentials.
-        if self.logs.len() >= 200 {
+        let line = format!(
+            "{} {}",
+            format_local(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+            ),
+            event.into()
+        );
+        if self.logs.len() >= LOG_LIMIT {
             self.logs.pop_front();
         }
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.logs.push_back(format!("{timestamp} {event}"));
+        let seq = self.log_seq;
+        self.log_seq += 1;
+        self.logs.push_back((seq, line.clone()));
+        if let Some(path) = self.log_path.clone() {
+            append_log(&path, &line);
+        }
+    }
+
+    fn load_logs(&mut self, path: &Path) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        for line in text.lines().rev().take(LOG_LIMIT).collect::<Vec<_>>() {
+            let seq = self.log_seq;
+            self.log_seq += 1;
+            self.logs.push_front((seq, line.to_owned()));
+        }
+    }
+}
+
+fn append_log(path: &Path, line: &str) {
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() > LOG_FILE_LIMIT
+    {
+        let _ = std::fs::rename(path, path.with_extension("log.1"));
+    }
+    if let Some(parent) = path.parent() {
+        // 日志目录与私有数据同级权限（0700），避免其它账号读取。
+        let _ = crate::storage::private_dir(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{line}");
     }
 }
 
@@ -151,10 +262,16 @@ impl App {
             group: None,
             upstream: None,
             login: None,
+            download: None,
             logs: VecDeque::new(),
+            log_seq: 1,
+            log_path: Some(config.data.join("logs").join("management.log")),
             known_origins: VecDeque::new(),
             shutdown: false,
         };
+        if let Some(path) = runtime.log_path.clone() {
+            runtime.load_logs(&path);
+        }
         runtime.log(service.error().unwrap_or(if runtime.engine.is_some() {
             "管理服务已启动"
         } else {
@@ -165,9 +282,10 @@ impl App {
             web_access,
             store,
             bundled,
-            install: Mutex::new(()),
+            install: Arc::new(Mutex::new(())),
             operation: Arc::new(Mutex::new(())),
             state: Mutex::new(runtime),
+            csrf: std::sync::Mutex::new(CsrfStore::default()),
         })))
     }
 
@@ -211,8 +329,12 @@ impl App {
         let login = {
             let mut state = self.state.lock().await;
             state.shutdown = true;
+            if let Some((_, token)) = &state.download {
+                token.cancel();
+            }
             state.login.take()
         };
+        let _install = self.install.lock().await;
         if let Err(error) = self.stop(None).await {
             eprintln!("kimicode-fnos-supervisor: {}", error.message);
         }
@@ -370,6 +492,50 @@ impl App {
         self.operation.clone().lock_owned().await
     }
 
+    // 写请求带有效令牌时放行；令牌只能由同源页面读到，跨站与同主机其它端口都拿不到。
+    // HTTP 写请求走请求头；WebSocket 握手无法带自定义头，走子协议（不进访问日志）。
+    fn check_csrf(&self, request: &Request, owner: &Account) -> bool {
+        let token = unique(request.headers(), CSRF_HEADER)
+            .ok()
+            .flatten()
+            .map(str::to_owned)
+            .or_else(|| {
+                unique(request.headers(), "sec-websocket-protocol")
+                    .ok()
+                    .flatten()
+                    .and_then(|value| {
+                        value
+                            .split(',')
+                            .map(str::trim)
+                            .find_map(|entry| entry.strip_prefix(CSRF_SUBPROTOCOL_PREFIX))
+                    })
+                    .map(str::to_owned)
+            });
+        let Some(token) = token else {
+            return false;
+        };
+        self.csrf
+            .lock()
+            .map(|mut store| store.validate(&token, &owner.uid, now_secs()))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn issue_csrf(&self, uid: &str) -> Option<String> {
+        self.csrf.lock().ok()?.issue(uid, now_secs())
+    }
+
+    // 代理层对升级请求的重复校验：中间件已用令牌放行时不再要求来源同源。
+    pub(crate) async fn check_origin_unless_verified(
+        &self,
+        headers: &HeaderMap,
+        verified: bool,
+    ) -> Result<(), ApiError> {
+        if verified {
+            return Ok(());
+        }
+        self.check_origin(headers).await
+    }
+
     pub(crate) async fn check_origin(&self, headers: &HeaderMap) -> Result<(), ApiError> {
         let known = self
             .state
@@ -400,10 +566,14 @@ impl App {
 pub fn router(app: App) -> Router {
     let api = Router::new()
         .route("/status", get(status))
+        .route("/csrf", get(csrf_token))
         .route("/engines", get(list_engines))
         .route("/engines/catalog", get(engine_catalog))
+        .route("/engines/environment", get(runtime_environment))
         .route("/engines/download", post(download_engine))
         .route("/engines/select", post(select_engine))
+        .route("/engines/remove", post(remove_engine))
+        .route("/engines/cancel", post(cancel_engine))
         .route("/plugin/fnos/state", get(plugin_state))
         .route("/plugin/fnos/file", post(plugin_file))
         .route("/providers", any(proxy::manage))
@@ -419,6 +589,8 @@ pub fn router(app: App) -> Router {
         .route("/service/start", post(start))
         .route("/service/stop", post(stop))
         .route("/logs", get(logs))
+        .route("/logs/stream", get(log_stream))
+        .route("/logs/engine", get(engine_log))
         .layer(DefaultBodyLimit::max(1024 * 1024));
     let site = Router::new()
         .nest("/api", api)
@@ -437,6 +609,12 @@ pub fn router(app: App) -> Router {
 }
 
 async fn gateway(State(app): State<App>, mut request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let write = !matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
     let result = async {
         if let Listen::Development(address) = app.config.listen {
             let allowed = unique(request.headers(), "host")
@@ -462,18 +640,49 @@ async fn gateway(State(app): State<App>, mut request: Request, next: Next) -> Re
             }
         }
         let owner = identity(request.headers())?;
-        if !matches!(
+        let write = !matches!(
             *request.method(),
             Method::GET | Method::HEAD | Method::OPTIONS
-        ) || request.headers().contains_key(header::UPGRADE)
-        {
-            app.check_origin(request.headers()).await?;
+        ) || request.headers().contains_key(header::UPGRADE);
+        if write {
+            if app.check_csrf(&request, &owner) {
+                request.extensions_mut().insert(CsrfVerified);
+            } else {
+                app.check_origin(request.headers()).await?;
+            }
         }
         request.extensions_mut().insert(owner);
         Ok::<_, ApiError>(next.run(request).await)
     }
     .await;
     let mut response = result.unwrap_or_else(IntoResponse::into_response);
+    // 管理写操作失败时记下路由、状态和本程序自己的错误文案；上游输出与请求内容不进日志。
+    if write && path.starts_with("/api/") && response.status().is_client_error()
+        || write && path.starts_with("/api/") && response.status().is_server_error()
+    {
+        let status = response.status();
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        let reason = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("error")
+                    .and_then(|error| error.as_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "无详细信息".to_owned());
+        app.state.lock().await.log(format!(
+            "管理操作失败：{} {}（HTTP {}）{}",
+            method.as_str(),
+            path,
+            status.as_u16(),
+            reason
+        ));
+        response = Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -501,15 +710,15 @@ fn identity(headers: &HeaderMap) -> Result<Account, ApiError> {
     let uid = unique(headers, "x-trim-userid")
         .ok()
         .flatten()
-        .ok_or(invalid)?;
+        .ok_or(invalid.clone())?;
     let username = unique(headers, "x-trim-username")
         .ok()
         .flatten()
-        .ok_or(invalid)?;
+        .ok_or(invalid.clone())?;
     let admin = unique(headers, "x-trim-isadmin")
         .ok()
         .flatten()
-        .ok_or(invalid)?;
+        .ok_or(invalid.clone())?;
     if uid.is_empty()
         || uid.len() > 10
         || !uid.bytes().all(|byte| byte.is_ascii_digit())
@@ -544,38 +753,38 @@ fn same_origin_with_known(
     config: &Config,
     known_origins: &[url::Origin],
 ) -> Result<(), ApiError> {
-    let denied = ApiError::new(StatusCode::FORBIDDEN, "请求来源校验失败");
-    if !matches!(
-        unique(headers, "sec-fetch-site"),
-        Ok(None | Some("same-origin"))
-    ) {
-        return Err(denied);
+    let denied = || origin_denied(headers);
+    let fetch_site = unique(headers, "sec-fetch-site");
+    if !matches!(&fetch_site, Ok(None | Some("same-origin"))) {
+        return Err(denied());
     }
     let origin = unique(headers, "origin")
         .ok()
         .flatten()
         .and_then(parse_origin)
-        .ok_or(denied)?;
+        .ok_or_else(denied)?;
     let same = if let Some(expected) = &config.public_origin {
         expected.origin() == origin.origin()
     } else if config.development() {
-        let host = unique(headers, "host").ok().flatten().ok_or(denied)?;
+        let host = unique(headers, "host").ok().flatten().ok_or_else(denied)?;
         parse_origin(&format!("http://{host}"))
             .is_some_and(|expected| expected.origin() == origin.origin())
     } else {
-        match unique(headers, "x-forwarded-host").map_err(|_| denied)? {
+        match unique(headers, "x-forwarded-host").map_err(|_| denied())? {
             Some(host) => unique(headers, "x-forwarded-proto")
-                .map_err(|_| denied)?
+                .map_err(|_| denied())?
                 .and_then(|proto| parse_origin(&format!("{proto}://{host}")))
                 .is_some_and(|expected| expected.origin() == origin.origin()),
-            None => match unique(headers, "referer").map_err(|_| denied)? {
-                Some(referer) => {
-                    referer_origin(referer).is_some_and(|expected| expected == origin.origin())
-                }
+            None => match unique(headers, "referer").map_err(|_| denied())? {
+                Some(referer) => referer_origin(referer).is_some_and(|expected| {
+                    expected == origin.origin()
+                        && (matches!(&fetch_site, Ok(Some("same-origin")))
+                            || known_origins.contains(&expected))
+                }),
                 None => {
-                    let host = unique(headers, "host").ok().flatten().ok_or(denied)?;
+                    let host = unique(headers, "host").ok().flatten().ok_or_else(denied)?;
                     let proto = unique(headers, "x-forwarded-proto")
-                        .map_err(|_| denied)?
+                        .map_err(|_| denied())?
                         .unwrap_or("http");
                     parse_origin(&format!("{proto}://{host}"))
                         .is_some_and(|expected| expected.origin() == origin.origin())
@@ -584,7 +793,26 @@ fn same_origin_with_known(
             },
         }
     };
-    if same { Ok(()) } else { Err(denied) }
+    if same { Ok(()) } else { Err(denied()) }
+}
+
+// 拒绝时带上收到的关键头，便于确认网关实际转发了什么（只对已通过管理员身份校验的请求返回）。
+fn origin_denied(headers: &HeaderMap) -> ApiError {
+    let show = |name: &str| unique(headers, name).ok().flatten().unwrap_or("-");
+    ApiError::with_detail(
+        StatusCode::FORBIDDEN,
+        "请求来源校验失败",
+        format!(
+            "host={} xfh={} xfp={} xfport={} origin={} referer={} sfs={}",
+            show("host"),
+            show("x-forwarded-host"),
+            show("x-forwarded-proto"),
+            show("x-forwarded-port"),
+            show("origin"),
+            show("referer"),
+            show("sec-fetch-site"),
+        ),
+    )
 }
 
 fn referer_origin(value: &str) -> Option<url::Origin> {
@@ -606,6 +834,103 @@ fn require_active(state: &Runtime, _caller: &Account) -> Result<(), ApiError> {
     Ok(())
 }
 
+async fn csrf_token(
+    State(app): State<App>,
+    Extension(caller): Extension<Account>,
+) -> Result<Response, ApiError> {
+    let token = app
+        .csrf
+        .lock()
+        .map_err(|_| unavailable("令牌服务不可用"))?
+        .issue(&caller.uid, now_secs())
+        .ok_or_else(|| unavailable("无法生成访问令牌"))?;
+    Ok(Json(json!({"token": token, "expires_in": CSRF_TTL_SECS})).into_response())
+}
+
+// 取消正在进行的下载：中止安装器并清理它的临时目录，已安装版本不受影响。
+async fn cancel_engine(
+    State(app): State<App>,
+    Extension(caller): Extension<Account>,
+    Json(body): Json<EngineRemove>,
+) -> Result<StatusCode, ApiError> {
+    {
+        let state = app.state.lock().await;
+        require_active(&state, &caller)?;
+        let Some((id, token)) = state.download.as_ref() else {
+            return Err(ApiError::new(StatusCode::CONFLICT, "没有正在进行的下载"));
+        };
+        if id != &body.id {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "所选版本不是正在下载的版本",
+            ));
+        }
+        token.cancel();
+    }
+    // The worker owns this lock until the process tree has exited and cleanup
+    // has completed. Never hold state while waiting for the worker.
+    let _install = app.install.lock().await;
+    let mut state = app.state.lock().await;
+    if state
+        .download
+        .as_ref()
+        .is_some_and(|(id, _)| id == &body.id)
+    {
+        return Err(unavailable("安装器尚未完全停止，请稍后重试"));
+    }
+    state.log(format!(
+        "已结束下载任务 {}：安装器已停止，临时目录已清理",
+        body.id
+    ));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct EngineRemove {
+    id: String,
+}
+
+// 只删除引擎目录：账号凭证、会话记录与项目文件都不动。
+async fn remove_engine(
+    State(app): State<App>,
+    Extension(caller): Extension<Account>,
+    Json(body): Json<EngineRemove>,
+) -> Result<StatusCode, ApiError> {
+    let _operation = app.operation.clone().lock_owned().await;
+    let mut state = app.state.lock().await;
+    require_active(&state, &caller)?;
+    if !engines::valid_id(&body.id) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "版本标识无效"));
+    }
+    let selected = state
+        .engine
+        .as_ref()
+        .map(|engine| engine.release.id.as_str())
+        .or(state.saved.engine.as_deref());
+    if selected == Some(body.id.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "当前已启用的版本不能删除，请先切换到其它版本",
+        ));
+    }
+    let directory = engines::root(&app.config)
+        .map_err(|_| unavailable("无法定位版本目录"))?
+        .join(&body.id);
+    engines::release(&directory, &body.id)
+        .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "该版本未安装"))?;
+    std::fs::remove_dir_all(&directory).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "删除版本目录失败，请检查权限后重试",
+        )
+    })?;
+    state.log(format!(
+        "已删除服务版本 {}，仅移除该版本的安装目录，账号、会话与项目数据保留",
+        body.id
+    ));
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn status(
     State(app): State<App>,
     Extension(caller): Extension<Account>,
@@ -623,6 +948,20 @@ async fn status(
     }
     let project = projects.first().cloned();
     let workspace_available = engine.is_some() && app.config.workspace_available();
+    let setup_ready = workspace_available
+        && matches!(service, Service::Running)
+        && !saved.projects.is_empty()
+        && projects
+            .iter()
+            .all(|project| project["authorized"] == true && project["writable"] == true);
+    if setup_ready && !saved.setup_completed {
+        let mut updated = saved.clone();
+        updated.setup_completed = true;
+        let mut state = app.state.lock().await;
+        if save(&app, &mut state, updated).is_ok() {
+            state.log("初始化引导已完成，后续不再重复提示");
+        }
+    }
     let workspace_message = if engine.is_none() {
         Some(ENGINE_UNAVAILABLE)
     } else {
@@ -640,6 +979,7 @@ async fn status(
         "error": service.error(),
         "workspace_available": workspace_available,
         "workspace_message": workspace_message,
+        "setup_completed": saved.setup_completed,
     }))
     .into_response();
     if let Ok(value) = HeaderValue::from_str(&caller.username) {
@@ -805,23 +1145,90 @@ impl EngineDownload {
     }
 }
 
+async fn runtime_environment(State(app): State<App>) -> Result<Json<serde_json::Value>, ApiError> {
+    engines::helper(&app.config, "environment", &[])
+        .await
+        .map(Json)
+        .map_err(|error| unavailable(engines::helper_error_message(&error)))
+}
+
 async fn download_engine(
     State(app): State<App>,
     Json(choice): Json<EngineDownload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let args = choice.args()?;
-    let _install = app
+    choice.args()?;
+    let install = app
         .install
-        .try_lock()
+        .clone()
+        .try_lock_owned()
         .map_err(|_| unavailable("已有版本正在安装"))?;
-    engines::helper(&app.config, "download", &args)
-        .await
-        .map(Json)
-        .map_err(|_| {
-            unavailable(
-                "下载或校验失败，请检查网络、所选源及 Node.js 24.16+ 是否可用；当前版本保持不变",
-            )
+    let token = tokio_util::sync::CancellationToken::new();
+    {
+        let mut state = app.state.lock().await;
+        if state.shutdown || state.download.is_some() {
+            return Err(unavailable("安装器正在停止，请稍后重试"));
+        }
+        state.download = Some((choice.id.clone(), token.clone()));
+    }
+    // Keep ownership after an HTTP client disconnects; cancellation, tree exit
+    // and cleanup must finish before another installation can start.
+    tokio::spawn(async move {
+        let _install = install;
+        let args = choice.args()?;
+        let result = engines::helper_cancellable(&app.config, "download", &args, &token).await;
+        if !result
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            cleanup_download_temps(&app.config);
+            app.state.lock().await.download = None;
+        }
+        result.map(Json).map_err(|error| {
+            // Only the validated choice and known installer labels reach the UI and log.
+            let source = choice.download_source.as_deref().unwrap_or_else(|| {
+                if choice.id.ends_with("-o1-node") {
+                    "npmjs"
+                } else if choice.id.ends_with("-o1-native") {
+                    "official"
+                } else {
+                    "自动选择"
+                }
+            });
+            let message = format!(
+                "{} · {} · {}：{}",
+                choice.id,
+                source,
+                engines::download_stage(&error),
+                engines::helper_error_message(&error)
+            );
+            ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: message.into(),
+                detail: None,
+            }
         })
+    })
+    .await
+    .map_err(|_| unavailable("安装任务异常结束"))?
+}
+
+fn cleanup_download_temps(config: &Config) {
+    let Ok(root) = crate::engines::root(config) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        // 安装器的临时目录：正常结束会自删，被取消/杀死时由这里清理。
+        if name.starts_with("tmp") && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 async fn select_engine(
@@ -1004,14 +1411,15 @@ async fn project(
         if !selected.writable() {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "工作区目录已发生变化"));
         }
+        let selected_path = selected.path.clone();
         let mut state = app.state.lock().await;
         let mut saved = state.saved.clone();
         saved
             .projects
-            .retain(|current| current.path != selected.path);
+            .retain(|current| current.path != selected_path);
         saved.projects.push(selected);
         save(&app, &mut state, saved)?;
-        state.log("工作区授权已保存，其他工作区保持不变");
+        state.log(format!("工作区授权已保存：{}", selected_path.display()));
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -1044,7 +1452,7 @@ async fn remove_project(
             .projects
             .retain(|current| current.path.to_str() != Some(pick.path.as_str()));
         save(&app, &mut state, saved)?;
-        state.log("工作区授权已移除，项目文件未改动");
+        state.log(format!("工作区授权已移除，项目文件未改动：{}", pick.path));
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -1063,7 +1471,7 @@ async fn change_web_access(
         if !matches!(state.service, Service::Stopped | Service::Error(_)) || state.group.is_some() {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
-                "请先停止 Kimi 服务，再修改反代端口或访问鉴权",
+                "请先停止 Kimi 服务，再修改内网访问、端口或鉴权设置",
             ));
         }
         state.saved.clone()
@@ -1269,7 +1677,115 @@ async fn device_status(
 
 #[derive(Serialize)]
 struct Logs<'a> {
-    lines: &'a VecDeque<String>,
+    lines: Vec<&'a str>,
+}
+
+const ENGINE_LOG_LIMIT: u64 = 8 * 1024 * 1024;
+
+// 实时日志流：每条新事件一个 SSE data 帧；连接断开后自然结束。
+async fn log_stream(
+    State(app): State<App>,
+    Extension(caller): Extension<Account>,
+) -> Result<Response, ApiError> {
+    {
+        let state = app.state.lock().await;
+        require_active(&state, &caller)?;
+    }
+    // 游标应为“已发送的最大序号”：log_seq 是下一个待发序号，减一才不会跳过新事件。
+    let seen = app.state.lock().await.log_seq.saturating_sub(1);
+    let stream = futures_util::stream::unfold(seen, move |seen| {
+        let app = app.clone();
+        async move {
+            loop {
+                let next = {
+                    let state = app.state.lock().await;
+                    state.logs.iter().find(|(seq, _)| *seq > seen).cloned()
+                };
+                if let Some((seq, line)) = next {
+                    return Some((
+                        Ok::<_, std::convert::Infallible>(
+                            axum::response::sse::Event::default().data(line),
+                        ),
+                        seq,
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    });
+    Ok(axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response())
+}
+
+// 一旦识别凭据字段，隐藏该行剩余内容，避免 Cookie、多词值或重复字段漏出。
+const REDACTION_KEYS: &str = "token access_token refresh_token api_key apikey password secret authorization cookie set-cookie";
+
+fn redact_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        // ASCII folding preserves byte offsets even when diagnostics contain Unicode.
+        let lower = line.to_ascii_lowercase();
+        let field = REDACTION_KEYS.split_whitespace().flat_map(|key| {
+            lower.match_indices(key).filter_map(move |(index, _)| {
+                let boundary = index == 0 || !matches!(line.as_bytes()[index - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_');
+                let tail = line[index + key.len()..].trim_start_matches(['"', '\'']).trim_start();
+                (boundary && tail.starts_with([':', '='])).then_some(index)
+            })
+        }).min();
+        let bearer = lower.match_indices("bearer ").map(|(index, _)| index).min();
+        if let Some(index) = field.into_iter().chain(bearer).min() {
+            out.push_str(&line[..index]);
+            out.push_str("[已脱敏]");
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+async fn engine_log(
+    State(app): State<App>,
+    Extension(caller): Extension<Account>,
+) -> Result<Response, ApiError> {
+    let state = app.state.lock().await;
+    require_active(&state, &caller)?;
+    let path = app.config.kimi_home.join("logs").join("kimi-code.log");
+    let mut file = std::fs::File::open(&path)
+        .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "Kimi 日志尚不存在"))?;
+    let length = file
+        .metadata()
+        .map(|meta| meta.len())
+        .map_err(|_| unavailable("无法读取 Kimi 日志"))?;
+    let start = length.saturating_sub(ENGINE_LOG_LIMIT);
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(start))
+        .map_err(|_| unavailable("无法读取 Kimi 日志"))?;
+    let mut bytes = Vec::new();
+    file.take(ENGINE_LOG_LIMIT)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unavailable("无法读取 Kimi 日志"))?;
+    // Discard the truncated first line: it may start inside UTF-8 or a secret value.
+    let offset = if start == 0 {
+        0
+    } else {
+        bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |index| index + 1)
+    };
+    let text = String::from_utf8_lossy(&bytes[offset..]);
+    let mut response = Response::new(axum::body::Body::from(redact_secrets(&text)));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"kimi-code.log\""),
+    );
+    Ok(response)
 }
 
 async fn logs(
@@ -1278,7 +1794,8 @@ async fn logs(
 ) -> Result<Response, ApiError> {
     let state = app.state.lock().await;
     require_active(&state, &caller)?;
-    Ok(Json(Logs { lines: &state.logs }).into_response())
+    let lines = state.logs.iter().map(|(_, line)| line.as_str()).collect();
+    Ok(Json(Logs { lines }).into_response())
 }
 
 async fn static_file(State(app): State<App>, request: Request) -> Result<Response, ApiError> {
@@ -1310,21 +1827,38 @@ pub(crate) enum ProviderTarget {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ApiError {
     status: StatusCode,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
+    detail: Option<String>,
 }
 
 impl ApiError {
     pub fn new(status: StatusCode, message: &'static str) -> Self {
-        Self { status, message }
+        Self {
+            status,
+            message: message.into(),
+            detail: None,
+        }
+    }
+
+    pub fn with_detail(status: StatusCode, message: &'static str, detail: String) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            detail: Some(detail),
+        }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({"error": self.message}))).into_response()
+        let body = match self.detail {
+            Some(detail) => json!({"error": self.message, "detail": detail}),
+            None => json!({"error": self.message}),
+        };
+        (self.status, Json(body)).into_response()
     }
 }
 
@@ -1361,9 +1895,458 @@ mod tests {
     use crate::storage::private_dir;
 
     #[test]
+    fn csrf_store_binds_tokens_to_account_and_expiry() {
+        let mut store = CsrfStore::default();
+        let token = store.issue("1000", 1_000).unwrap();
+        assert!(store.validate(&token, "1000", 1_000));
+        assert!(!store.validate(&token, "1001", 1_000));
+        assert!(!store.validate("other-token", "1000", 1_000));
+        let second = store.issue("1000", 1_000).unwrap();
+        assert!(second != token);
+        assert!(store.validate(&second, "1000", 1_000));
+        assert!(store.validate(&token, "1000", 1_000));
+        // 过期后令牌被清理，不再可用
+        assert!(!store.validate(&token, "1000", 1_000 + CSRF_TTL_SECS));
+    }
+
+    #[tokio::test]
+    async fn verified_request_skips_duplicate_origin_check() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        let app = App::new(config).await.unwrap();
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .uri("/app/kimicode/web/instance/abc/api/v1/ws")
+            .header(header::HOST, "127.0.0.1")
+            .header(header::ORIGIN, "https://attacker.example.test")
+            .header(header::UPGRADE, "websocket")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(
+            app.check_origin_unless_verified(request.headers(), false)
+                .await
+                .is_err()
+        );
+        request.extensions_mut().insert(CsrfVerified);
+        let verified = request.extensions().get::<CsrfVerified>().is_some();
+        assert!(
+            app.check_origin_unless_verified(request.headers(), verified)
+                .await
+                .is_ok()
+        );
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn gateway_middleware_accepts_subprotocol_token_on_upgrade() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        let app = App::new(config).await.unwrap();
+        let token = app.issue_csrf("1000").unwrap();
+        let build = |protocols: Option<&str>| {
+            let mut request = Request::builder()
+                .method(Method::GET)
+                .uri("/app/kimicode/web/instance/abc/api/v1/ws")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::ORIGIN, "https://attacker.example.test")
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONNECTION, "upgrade")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("x-trim-userid", "1000")
+                .header("x-trim-username", "admin")
+                .header("x-trim-isadmin", "true");
+            if let Some(protocols) = protocols {
+                request = request.header("sec-websocket-protocol", protocols);
+            }
+            request.body(axum::body::Body::empty()).unwrap()
+        };
+        let denied = router(app.clone()).oneshot(build(None)).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let accepted = router(app.clone())
+            .oneshot(build(Some(&format!("{CSRF_SUBPROTOCOL_PREFIX}{token}"))))
+            .await
+            .unwrap();
+        assert_ne!(accepted.status(), StatusCode::FORBIDDEN);
+        app.shutdown().await;
+    }
+
+    #[test]
+    fn engine_log_redaction_masks_credentials() {
+        let text = concat!(
+            "oauth status: got token provider=managed:kimi-code hasToken=true\n",
+            "Authorization: Bearer abc123secret\n",
+            "api_key=sk-xyz done\n",
+            "plain line without secrets\n"
+        );
+        let redacted = redact_secrets(text);
+        assert!(!redacted.contains("abc123secret"), "{redacted}");
+        assert!(!redacted.contains("sk-xyz"), "{redacted}");
+        assert!(redacted.contains("[已脱敏]"));
+        assert!(redacted.contains("plain line without secrets"));
+    }
+
+    #[test]
+    fn engine_log_redaction_covers_structured_and_repeated_secrets() {
+        let text = concat!(
+            "{\"api_key\":\"audit-json-sentinel\"}\n",
+            "Cookie: session=audit-cookie-sentinel; other=audit-cookie-other\n",
+            "password= audit-password-sentinel\n",
+            "api_key=audit-first-sentinel api_key=audit-second-sentinel\n",
+            "密钥提示 K TOKEN : \"audit-unicode-sentinel\"\n",
+            "plain line without secrets\n"
+        );
+        let redacted = redact_secrets(text);
+        assert!(!redacted.contains("audit-"), "{redacted}");
+        assert!(redacted.contains("plain line without secrets"));
+    }
+
+    #[tokio::test]
+    async fn engine_log_exports_large_utf8_without_partial_first_line() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        let app = App::new(config).await.unwrap();
+        let logs = private_dir(&app.config.kimi_home.join("logs")).unwrap();
+        let mut bytes = b"a".to_vec();
+        bytes.extend_from_slice("中".as_bytes());
+        let suffix = b"\ncomplete diagnostic line\n";
+        bytes.resize(ENGINE_LOG_LIMIT as usize + 2 - suffix.len(), b'a');
+        bytes.extend_from_slice(suffix);
+        fs::write(logs.join("kimi-code.log"), bytes).unwrap();
+        let response = engine_log(
+            State(app.clone()),
+            Extension(Account {
+                uid: "1000".into(),
+                username: "admin".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), ENGINE_LOG_LIMIT as usize)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(bytes.to_vec()).unwrap(),
+            "complete diagnostic line\n"
+        );
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_engine_rejects_mismatched_version_without_cancelling() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        let app = App::new(config).await.unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        app.state.lock().await.download = Some(("2.9.1-o1-node".into(), token.clone()));
+        let result = cancel_engine(
+            State(app.clone()),
+            Extension(Account {
+                uid: "1000".into(),
+                username: "admin".into(),
+            }),
+            Json(EngineRemove {
+                id: "2.8.0-o1-node".into(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            result.err().map(|error| error.into_response().status()),
+            Some(StatusCode::CONFLICT)
+        );
+        assert!(!token.is_cancelled());
+        assert!(app.state.lock().await.download.is_some());
+        app.state.lock().await.download = None;
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_engine_without_active_download_is_conflict() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        let app = App::new(config).await.unwrap();
+        let result = cancel_engine(
+            State(app.clone()),
+            Extension(Account {
+                uid: "1000".into(),
+                username: "admin".into(),
+            }),
+            Json(EngineRemove {
+                id: "2.9.0-o1-node".into(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            result.err().map(|error| error.into_response().status()),
+            Some(StatusCode::CONFLICT)
+        );
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_engine_cancels_token_and_cleans_temporary_directories() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        let app = App::new(config).await.unwrap();
+        let engines_root = crate::engines::root(&app.config).unwrap();
+        let temp = engines_root.join("tmpcancelprobe");
+        fs::create_dir_all(&temp).unwrap();
+        let keep = engines_root.join("2.9.0-o1-node");
+        fs::create_dir_all(&keep).unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        {
+            let mut state = app.state.lock().await;
+            state.download = Some(("2.9.0-o1-node".into(), token.clone()));
+        }
+        let install = app.install.clone().lock_owned().await;
+        let worker_app = app.clone();
+        let worker_token = token.clone();
+        let worker_temp = temp.clone();
+        let worker = tokio::spawn(async move {
+            let _install = install;
+            worker_token.cancelled().await;
+            assert!(
+                worker_temp.exists(),
+                "cancel must not clean before installer exits"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cleanup_download_temps(&worker_app.config);
+            worker_app.state.lock().await.download = None;
+        });
+        let result = cancel_engine(
+            State(app.clone()),
+            Extension(Account {
+                uid: "1000".into(),
+                username: "admin".into(),
+            }),
+            Json(EngineRemove {
+                id: "2.9.0-o1-node".into(),
+            }),
+        )
+        .await;
+        worker.await.unwrap();
+        assert_eq!(result.ok(), Some(StatusCode::NO_CONTENT));
+        assert!(token.is_cancelled());
+        assert!(!temp.exists(), "临时目录应被清理");
+        assert!(keep.exists(), "已安装版本不应受影响");
+        assert!(app.state.lock().await.download.is_none());
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remove_engine_refuses_selected_and_keeps_data() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        let app = App::new(config).await.unwrap();
+        let caller = Account {
+            uid: "1000".into(),
+            username: "admin".into(),
+        };
+        let engines_root = crate::engines::root(&app.config).unwrap();
+        for id in ["2.9.0-o1-node", "2.8.1-o1-node"] {
+            let dir = engines_root.join(id);
+            fs::create_dir_all(&dir).unwrap();
+            let version = id.split('-').next().unwrap();
+            fs::write(
+                dir.join("engine.json"),
+                format!(
+                    r#"{{"id":"{id}","version":"{version}","device_login":false,"source":"official","runtime":"node"}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(dir.join("kimi"), b"binary").unwrap();
+        }
+        let session = app.config.kimi_home.join("sessions").join("keep.txt");
+        fs::create_dir_all(session.parent().unwrap()).unwrap();
+        fs::write(&session, b"keep").unwrap();
+
+        {
+            let mut state = app.state.lock().await;
+            state.saved.engine = Some("2.9.0-o1-node".into());
+        }
+        let refused = remove_engine(
+            State(app.clone()),
+            Extension(caller.clone()),
+            Json(EngineRemove {
+                id: "2.9.0-o1-node".into(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            refused.err().map(|error| error.into_response().status()),
+            Some(StatusCode::CONFLICT)
+        );
+        assert!(engines_root.join("2.9.0-o1-node").exists());
+
+        let missing = remove_engine(
+            State(app.clone()),
+            Extension(caller.clone()),
+            Json(EngineRemove {
+                id: "2.7.0-o1-node".into(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            missing.err().map(|error| error.into_response().status()),
+            Some(StatusCode::NOT_FOUND)
+        );
+
+        let removed = remove_engine(
+            State(app.clone()),
+            Extension(caller.clone()),
+            Json(EngineRemove {
+                id: "2.8.1-o1-node".into(),
+            }),
+        )
+        .await;
+        assert_eq!(removed.ok(), Some(StatusCode::NO_CONTENT));
+        assert!(!engines_root.join("2.8.1-o1-node").exists());
+        assert!(engines_root.join("2.9.0-o1-node").exists());
+        // 账号、会话与项目数据不动
+        assert_eq!(fs::read(&session).unwrap(), b"keep");
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn management_log_survives_restart() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        let app = App::new(config.clone()).await.unwrap();
+        app.state.lock().await.log("测试事件：持久化");
+        let path = app.state.lock().await.log_path.clone().unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("测试事件：持久化")
+        );
+        drop(app);
+
+        let restarted = App::new(config).await.unwrap();
+        let lines: Vec<String> = restarted
+            .state
+            .lock()
+            .await
+            .logs
+            .iter()
+            .map(|(_, line)| line.clone())
+            .collect();
+        assert!(
+            lines.iter().any(|line| line.contains("测试事件：持久化")),
+            "{lines:?}"
+        );
+        restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn gateway_accepts_token_from_subprotocol_for_upgrades() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        let app = App::new(config).await.unwrap();
+        let owner = Account {
+            uid: "1000".into(),
+            username: "admin".into(),
+        };
+        let token = app.csrf.lock().unwrap().issue("1000", now_secs()).unwrap();
+        let upgrade = |protocols: Option<&str>, query: &str| {
+            let mut request = Request::builder()
+                .method(Method::GET)
+                .uri(format!("/app/kimicode/web/api/v1/ws{query}"))
+                .header(header::UPGRADE, "websocket");
+            if let Some(protocols) = protocols {
+                request = request.header("sec-websocket-protocol", protocols);
+            }
+            request.body(axum::body::Body::empty()).unwrap()
+        };
+        let good = format!("{CSRF_SUBPROTOCOL_PREFIX}{token}");
+        assert!(app.check_csrf(&upgrade(Some(&good), ""), &owner));
+        assert!(app.check_csrf(
+            &upgrade(Some(&format!("kimi-code.bearer.abc, {good}")), ""),
+            &owner
+        ));
+        assert!(!app.check_csrf(
+            &upgrade(Some(&format!("{CSRF_SUBPROTOCOL_PREFIX}wrong")), ""),
+            &owner
+        ));
+        // 查询参数不再承载令牌（会进访问日志），必须被忽略。
+        assert!(!app.check_csrf(&upgrade(None, &format!("?kimi-csrf={token}")), &owner));
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn gateway_write_accepts_token_and_rejects_cross_site_without_one() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        config.web_listen = Some("127.0.0.1:0".parse().unwrap());
+        let app = App::new(config).await.unwrap();
+        fs::create_dir(app.config.data.join("state.json")).unwrap();
+        let build = |token: Option<&str>| {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri("/app/kimicode/api/web-access")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::ORIGIN, "https://attacker.example.test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-trim-userid", "1000")
+                .header("x-trim-username", "admin")
+                .header("x-trim-isadmin", "true");
+            if let Some(token) = token {
+                request = request.header(CSRF_HEADER, token);
+            }
+            request
+                .body(axum::body::Body::from(
+                    json!({"enabled": true, "port": 5494, "auth_enabled": false}).to_string(),
+                ))
+                .unwrap()
+        };
+        let denied = router(app.clone()).oneshot(build(None)).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let token = app.csrf.lock().unwrap().issue("1000", now_secs()).unwrap();
+        let accepted = router(app.clone())
+            .oneshot(build(Some(&token)))
+            .await
+            .unwrap();
+        assert_ne!(accepted.status(), StatusCode::FORBIDDEN);
+        app.shutdown().await;
+    }
+
+    #[test]
     fn engine_download_options_are_bounded_and_legacy_compatible() {
         for (id, source) in [
             ("2.9.0-o1", None),
+            ("2.8.1-o1-node", Some("npmjs")),
+            ("2.8.1-o1-native", Some("official")),
+            ("2.8.0-o1-node", Some("npmmirror")),
             ("2.9.0-o1-node", Some("npmjs")),
             ("2.9.0-o1-node", Some("npmmirror")),
             ("2.9.0-o1-native", Some("official")),
@@ -1436,7 +2419,10 @@ mod tests {
         config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
         config.data = private_dir(&root.path().join("data")).unwrap();
         config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
-        let app = App::new(config).await.unwrap();
+        config.web_listen = Some("127.0.0.1:0".parse().unwrap());
+        let app = App::new(config.clone()).await.unwrap();
+        app.web_access.start(app.clone()).await;
+        assert!(app.web_access.view().await["listening_port"].is_null());
         let router = router(app.clone());
         let request = |authenticated: bool, body: Option<serde_json::Value>| {
             let mut request = Request::builder()
@@ -1468,7 +2454,7 @@ mod tests {
             .oneshot(request(
                 true,
                 Some(json!({
-                    "port": 5494, "auth_enabled": true, "password": "fnos-test-pass"
+                    "enabled": true, "port": 5494, "auth_enabled": true, "password": "fnos-test-pass"
                 })),
             ))
             .await
@@ -1489,7 +2475,7 @@ mod tests {
             .oneshot(request(
                 true,
                 Some(json!({
-                    "port": 5494, "auth_enabled": false
+                    "enabled": true, "port": 5494, "auth_enabled": false
                 })),
             ))
             .await
@@ -1501,13 +2487,40 @@ mod tests {
             .oneshot(request(
                 true,
                 Some(json!({
-                    "port": 5494, "auth_enabled": true, "password": "short"
+                    "enabled": true, "port": 5494, "auth_enabled": true, "password": "short"
                 })),
             ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let response = router
+            .clone()
+            .oneshot(request(
+                true,
+                Some(json!({
+                    "enabled": true, "port": 5494, "auth_enabled": false
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(app.web_access.view().await["listening_port"].is_u64());
+        let response = router
+            .clone()
+            .oneshot(request(
+                true,
+                Some(json!({
+                    "enabled": false, "port": 5494, "auth_enabled": false
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let view = app.web_access.view().await;
+        assert_eq!(view["enabled"], false);
+        assert!(view["listening_port"].is_null());
+        assert!(!app.state.lock().await.saved.web_access.enabled);
+        let missing_enabled = router
             .oneshot(request(
                 true,
                 Some(json!({
@@ -1516,7 +2529,49 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(missing_enabled.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        app.shutdown().await;
+        drop(app);
+        let restarted = App::new(config).await.unwrap();
+        restarted.web_access.start(restarted.clone()).await;
+        assert_eq!(restarted.web_access.view().await["enabled"], false);
+        assert!(restarted.web_access.view().await["listening_port"].is_null());
+        restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn web_access_save_failure_never_starts_a_prepared_listener() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        config.web_listen = Some("127.0.0.1:0".parse().unwrap());
+        let app = App::new(config).await.unwrap();
+        fs::create_dir(app.config.data.join("state.json")).unwrap();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/app/kimicode/api/web-access")
+            .header(header::HOST, "127.0.0.1")
+            .header(header::ORIGIN, "http://127.0.0.1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-trim-userid", "1000")
+            .header("x-trim-username", "admin")
+            .header("x-trim-isadmin", "true")
+            .body(axum::body::Body::from(
+                json!({
+                    "enabled": true, "port": 5494, "auth_enabled": false
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!app.state.lock().await.saved.web_access.enabled);
+        let view = app.web_access.view().await;
+        assert_eq!(view["enabled"], false);
+        assert!(view["listening_port"].is_null());
+        assert!(view["error"].is_null());
         app.shutdown().await;
     }
 
@@ -1531,6 +2586,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let settings = web_access::Settings {
+            enabled: true,
             port,
             ..web_access::Settings::default()
         };
@@ -1556,7 +2612,7 @@ mod tests {
             .header("x-trim-username", "admin")
             .header("x-trim-isadmin", "true")
             .body(axum::body::Body::from(
-                json!({"port":blocked_port,"auth_enabled":false}).to_string(),
+                json!({"enabled":true,"port":blocked_port,"auth_enabled":false}).to_string(),
             ))
             .unwrap();
         let response = router(app.clone()).oneshot(request).await.unwrap();
@@ -1575,6 +2631,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
         app.web_access.stop().await;
         let settings = web_access::Settings {
+            enabled: true,
             port: blocked_port,
             ..web_access::Settings::default()
         };
@@ -1767,6 +2824,40 @@ mod tests {
             }
             assert!(same_origin(&headers, &config()).is_err(), "{label}");
         }
+    }
+
+    #[test]
+    fn gateway_origin_rejects_cross_site_origin_and_referer_without_fetch_metadata() {
+        let mut headers = browser_headers();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://attacker.example.test"),
+        );
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://attacker.example.test/form"),
+        );
+        headers.remove("sec-fetch-site");
+        assert!(same_origin(&headers, &config()).is_err());
+    }
+
+    #[test]
+    fn gateway_origin_rejects_other_port_on_same_host_without_fetch_metadata() {
+        let mut headers = browser_headers();
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_static("nas.example.test:5666"),
+        );
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://nas.example.test:8080"),
+        );
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_static("http://nas.example.test:8080/form"),
+        );
+        headers.remove("sec-fetch-site");
+        assert!(same_origin(&headers, &config()).is_err());
     }
 
     #[test]

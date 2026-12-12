@@ -1,0 +1,26 @@
+# Local development tools and private submission files
+/.agents/
+/.local-dev/
+/AGENTS.md
+/KimiCode-for-fnOS-上架材料.md
+/docs/store/
+
+# Packages, signing material and local settings
+*.fpk
+*.fpk.*
+*.key
+*.pem
+*.crt
+*.csr
+*.p12
+*.pfx
+.env
+.env.*
+!.env.example
+
+# Generated files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db

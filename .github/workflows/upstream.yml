@@ -29,7 +29,7 @@ jobs:
             --project "Kimi Code" \
             --feed https://code.kimi.com/kimi-code/latest.json \
             --field version \
-            --current-file scripts/kimi-2.9.0.lock \
+            --current-file scripts/kimi-2.10.0.lock \
             --current-key KIMI_VERSION \
             --output upstream.json \
             --github-output "$GITHUB_OUTPUT"
@@ -57,7 +57,7 @@ jobs:
           gh issue create --title "$title" --body-file - <<EOF
           官方 stable 已从当前适配基线 ${CURRENT} 前进到 ${LATEST}。
 
-          这只是版本监测，不代表新版已经兼容。请按 AGENTS.md 更新制品校验、源码提交、Web 补丁和设备登录基线；CI 只生成未签名候选 FPK，通过真实 fnOS 安装与升级验收后才能发布。
+          这只是版本监测，不代表新版已经兼容。请按 docs/development.md 更新制品校验、源码提交、Web 补丁和设备登录基线。GitHub 只发布源码，CI 仅验证构建；正式安装包经 fnOS 实机安装与升级验收后通过飞牛应用中心分发。
 
           监测记录：${RUN_URL}
           EOF

@@ -2,8 +2,10 @@
 import base64
 import ctypes
 import ctypes.util
+import errno
 import hashlib
 import json
+import importlib.util
 import os
 from pathlib import Path
 import re
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
@@ -29,7 +32,7 @@ HEX = re.compile(r'[a-f0-9]{64}')
 ARTIFACT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,128}')
 WEB = re.compile(r'web/(?:index\.html|boot\.js|favicon\.ico|assets/[a-zA-Z0-9_.-]+\.(?:css|js|png|ttf|woff2?))')
 WORKTREE_MARKER = 'FNOS_WORKTREE_ADAPTATION'
-WORKTREE_REPLACEMENTS = [
+WORKTREE_BINDINGS = [
     ('''\t\tif (value.worktree !== void 0 && value.environment_id !== void 0) ctx.addIssue({
 \t\t\tcode: "custom",
 \t\t\tmessage: "worktree cannot be combined with environment_id",
@@ -70,6 +73,9 @@ WORKTREE_REPLACEMENTS = [
 \t\t\t\t\t\tenvironmentCwd: nextEnvironmentCwd'''),
     ('ensureMainAgent: body.environment_id !== void 0 && body.environment_id !== "local",',
      'ensureMainAgent: planned === void 0 && body.environment_id !== void 0 && body.environment_id !== "local",'),
+]
+
+WORKTREE_PENDING_29 = [
     ('''\t\thasPendingRequests() {
 \t\t\tif (this.disposing) return false;
 \t\t\treturn this.pendingSubmissions.length > 0 || this.pendingNotifications.length > 0 || this.pendingReminders.length > 0 || (this.loop?.state.inbox.normal.length ?? 0) > 0 || (this.loop?.state.inbox.notify.length ?? 0) > 0 || (this.loop?.state.inbox.remind.length ?? 0) > 0 || (this.loop?.state.completionPending ?? false) || (this.loop?.state.resetting ?? false) || this.loop !== void 0 && this.loop.state.status !== "idle";
@@ -101,6 +107,38 @@ WORKTREE_REPLACEMENTS = [
 \t\t\t\tthis.assertSessionIdleForMove(sessionId, oldHandle);'''),
     ('''\t\t\t\tawait this.trackWorktreeRelocation(oldWorkDir, nextWorkDir, relocated).catch(() => void 0);''', '''\t\t\t\tfor (const pending of pendingReminderAgents) relocated.accessor.get(IAgentLifecycleService).handleOf(pending.agentId)?.accessor.get(IAgentLoopService).remind(...pending.messages);
 \t\t\t\tawait this.trackWorktreeRelocation(oldWorkDir, nextWorkDir, relocated).catch(() => void 0);'''),
+]
+
+# 2.10 drains mailbox reminders into history on close. Replaying them as in
+# 2.9 would duplicate entries. Only exclude reminders from the move check.
+MAILBOX_PENDING = '''\t\thasPendingWork(state) {
+\t\t\tif (!this.open()) return false;
+\t\t\tif (state.status !== "idle" || state.pendingContinue !== void 0) return true;
+\t\t\tif (this.durable.unfinished !== void 0 || this.hasPendingCompletions || this.completionHandoff) return true;
+\t\t\tif (this.mailbox.hasTrigger) return true;
+\t\t\treturn !this.held && this.mailbox.hasReminders;
+\t\t}'''
+MAILBOX_REQUESTS = '''\t\thasPendingRequests() {
+\t\t\tif (this.disposing) return false;
+\t\t\treturn this.loop.state.hasPendingWork;
+\t\t}'''
+MAILBOX_CLOSE = '''\t\t\t\t\tthis.loop.flushReminders();
+\t\t\t\t\tawait this.loop.close();
+\t\t\t\t\tawait this.turns.drain();
+\t\t\t\t\tawait this.journal.settled();'''
+WORKTREE_PENDING_210 = [
+    (MAILBOX_PENDING, MAILBOX_PENDING.replace('hasPendingWork(state)', 'hasPendingWork(state, includeReminders = true)')
+                                     .replace('return !this.held', 'return includeReminders && !this.held')),
+    (MAILBOX_REQUESTS, MAILBOX_REQUESTS + '''
+\t\thasBlockingRequestsForMove() {
+\t\t\tconst loop = this.loop;
+\t\t\treturn this.disposing || !loop.open() || loop.state.resetting || loop.hasPendingWork(loop.actor.state, false);
+\t\t}'''),
+    ('snapshot.queue.length > 0 || snapshot.hasPendingRequests) throw new Error2(ErrorCodes$1.TURN_AGENT_BUSY,',
+     'snapshot.queue.length > 0 || agentHandle.accessor.get(IAgentLoopService).hasBlockingRequestsForMove()) throw new Error2(ErrorCodes$1.TURN_AGENT_BUSY,'),
+]
+
+WORKTREE_RELOCATION = [
     ('failedEnvironmentCwd: opts.environmentCwd', 'failedEnvironmentCwd: nextEnvironmentCwd'),
     ('await mainHandle.accessor.get(IAgentEnvironmentBindingService).rebindLocalWorkDir({',
      'await mainHandle.accessor.get(IAgentEnvironmentBindingService).rebindWorkDir(input.oldMeta.environmentId ?? LOCAL_ENVIRONMENT_ID, {'),
@@ -156,14 +194,81 @@ WORKTREE_REPLACEMENTS = [
 ]
 
 
-def apply_worktree_patch(source):
+WORKTREE_REPLACEMENTS = WORKTREE_BINDINGS + WORKTREE_PENDING_29 + WORKTREE_RELOCATION
+WORKTREE_MAILBOX_REPLACEMENTS = WORKTREE_BINDINGS + WORKTREE_PENDING_210 + WORKTREE_RELOCATION
+
+
+def apply_worktree_patch(source, *, mailbox=False):
     if WORKTREE_MARKER in source:
         return source
-    for old, new in WORKTREE_REPLACEMENTS:
+    if mailbox:
+        for anchor in (MAILBOX_CLOSE, 'hasPendingWork: this.hasPendingWork(this.actor.state),'):
+            if source.count(anchor) != 1:
+                raise ValueError('worktree adaptation anchor is missing or ambiguous')
+    replacements = WORKTREE_MAILBOX_REPLACEMENTS if mailbox else WORKTREE_REPLACEMENTS
+    for old, new in replacements:
         if source.count(old) != 1:
             raise ValueError('worktree adaptation anchor is missing or ambiguous')
         source = source.replace(old, new, 1)
     return source
+
+
+def adapt_npm_source(source, version):
+    # Pre-2.9 engines use the existing fnos environment binding, but do not
+    # support the 2.9 Worktree relocation patch. Keep their official source
+    # intact and omit the capability marker so policy continues to deny Worktree.
+    numeric = tuple(int(part) for part in version.split('.'))
+    if numeric < (2, 9, 0):
+        if source.count('environmentId: body.environment_id') != 1:
+            raise ValueError('legacy environment adaptation anchor is missing or ambiguous')
+        return source, None
+    if WORKTREE_MARKER in source:
+        raise ValueError('worktree adaptation anchor is missing or ambiguous')
+    return apply_worktree_patch(source, mailbox=numeric >= (2, 10, 0)), 'fnos-worktree-v1'
+
+
+CURRENT_STAGE = 'prepare'
+
+
+def set_phase(name):
+    global CURRENT_STAGE
+    CURRENT_STAGE = name
+
+
+def failure_payload(error):
+    # Never serialize exception text: URLs, headers, paths and external
+    # subprocess output can contain sensitive data.
+    if isinstance(error, NodeRuntimeError):
+        code = error.reason
+    elif isinstance(error, PermissionError):
+        code = 'permission_denied'
+    elif isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        code = 'disk_full'
+    elif isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        code = 'operation_timeout'
+    elif isinstance(error, urllib.error.URLError):
+        code = 'network_error'
+    elif isinstance(error, ValueError):
+        message = str(error)
+        if 'anchor is missing or ambiguous' in message:
+            code = 'adaptation_unsupported'
+        elif message == 'Kimi 2.9 needs Node.js 24.16 or newer':
+            code = 'node_required'
+        elif any(word in message for word in ['digest mismatch', 'checksum mismatch', 'integrity mismatch']):
+            code = 'integrity_mismatch'
+        elif message.startswith('baseline web') or message.startswith('incomplete baseline web'):
+            code = 'baseline_unavailable'
+        elif message == 'npm package requires external dependencies':
+            code = 'npm_dependencies_required'
+        elif message == 'release already installed with another identity':
+            code = 'installed_conflict'
+        else:
+            code = 'invalid_artifact'
+    elif isinstance(error, subprocess.SubprocessError):
+        code = 'version_check_failed' if CURRENT_STAGE == 'version' else 'subprocess_failed'
+    else:
+        code = 'installer_failed'
+    return {'error': {'code': code, 'stage': CURRENT_STAGE}}
 
 
 def validate_download_url(url, hosts):
@@ -280,7 +385,12 @@ def catalog(temp, runtime=None):
     entry = official_entry(temp)
     if runtime:
         entry = dict(entry, id=entry['id'] + '-' + runtime, runtime=runtime)
-    return [entry]
+    try:
+        history = official_history(temp, runtime, entry['version'])
+    except Exception:
+        # 老版本目录取不到时退回最新稳定版，稍后可重新获取目录。
+        history = []
+    return [entry] + history
 
 
 def official_entry(temp):
@@ -300,6 +410,38 @@ def official_entry(temp):
     }
 
 
+def official_history(temp, runtime, current):
+    # 老版本目录来自 npm 官方 packument，不用手动填；安装时仍按各版本官方摘要校验。
+    path = temp / 'packument.json'
+    download('https://registry.npmjs.org/@moonshot-ai/kimi-code', path, 16 * 1024 * 1024, NPM_HOSTS)
+    meta = json.loads(path.read_text())
+    versions = meta.get('versions') if isinstance(meta, dict) else None
+    if not isinstance(versions, dict) or not versions:
+        raise ValueError('official package history is unavailable')
+    tags = meta.get('dist-tags') if isinstance(meta.get('dist-tags'), dict) else {}
+    latest = tags.get('latest')
+    # 只取正式版本：预发布（如 2.8.0-canary）不解析、不出现在目录里。
+    stable = [version for version in versions if STABLE.fullmatch(version)]
+    ordered = sorted(stable, key=lambda v: tuple(int(part) for part in v.split('.')), reverse=True)
+    if latest in stable:
+        # dist-tags.latest 移到最前，但不重复插入。
+        ordered = [latest] + [version for version in ordered if version != latest]
+    items = []
+    for version in ordered:
+        if version == current:
+            continue
+        # Older npm releases require an external dependency tree; this installer
+        # intentionally accepts self-contained verified artifacts only.
+        if runtime == 'node' and tuple(map(int, version.split('.'))) < (2, 8, 0):
+            continue
+        item = {'id': version + '-o1', 'version': version, 'device_login': False, 'source': 'official'}
+        if runtime:
+            item = dict(item, id=item['id'] + '-' + runtime, runtime=runtime)
+        items.append(item)
+    # 老版本最多列出 5 个，避免把版本目录撑成好几页。
+    return items[:5]
+
+
 def sha256_file(path):
     digest = hashlib.sha256()
     with path.open('rb') as file:
@@ -308,26 +450,56 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def node_program():
+def node_environment():
     candidates = []
     if shutil.which('node'):
         candidates.append(Path(shutil.which('node')))
-    candidates.extend(Path('/').glob('vol*/@appcenter/nodejs_v24/bin/node'))
+    candidates.extend([Path('/usr/local/bin/node'), Path('/usr/bin/node'),
+                       Path('/var/apps/nodejs_v24/target/bin/node')])
+    candidates.extend(sorted(Path('/').glob('vol*/@appcenter/nodejs_v24/bin/node')))
+    seen = set()
+    reason = 'node_missing'
     for candidate in candidates:
         try:
             program = candidate.resolve(strict=True)
-            if not program.is_file():
+            if program in seen or not program.is_file():
                 continue
-            version = subprocess.check_output([program, '--version'], timeout=10).decode().strip()
-            numeric = tuple(int(part) for part in version.removeprefix('v').split('.'))
-            if numeric >= (24, 16, 0):
-                return program
-        except (OSError, ValueError, subprocess.SubprocessError):
+            seen.add(program)
+            if not os.access(program, os.X_OK):
+                reason = 'node_permission'
+                continue
+            version = subprocess.check_output([program, '--version'], timeout=10, stderr=subprocess.PIPE).decode().strip()
+            match = re.fullmatch(r'v([0-9]+)\.([0-9]+)\.([0-9]+)', version)
+            if not match:
+                reason = 'node_probe_failed'
+                continue
+            if tuple(map(int, match.groups())) >= (24, 16, 0):
+                return {'available': True, 'path': str(program), 'version': version, 'reason': None}
+            reason = 'node_version'
+        except FileNotFoundError:
             continue
-    raise ValueError('Kimi 2.9 needs Node.js 24.16 or newer')
+        except PermissionError:
+            reason = 'node_permission'
+        except (OSError, ValueError, subprocess.SubprocessError):
+            reason = 'node_probe_failed'
+    return {'available': False, 'path': None, 'version': None, 'reason': reason}
+
+
+class NodeRuntimeError(ValueError):
+    def __init__(self, reason):
+        super().__init__('Kimi 2.9 needs Node.js 24.16 or newer')
+        self.reason = reason
+
+
+def node_program():
+    environment = node_environment()
+    if environment['available']:
+        return Path(environment['path'])
+    raise NodeRuntimeError(environment['reason'])
 
 
 def run_version(binary, temp):
+    set_phase('version')
     with tempfile.TemporaryDirectory(dir=temp) as home:
         return subprocess.check_output([binary, '--version'], env={'PATH':'/usr/bin:/bin','HOME':home,'KIMI_CODE_HOME':home,'KIMI_CODE_NO_AUTO_UPDATE':'1'}, timeout=10).decode().strip()
 
@@ -347,6 +519,7 @@ def baseline_root():
 
 
 def copy_baseline_web(stage):
+    set_phase('baseline')
     source = baseline_root()
     names = set()
     total = 0
@@ -379,6 +552,7 @@ def copy_baseline_web(stage):
 
 
 def publish(stage, root, meta):
+    set_phase('publish')
     target = root / meta['id']
     if target.exists():
         installed = json.loads((target / 'engine.json').read_text())
@@ -423,7 +597,9 @@ def extract_package(archive, stage):
 
 def install_native(engine_id, root, temp):
     version = OFFICIAL_ID.fullmatch(engine_id).group(1)
+    set_phase('baseline')
     baseline_root()
+    set_phase('manifest')
     manifest_path = temp / 'manifest'
     download(OFFICIAL + 'binaries/' + version + '/manifest.json', manifest_path, MAX_MANIFEST, OFFICIAL_HOSTS)
     manifest = json.loads(manifest_path.read_text())
@@ -450,14 +626,18 @@ def install_native(engine_id, root, temp):
     ):
         raise ValueError('invalid official artifact identity')
     payload = temp / 'binary.zst'
+    set_phase('payload')
     download(OFFICIAL + 'binaries/' + version + '/' + compressed_file, payload, MAX_DOWNLOAD, OFFICIAL_HOSTS)
+    set_phase('integrity')
     if sha256_file(payload) != compressed_digest:
         raise ValueError('compressed official artifact digest mismatch')
+    set_phase('extract')
     stage = temp / 'engine'
     stage.mkdir(mode=0o700)
     binary = stage / 'kimi'
     expand_zstd(payload, binary, MAX_BINARY)
     binary.chmod(0o500)
+    set_phase('binary_integrity')
     if sha256_file(binary) != checksum:
         raise ValueError('official binary checksum mismatch')
     if run_version(binary, temp) != version:
@@ -488,7 +668,11 @@ def install_official(engine_id, root, temp, source=None):
         raise ValueError('download source does not match runtime')
     if runtime == 'native':
         return install_native(engine_id, root, temp)
+    if runtime == 'node' and tuple(map(int, version.split('.'))) < (2, 8, 0):
+        raise ValueError('npm package requires external dependencies')
+    set_phase('baseline')
     baseline_root()
+    set_phase('node')
     try:
         node = node_program()
     except ValueError:
@@ -498,6 +682,7 @@ def install_official(engine_id, root, temp, source=None):
     source = source or 'npmjs'
     hosts = NPM_HOSTS
     metadata_path = temp / 'package.json'
+    set_phase('metadata')
     download(f'https://registry.npmjs.org/@moonshot-ai/kimi-code/{version}', metadata_path, 16 * 1024 * 1024, hosts)
     metadata = json.loads(metadata_path.read_text())
     dist = metadata.get('dist') if isinstance(metadata, dict) else None
@@ -517,15 +702,20 @@ def install_official(engine_id, root, temp, source=None):
         tarball = f'https://registry.npmmirror.com/@moonshot-ai/kimi-code/-/kimi-code-{version}.tgz'
         hosts = MIRROR_HOSTS
     payload = temp / 'kimi-code.tgz'
+    set_phase('payload')
     download(tarball, payload, MAX_DOWNLOAD, hosts)
+    set_phase('integrity')
     if hashlib.sha512(payload.read_bytes()).digest() != expected:
         raise ValueError('official npm package integrity mismatch')
+    set_phase('extract')
     stage = temp / 'engine'
     stage.mkdir(mode=0o700)
     with tarfile.open(payload, 'r:gz') as archive:
         extract_package(archive, stage)
     main = stage / 'package' / 'dist' / 'main.mjs'
-    main.write_text(apply_worktree_patch(main.read_text()))
+    set_phase('adaptation')
+    adapted, adaptation = adapt_npm_source(main.read_text(), version)
+    main.write_text(adapted)
     binary = stage / 'kimi'
     binary.write_text(f'''#!/bin/sh
 exec "{node}" "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/package/dist/main.mjs" "$@"
@@ -536,7 +726,7 @@ exec "{node}" "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/package/dist/main.mj
     copy_baseline_web(stage)
     meta = {
         'abi': 1,
-        'adaptation': 'fnos-worktree-v1',
+        **({'adaptation': adaptation} if adaptation else {}),
         'binary_sha256': sha256_file(main),
         'device_login': False,
         'id': engine_id,
@@ -557,7 +747,13 @@ def main():
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir=root) as temporary:
         temp = Path(temporary)
-        if operation == 'catalog' and len(args) <= 1:
+        if operation == 'environment' and not args:
+            spec = importlib.util.spec_from_file_location('runtime_environment', Path(__file__).with_name('runtime-environment.py'))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            result = module.report(os.environ.get('KIMICODE_SANDBOX'), root)
+            result['node_installer'] = node_environment()
+        elif operation == 'catalog' and len(args) <= 1:
             result = catalog(temp, args[0] if args else None)
         elif operation == 'download' and 1 <= len(args) <= 2:
             result = install_official(args[0], root, temp, args[1] if len(args) == 2 else None)
@@ -569,5 +765,6 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except Exception:
-        sys.exit('engine operation failed')
+    except Exception as error:
+        print(json.dumps(failure_payload(error)), flush=True)
+        sys.exit(1)

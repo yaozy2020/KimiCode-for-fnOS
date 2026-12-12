@@ -7,7 +7,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
-use tokio::{process::Command, time::timeout};
+use tokio::{io::AsyncReadExt, process::Command, time::sleep};
+use tokio_util::sync::CancellationToken;
 
 use crate::{config::Config, storage::private_dir};
 
@@ -100,7 +101,7 @@ pub fn installed(base: &Config, bundled: Option<&Release>) -> io::Result<Vec<Rel
     Ok(items)
 }
 
-fn release(dir: &Path, id: &str) -> io::Result<Release> {
+pub(crate) fn release(dir: &Path, id: &str) -> io::Result<Release> {
     let item: Release = serde_json::from_slice(&fs::read(dir.join("engine.json"))?)?;
     let official = matches!(split_id(id), Some((_, Kind::Official)));
     if item.id != id
@@ -310,7 +311,116 @@ pub fn cleanup_temp_homes(data: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct InstallerFailure {
+    message: &'static str,
+    stage: &'static str,
+}
+
+impl std::fmt::Display for InstallerFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message)
+    }
+}
+impl std::error::Error for InstallerFailure {}
+
+fn installer_failure(bytes: &[u8]) -> io::Error {
+    let payload: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
+    let code = payload["error"]["code"].as_str().unwrap_or_default();
+    let stage = payload["error"]["stage"].as_str().unwrap_or_default();
+    let message = match code {
+        "network_error" if stage == "metadata" => {
+            "无法获取 npm 官方版本信息；镜像下载也需要连接官方仓库获取校验摘要 [metadata_network]"
+        }
+        "network_error" => "所选源连接失败，请检查 NAS 到下载源的网络连接 [network_error]",
+        "node_required" | "node_missing" => {
+            "未找到包账号可执行的 Node.js 24.16+，请安装飞牛 Node.js 套件 [node_missing]"
+        }
+        "node_version" => "探测到的 Node.js 版本低于 24.16，请升级飞牛 Node.js 套件 [node_version]",
+        "node_permission" => {
+            "已找到 Node.js，但包账号无权执行，请检查套件访问权限 [node_permission]"
+        }
+        "node_probe_failed" => {
+            "已找到 Node.js，但版本探测失败，请检查套件运行状态 [node_probe_failed]"
+        }
+        "npm_dependencies_required" => {
+            "该旧版 npm 包需要额外依赖，当前安装方式不支持，请选择 2.8+ 或原生二进制 [npm_dependencies_required]"
+        }
+        "adaptation_unsupported" => {
+            "该版本的工作区适配结构不受支持，请选择其他版本 [adaptation_unsupported]"
+        }
+        "integrity_mismatch" => {
+            "官方摘要校验不通过，下载文件未安装，请稍后重试或切换下载源 [integrity_mismatch]"
+        }
+        "disk_full" => "安装空间不足，请释放应用所在存储空间后重试 [disk_full]",
+        "permission_denied" => {
+            "包账号无法读写安装所需文件，请检查应用目录与运行时权限 [permission_denied]"
+        }
+        "baseline_unavailable" => {
+            "应用自带工作台文件不完整或不可读取，请重新安装应用 [baseline_unavailable]"
+        }
+        "installed_conflict" => {
+            "已安装的同版本与下载制品身份不同，原目录已保留，请先切换到其他版本再删除重装 [installed_conflict]"
+        }
+        "operation_timeout" => "下载或版本预检超时，请稍后重试 [operation_timeout]",
+        "version_check_failed" => {
+            "下载后的服务无法通过启动版本检查，请检查运行时兼容性 [version_check_failed]"
+        }
+        "invalid_artifact" => "官方制品格式或版本不符合要求，未进行安装 [invalid_artifact]",
+        _ => "安装器执行失败；当前版本保持不变 [installer_failed]",
+    };
+    let stage = match stage {
+        "prepare" => "安装准备",
+        "baseline" => "工作台资源",
+        "node" => "Node.js 检查",
+        "metadata" => "npm 元数据",
+        "manifest" => "原生版本清单",
+        "payload" => "下载制品",
+        "integrity" => "下载校验",
+        "extract" => "解压制品",
+        "binary_integrity" => "程序校验",
+        "adaptation" => "工作区适配",
+        "version" => "版本核验",
+        "publish" => "保存版本",
+        _ => "安装器",
+    };
+    io::Error::other(InstallerFailure { message, stage })
+}
+
+fn helper_failure(error: &io::Error) -> Option<&InstallerFailure> {
+    error.get_ref()?.downcast_ref::<InstallerFailure>()
+}
+
+pub fn download_stage(error: &io::Error) -> &'static str {
+    helper_failure(error).map_or("安装器", |failure| failure.stage)
+}
+
+pub fn helper_error_message(error: &io::Error) -> &'static str {
+    if let Some(failure) = helper_failure(error) {
+        return failure.message;
+    }
+    match error.kind() {
+        io::ErrorKind::Interrupted => "下载已取消；当前版本保持不变 [cancelled]",
+        io::ErrorKind::TimedOut => {
+            "安装任务超时，安装器已停止；当前版本保持不变 [installer_timeout]"
+        }
+        io::ErrorKind::WouldBlock => {
+            "安装器尚未完全停止，临时目录已保留，请稍后重试 [installer_stopping]"
+        }
+        _ => "安装器无法正常执行；当前版本保持不变 [installer_failed]",
+    }
+}
+
 pub async fn helper(base: &Config, action: &str, args: &[&str]) -> io::Result<serde_json::Value> {
+    helper_cancellable(base, action, args, &CancellationToken::new()).await
+}
+
+pub async fn helper_cancellable(
+    base: &Config,
+    action: &str,
+    args: &[&str],
+    cancel: &CancellationToken,
+) -> io::Result<serde_json::Value> {
     let tool = std::env::var_os("KIMICODE_ENGINE_HELPER")
         .ok_or_else(|| io::Error::other("missing engine installer"))?;
     let mut cmd = Command::new("/usr/bin/python3");
@@ -323,20 +433,65 @@ pub async fn helper(base: &Config, action: &str, args: &[&str]) -> io::Result<se
     // package. The path always comes from this process's own configuration,
     // never from the caller's environment.
     let baseline = base.package_root.as_ref().map(|root| root.join("kimi-web"));
-    let output = timeout(
-        Duration::from_secs(240),
-        cmd.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .envs(baseline.map(|path| ("KIMICODE_BASELINE_WEB", path)))
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await??;
-    if !output.status.success() {
-        return Err(io::Error::other("engine installer failed"));
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .envs(baseline.map(|path| ("KIMICODE_BASELINE_WEB", path)))
+        .envs(base.sandbox.as_ref().map(|path| ("KIMICODE_SANDBOX", path)));
+    run_helper(&mut cmd, cancel, Duration::from_secs(240)).await
+}
+
+async fn run_helper(
+    cmd: &mut Command,
+    cancel: &CancellationToken,
+    deadline: Duration,
+) -> io::Result<serde_json::Value> {
+    if cancel.is_cancelled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "download cancelled",
+        ));
     }
-    Ok(serde_json::from_slice(&output.stdout)?)
+    cmd.process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut group = crate::process::Group::spawn(cmd)?;
+    let stdout = group
+        .child()
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing installer output"))?;
+    let output = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        stdout.take(4 * 1024 * 1024).read_to_end(&mut bytes).await?;
+        Ok::<_, io::Error>(bytes)
+    });
+    let timer = sleep(deadline);
+    tokio::pin!(timer);
+    let result = loop {
+        group.track_tree();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break Err(io::Error::new(io::ErrorKind::Interrupted, "download cancelled")),
+            _ = &mut timer => break Err(io::Error::new(io::ErrorKind::TimedOut, "engine installer timed out")),
+            result = group.child().wait() => break result,
+            _ = sleep(Duration::from_millis(20)) => {},
+        }
+    };
+    // This also runs on timeout and success: a helper may leave descendants.
+    if !group.stop().await {
+        output.abort();
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "installer processes have not exited",
+        ));
+    }
+    let bytes = output.await.map_err(io::Error::other)??;
+    if !result?.success() {
+        return Err(installer_failure(&bytes));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[cfg(test)]
@@ -378,6 +533,89 @@ mod tests {
 
     fn stage_home(config: &Config, id: &str) -> PathBuf {
         private_dir(&staged(config, id)).unwrap()
+    }
+
+    #[test]
+    fn installer_failures_are_specific_and_never_echo_external_details() {
+        for code in [
+            "node_missing",
+            "adaptation_unsupported",
+            "integrity_mismatch",
+            "disk_full",
+            "permission_denied",
+        ] {
+            let bytes = serde_json::to_vec(
+                &serde_json::json!({"error": {"code":code, "message":"secret-audit-sentinel"}}),
+            )
+            .unwrap();
+            let error = installer_failure(&bytes);
+            let message = helper_error_message(&error);
+            assert!(message.contains(code));
+            assert!(!message.contains("secret-audit-sentinel"));
+        }
+        let error = installer_failure(br#"{"error":{"code":"network_error","stage":"metadata","url":"secret-audit-sentinel"}}"#);
+        assert!(helper_error_message(&error).contains("metadata_network"));
+        let error = installer_failure(b"external secret-audit-sentinel");
+        assert!(helper_error_message(&error).contains("installer_failed"));
+        assert!(!helper_error_message(&error).contains("secret-audit-sentinel"));
+        assert!(
+            helper_error_message(&io::Error::new(io::ErrorKind::Interrupted, "ignored"))
+                .contains("cancelled")
+        );
+        let legacy: Release = serde_json::from_value(serde_json::json!({"id":"2.8.1-o1-node", "version":"2.8.1", "device_login":false, "source":"official", "runtime":"node"})).unwrap();
+        assert!(!legacy.worktrees_supported());
+    }
+
+    #[tokio::test]
+    async fn helper_reaps_descendants_on_cancel_timeout_and_parent_exit() -> io::Result<()> {
+        for mode in ["cancel", "timeout", "exit"] {
+            let root = tempfile::TempDir::new()?;
+            let ready = root.path().join("ready");
+            let script = r#"
+import pathlib, signal, subprocess, sys, time
+child = subprocess.Popen([sys.executable, '-I', '-B', '-c',
+    'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])
+pathlib.Path(sys.argv[1]).write_text(str(child.pid))
+if sys.argv[2] == 'exit':
+    print('{}', flush=True)
+else:
+    child.wait()
+"#;
+            let mut cmd = Command::new("/usr/bin/python3");
+            cmd.args(["-I", "-B", "-c", script]).arg(&ready).arg(mode);
+            let cancel = CancellationToken::new();
+            let stopper = cancel.clone();
+            let ready_path = ready.clone();
+            let trigger = tokio::spawn(async move {
+                for _ in 0..500 {
+                    if ready_path.exists() {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+                assert!(ready_path.exists(), "helper failed to start");
+                if mode == "cancel" {
+                    stopper.cancel();
+                }
+            });
+            let result = run_helper(&mut cmd, &cancel, Duration::from_secs(1)).await;
+            trigger.await.unwrap();
+            if mode == "exit" {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                assert!(result.is_err(), "{mode} unexpectedly succeeded");
+            }
+            let pid: u32 = fs::read_to_string(&ready)?.parse().unwrap();
+            let live = fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(") ")
+                        .map(|(_, fields)| !fields.starts_with(['Z', 'X']))
+                })
+                .unwrap_or(false);
+            assert!(!live, "{mode} returned with child still alive");
+        }
+        Ok(())
     }
 
     #[tokio::test]

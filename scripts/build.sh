@@ -3,7 +3,9 @@ set -euo pipefail
 
 script_dir=$(cd -P -- "${BASH_SOURCE[0]%/*}" && pwd)
 project=$(dirname -- "$script_dir")
-export PATH="/vol2/@appcenter/nodejs_v24/bin:$PATH"
+if [[ -d /vol2/@appcenter/nodejs_v24/bin ]]; then
+    export PATH="/vol2/@appcenter/nodejs_v24/bin:$PATH"
+fi
 
 fail() {
     printf '构建失败：%s\n' "$1" >&2
@@ -70,9 +72,9 @@ while IFS='=' read -r name value; do
     case $name in
         KIMI_SOURCE_COMMIT) kimi_commit=$value ;;
     esac
-done < "$script_dir/kimi-2.9.0.lock"
+done < "$script_dir/kimi-2.10.0.lock"
 [[ $kimi_commit =~ ^[0-9a-f]{40}$ ]] || fail '锁定文件缺少合法的 KIMI_SOURCE_COMMIT。'
-kimi_source=${KIMI_SOURCE_DIR:-$script_dir/out/kimi-code-src-2.9.0}
+kimi_source=${KIMI_SOURCE_DIR:-$script_dir/out/kimi-code-src-2.10.0}
 if [[ ! -d $kimi_source/.git ]]; then
     mkdir -p -- "${kimi_source%/*}"
     git clone --filter=blob:none --no-checkout https://github.com/MoonshotAI/kimi-code.git "$kimi_source" || fail '无法取得 Kimi 上游源码。'
@@ -116,7 +118,7 @@ fi
     corepack pnpm@10.33.0 install --frozen-lockfile --ignore-scripts
     shopt -s nullglob
     executables=(node_modules/.pnpm/@esbuild+linux-x64@*/node_modules/@esbuild/linux-x64/bin/esbuild \
-        node_modules/.pnpm/@oxlint-tsgolint+linux-x64@*/node_modules/@oxlint-tsgolint/linux-x64/tsgolint)
+        node_modules/.pnpm/@tsrs+linux-x64-gnu@*/node_modules/@tsrs/linux-x64-gnu/tsrs)
     [[ ${#executables[@]} -ge 2 ]] || fail '上游 Linux 构建工具不完整。'
     chmod u+x -- "${executables[@]}"
     corepack pnpm@10.33.0 exec vitest run --config apps/desktop/vite.web.config.ts --reporter=agent \
@@ -126,8 +128,10 @@ fi
         corepack pnpm@10.33.0 exec vitest run --config vitest.config.ts --reporter=agent \
             test/sessionRoute.test.ts
     )
-    corepack pnpm@10.33.0 exec vitest run --config packages/vite-preset/vitest.config.ts --reporter=agent \
-        packages/vite-preset/test/preset.test.ts
+    (
+        cd packages/vite-preset
+        corepack pnpm@10.33.0 exec vitest run --config vitest.config.ts --reporter=agent test/preset.test.ts
+    )
     corepack pnpm@10.33.0 --filter kimi-code-app run typecheck
     corepack pnpm@10.33.0 lint
     KIMI_CODE_BASE_PATH=/app/kimicode/web/ corepack pnpm@10.33.0 --filter kimi-code-app run build:web
@@ -160,7 +164,7 @@ for name in main install_init install_callback upgrade_init upgrade_callback uni
     uninstall_callback config_init config_callback kimi-code-managed kimi-code-sandbox; do
     install -D -m 0755 -- "$project/cmd/$name" "$stage/cmd/$name"
 done
-install -m 0644 -- "$project/cmd/lifecycle" "$project/cmd/engine-store.py" "$stage/cmd/"
+install -m 0644 -- "$project/cmd/lifecycle" "$project/cmd/engine-store.py" "$project/cmd/runtime-environment.py" "$stage/cmd/"
 install -m 0755 -- "$rust_binary" "$stage/cmd/kimicode-supervisor"
 cp -a -- "$work/web/dist" "$stage/app/www"
 cp -a -- "$kimi_source/apps/desktop/web-dist" "$stage/app/kimi-web"

@@ -32,6 +32,7 @@ pub struct Group {
     child: Child,
     pid: i32,
     started: u64,
+    isolated: bool,
     members: HashMap<i32, u64>,
 }
 
@@ -55,13 +56,13 @@ impl Group {
         let pid = child
             .id()
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))? as i32;
-        let started = stat(pid)
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))?
-            .started;
+        let identity = stat(pid).ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))?;
+        let started = identity.started;
         Ok(Self {
             child,
             pid,
             started,
+            isolated: identity.group == pid,
             members: HashMap::from([(pid, started)]),
         })
     }
@@ -104,7 +105,7 @@ impl Group {
         }
     }
 
-    fn track_tree(&mut self) {
+    pub(crate) fn track_tree(&mut self) {
         let Ok(entries) = fs::read_dir("/proc") else {
             return;
         };
@@ -115,6 +116,15 @@ impl Group {
                 Some((pid, stat(pid)?))
             })
             .collect();
+        // An isolated installer can exit before its children. Its process group
+        // retains those reparented children; never follow a reused leader PID.
+        if self.isolated && stat(self.pid).is_none_or(|leader| leader.started == self.started) {
+            for (pid, process) in &processes {
+                if process.group == self.pid {
+                    self.members.entry(*pid).or_insert(process.started);
+                }
+            }
+        }
         let mut pending: Vec<i32> = self
             .members
             .iter()
@@ -175,6 +185,7 @@ impl Drop for Group {
 struct ProcessStat {
     state: char,
     parent: i32,
+    group: i32,
     started: u64,
 }
 
@@ -203,10 +214,12 @@ fn stat(pid: i32) -> Option<ProcessStat> {
     let fields = file.rsplit_once(") ")?.1.split_ascii_whitespace();
     let state = fields.clone().next()?.chars().next()?;
     let parent = fields.clone().nth(1)?.parse().ok()?;
+    let group = fields.clone().nth(2)?.parse().ok()?;
     let started = parse_starttime(&file)?;
     Some(ProcessStat {
         state,
         parent,
+        group,
         started,
     })
 }
@@ -591,6 +604,12 @@ fn configure_environment(config: &Config, projects: &[PathBuf]) -> io::Result<()
     directory.sync_all()
 }
 
+fn configure_search(command: &mut Command, version: &str) {
+    if matches!(version.rsplit_once('.'), Some(("2.7" | "2.8" | "2.9", _))) {
+        command.env("KIMI_CODE_GLOBAL_SEARCH", "1");
+    }
+}
+
 pub async fn spawn_web(
     config: &Config,
     cwd: &Path,
@@ -600,10 +619,10 @@ pub async fn spawn_web(
 ) -> Result<(Group, Upstream), (&'static str, Option<Box<Group>>)> {
     configure_environment(config, projects).map_err(|_| ("无法配置项目隔离环境", None))?;
     let mut command = config.command().map_err(|_| ("尚未启用 Kimi Code", None))?;
+    configure_search(&mut command, version);
     let mut group = Group::spawn(
         command
             .args(["web", "--host", "127.0.0.1", "--port", "0", "--json"])
-            .env("KIMI_CODE_GLOBAL_SEARCH", "1")
             .current_dir(cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::null()),
@@ -693,6 +712,34 @@ pub async fn read_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_search_is_only_enabled_for_supported_engines() {
+        for (version, expected) in [
+            ("2.7.3", true),
+            ("2.8.1", true),
+            ("2.9.0", true),
+            ("2.9.1", true),
+            ("2.10.0", false),
+            ("2.11.0", false),
+            ("3.0.0", false),
+            ("2.90.0", false),
+            ("unknown", false),
+        ] {
+            let mut command = Command::new("kimi");
+            command.env_clear();
+            configure_search(&mut command, version);
+            let search = command
+                .as_std()
+                .get_envs()
+                .find(|(name, _)| *name == "KIMI_CODE_GLOBAL_SEARCH");
+            assert_eq!(
+                search.map(|(_, v)| v.unwrap()),
+                expected.then_some(std::ffi::OsStr::new("1")),
+                "{version}"
+            );
+        }
+    }
 
     struct KillOnDrop(i32);
 

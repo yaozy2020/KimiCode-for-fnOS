@@ -1,14 +1,16 @@
 # Kimi Code for fnOS
 
-在飞牛 NAS（fnOS）上用浏览器使用 [Kimi Code](https://code.kimi.com/) 的应用包。管理页负责下载并启用官方引擎、授权项目目录、启停服务与查看日志；工作台沿用 Kimi 原生 Web，保留聊天、上传、编辑器与工具审批。
+在飞牛 NAS（fnOS）上用浏览器使用 [Kimi Code](https://code.kimi.com/) 的应用包。管理页负责下载并启用官方服务版本、授权项目目录、启停服务与查看日志；工作台沿用 Kimi 原生 Web，保留聊天、上传、编辑器与工具审批。
 
-- 包标识 `kimicode`，展示名 **Kimi Code**，面向 x86 fnOS 管理员；版本以 [`app/manifest`](./app/manifest) 为准。
+> **本项目的 GitHub 上游仓库只发布源码，不提供 FPK 安装包。** 请在飞牛应用中心搜索 **Kimi Code** 安装或更新。GitHub 上的源码版本可能早于应用中心上架，实际可安装版本以应用中心为准。
+
+- 包标识 `kimicode`，展示名 **Kimi Code**，面向 x86 fnOS 管理员；源码版本见 [`app/manifest`](./app/manifest)。
 - 轻量 FPK：随包只有管理页、supervisor、网关、沙箱与版本安装器，**不内置 Kimi Code 服务程序**。首次使用在「服务版本」在线下载官方稳定版并显式启用。
-- 当前交付批次支持开发者签名，不自动宣称正式稳定版；独立域名、多人共用与 ARM 不在首版范围。
+- 飞牛应用和 Kimi Code 服务分别更新。升级应用不会自动切换已启用的服务版本。
 
 ## 快速开始
 
-1. 安装 FPK：电脑或手机浏览器在飞牛应用中心「手动安装」选择完整包，或命令行 `appcenter-cli install-fpk /完整路径/kimicode-<版本>-x86.fpk`；然后打开桌面的「Kimi Code 管理」。
+1. 在飞牛应用中心安装「Kimi Code」，然后打开桌面的「Kimi Code 管理」。已有用户在应用中心直接更新，无需先卸载。
 2. 「服务版本」：选择安装方式（npm 包 / Node.js 推荐，或原生二进制）与下载源，点「检查官方更新」，下载后点「启用此版本」。下载不会自动启用。
 3. 「项目授权」：点「从飞牛选择目录」或手动填写 NAS 绝对路径，再点「核对并新增工作区」。新增授权不移动或复制项目文件。
 4. 「服务概览」：点「启动服务」，运行后点「进入工作台」。Kimi 账号可稍后登录，也可在「高级配置」接入自定义供应商。
@@ -17,8 +19,8 @@
 
 | 入口 | 作用 |
 |---|---|
-| 服务概览 | 服务状态、当前引擎版本、进入工作台、启停、Kimi Web 内网访问、应用信息与最近错误 |
-| 服务版本 | 安装方式与下载源、在线检查官方更新、下载与本地校验、启用或切换（切换前需先停止服务） |
+| 服务概览 | 服务状态、当前服务版本、进入工作台、启停、Kimi Web 内网访问、应用信息与最近错误 |
+| 服务版本 | 本机环境探测、安装方式与下载源、在线检查官方更新、下载与本地校验、启用或切换（切换前需先停止服务） |
 | 项目授权 | 新增与移除目录授权；移除授权不删除 NAS 上的目录或文件 |
 | 高级配置 | 自定义供应商、模型能力与思考档位；已保存的 API Key 不回传浏览器 |
 | 管理日志 | 脱敏后的近期运行事件与异常记录 |
@@ -36,40 +38,52 @@
 | `wizard/` | 飞牛应用中心的安装、升级、卸载向导文案 |
 | `patches/` | 原生 Kimi Web 的子路径与实例适配补丁，默认不改变上游行为 |
 | `scripts/`、`tools/` | 构建、审计、回归脚本与官方 fnpack 解析器 |
-| `.agents/skills/local-dev/` | 本地开发流程技能；任务过程记录写入 `.local-dev/`（不入库） |
+| `docs/` | 开发与验收说明 |
 
 ## 构建与验证
 
-需要 Linux x86_64、Rust musl target、musl C 编译器、Python 3、git、Node 与 corepack/pnpm；fnpack 由 `tools/resolve-fnpack.py` 按固定摘要解析。
+以下步骤供开发者在本地验证源码。需要 Linux x86_64、Rust musl target、musl C 编译器、Python 3、git、Node.js 24 与 corepack/pnpm；fnpack 由 `tools/resolve-fnpack.py` 按固定摘要解析。GitHub Actions 只验证构建结果，不上传安装包。
 
 ```bash
 bash scripts/validate.sh
 bash scripts/build.sh
-python3 -B scripts/test-fpk-lifecycle.py scripts/out/kimicode-<版本>-x86.fpk
-python3 -B scripts/test-engine-candidate.py scripts/out/kimicode-<版本>-x86.fpk
+fpk="scripts/out/kimicode-$(awk '$1 == "version" {print $3}' app/manifest)-x86.fpk"
+python3 -B scripts/test-fpk-lifecycle.py "$fpk"
+python3 -B scripts/test-release-boundaries.py "$fpk"
+python3 -B scripts/test-engine-candidate.py "$fpk"
 ```
+
+从 1.0.1 或 1.1.0 升级到 1.1.1 的签名包验收：`python3 -B scripts/test-fpk-upgrade.py <原签名包.fpk> <签名1.1.1.fpk>`。脚本校验旧包固定摘要及签名，使用隔离目录、模拟网关身份和真实 npm 2.9.1 或 2.10.0，检查快照失败恢复、升级及保留重装后能否打开同一会话。仅本地预演可加 `--candidate` 允许未签名目标包。不能替代应用中心实机验收。
 
 `validate` 覆盖源码审计、Python 与 namespace 回归、Rust fmt/check/test/clippy、安装引导状态回归和 Vue 构建。构建默认 `fnpack --nosign`；签名须显式设置 `FPK_SIGN=1 FPK_KEY=<仓库外私钥> FPK_CERT=<证书>`，私钥不入库、不随包分发。开发包使用独立 `FPK_OUT`、commit 与 SHA-256 区分，不覆盖已交付包。
 
 ## 安全与数据边界（摘要）
 
-- 管理页与管理 API 只接受飞牛统一网关的 Unix 连接，并逐请求验证管理员。独立内网反代默认端口 5494，只服务工作台子路径，不信任客户端的飞牛身份头。
-- 引擎固定监听 `127.0.0.1` 随机端口并始终启用内部令牌；已存凭据不回传浏览器、日志或导出。
+- 管理页与管理 API 只接受飞牛统一网关的 Unix 连接，并逐请求验证管理员。独立内网反代默认关闭，须在控制台显式开启；默认端口 5494，只服务工作台子路径，不信任客户端的飞牛身份头。
+- Kimi Code 服务固定监听 `127.0.0.1` 随机端口并始终启用内部令牌；已存凭据不回传浏览器、日志或导出。
 - 工具只能访问有效授权工作区，会话绑定所选工作区与 `fnos` 环境。沙箱保留 `pivot_root` 隔离，但不建立独立网络命名空间：工具进程可经 NAS 访问回环与内网服务。
 - 关闭内网鉴权后，能连接该入口的人都可使用已授权工作区；公网访问建议启用鉴权并通过 HTTPS 连接。
 - 项目文件与 `.git` 始终留在原目录；卸载默认保留应用数据，选择删除也不包含项目。
 
-完整约束见 [AGENTS.md](./AGENTS.md) 与设计方案中的[当前接口安全约束](./KimiCode-for-fnOS-设计方案.md#当前接口安全约束)。
+完整约束见设计方案中的[当前接口安全约束](./KimiCode-for-fnOS-设计方案.md#当前接口安全约束)。
 
 ## 文档导航
 
 - [设计方案](./KimiCode-for-fnOS-设计方案.md)：产品行为、应用组成、安装记录与验收。
-- [轻量安装与即时试用设计](./KimiCode-for-fnOS-轻量安装与即时试用设计.md)：引擎发现、校验、启用、迁移与恢复。
-- [AGENTS.md](./AGENTS.md)：常驻开发约束与验证要求。
+- [轻量安装与即时试用设计](./KimiCode-for-fnOS-轻量安装与即时试用设计.md)：服务版本发现、校验、启用、迁移与恢复。
+- [开发说明](./docs/development.md)：上游适配、构建和验收要求。
 - [CI](./.github/workflows/ci.yml)、[PR 模板](./.github/pull_request_template.md)。
 
-## 已知限制与待验
+## 版本说明与问题排查
 
+**1.1.1（已送审）：** 修复 2.10.0 启动时由应用注入 `KIMI_CODE_GLOBAL_SEARCH` 引起的配置告警，保留旧版搜索。直接升级应用并重新启动服务即可，不需要清除数据或重新下载。用户配置文件本身的告警仍正常显示。
+
+**1.1.0：兼容性修复、Kimi Code 2.10.0 适配与问题排查。** 随包工作台基于 [2.10.0 锁定源码](./scripts/kimi-2.10.0.lock)。升级应用不会自动替换已启用的服务版本。1.0.1 用户如在下载 2.10.0 npm 版时遇到 `adaptation_unsupported`，可暂用 2.9.1，不必卸载或清理数据。
+
+下载失败时，在「服务版本」查看目标版本、下载源、失败阶段和方括号中的错误码，也可以在「管理日志」查找同次操作。`npm 元数据` 阶段失败需检查 NAS 到 npm 官方仓库的连接，即使选了镜像也需要官方摘要；`工作区适配` 失败可先使用已兼容版本。检查 Node.js 或工具可用性时，展开「本机环境」并重新探测。
+
+- Kimi Code 2.10.0 已移除全局搜索接口，需使用该接口时请选 2.9.1。
 - 版本列表目前只标识「官方 / 已安装 / 使用中」，尚未按设计标注「待适配」或「需升级飞牛应用」。
-- npm 安装方式需要 Node.js 24.16+；原生二进制方式暂不支持 Worktree。
+- npm 安装方式复用本机 Node.js 24.16+，目录提供自包含的 2.8+；2.8.x 与原生二进制方式不支持 Worktree，2.9+ 需适配校验通过。
+- 「服务版本 → 本机环境」显示 Node/npm、Python/pip、Git、Shell 和已安装时的 Go/Rust/Java/PHP 在后台与沙箱的实际路径、版本和状态；识别的飞牛运行时套件只读复用，不自动安装环境。项目已有依赖保留在授权项目目录中。
 - 真机验收（真实飞牛网关、包账号授权与撤权、应用中心安装升级、真实模型聊天与工具审批）按交付批次单独记录；文档中的历史记录不代表当前版本已通过。
