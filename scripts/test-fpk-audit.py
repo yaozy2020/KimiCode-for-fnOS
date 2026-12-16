@@ -23,7 +23,41 @@ def load(name, path):
 
 
 audit = load('fpk_audit', ROOT / 'scripts/audit.py')
+layout = load('fpk_layout', ROOT / 'scripts/fpk_layout.py')
 normalize = load('normalize_fpk', ROOT / 'scripts/normalize-fpk.py')
+
+
+class FpkLayoutTests(unittest.TestCase):
+    def test_packaged_paths_and_modes_are_derived_from_one_layout(self):
+        self.assertTrue(layout.STAGE_FILES <= layout.SOURCE_FILES.keys() | layout.PARSER_FILES.keys() | {layout.SUPERVISOR,
+            'app/www/index.html', 'app/kimi-web/index.html', 'app/kimi-web/boot.js', 'app/kimi-web/favicon.ico'})
+        self.assertEqual(layout.OUTER_FILES | layout.APP_FILES, layout.STAGE_FILES | layout.APP_CONFIG_COPIES.keys() | {'app.tgz'})
+        self.assertTrue(layout.EXECUTABLES <= layout.STAGE_FILES)
+        self.assertTrue(all(layout.file_mode(name) == 0o755 for name in layout.EXECUTABLES))
+        self.assertTrue(all(layout.file_mode(name) == 0o644 for name in layout.STAGE_FILES - layout.EXECUTABLES))
+
+    def test_unregistered_fnos_inputs_fail_before_build(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            root = Path(directory)
+            for folder in ('wizard', 'cmd', 'app/config'):
+                (root / folder).mkdir(parents=True)
+            (root / 'wizard/config').write_text('[]')
+            with self.assertRaisesRegex(ValueError, 'wizard/config'):
+                layout.check_source_layout(root)
+
+    def test_registered_wizard_and_hook_paths_are_complete(self):
+        for name in ('install', 'upgrade', 'uninstall'):
+            self.assertIn(f'wizard/{name}', layout.INSTALL_FILES)
+        for name in layout.HOOKS:
+            self.assertIn(f'cmd/{name}', layout.INSTALL_FILES)
+        self.assertEqual(set(layout.WIZARDS), {'install', 'upgrade', 'uninstall'})
+
+
+class ParserTests(unittest.TestCase):
+    def test_rejects_modified_parser_or_license(self):
+        for name in ('cmd/acorn.cjs', 'cmd/acorn-LICENSE'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                audit.check_contents({name}, lambda _: io.BytesIO(b'altered'), {})
 
 
 class SignatureTests(unittest.TestCase):
@@ -72,6 +106,13 @@ class SignatureTests(unittest.TestCase):
     def verify(self, files):
         with self.archive(files) as archive, patch.dict(os.environ, {'FPK_CERT': str(self.cert)}):
             audit.verify_signature(archive, {member.name: member for member in archive.getmembers()})
+
+    def test_capability_certificate_from_archive_bytes(self):
+        files = self.signed_files()
+        info = audit.certificate_info(files['META-INF/developer.crt'])
+        self.assertEqual(info['sha256'], json.loads(files['META-INF/signature.json'])['certificate_sha256'])
+        self.assertIn('Local audit fixture', info['subject'])
+        self.assertEqual(info['subject'], info['issuer'])
 
     def test_valid_signature_and_exact_coverage(self):
         self.verify(self.signed_files())
@@ -158,6 +199,38 @@ class DesktopEntryTests(unittest.TestCase):
             audit.check_desktop(json.dumps(config).encode())
 
 
+class InstallWizardTests(unittest.TestCase):
+    def test_install_and_upgrade_explain_required_runtimes(self):
+        for name in ('wizard/install', 'wizard/upgrade'):
+            steps = json.loads((ROOT / name).read_bytes())
+            tips = '\n'.join(item['helpText'] for step in steps for item in step['items'])
+            with self.subTest(name=name):
+                self.assertIn('Node.js v24', tips)
+                self.assertIn('24.16.0', tips)
+                self.assertIn('Python 3.12', tips)
+
+    def test_upgrade_needs_no_input_from_either_wizard(self):
+        for name in ('wizard/install', 'wizard/upgrade'):
+            with self.subTest(name=name):
+                contents = (ROOT / name).read_bytes()
+                audit.check_wizard(name, contents)
+                items = [item for step in json.loads(contents) for item in step['items']]
+                self.assertTrue(items)
+                self.assertEqual([item['field'] for item in items if 'field' in item], [])
+                self.assertTrue(all(item['type'] == 'tips' for item in items))
+
+    def test_rejects_file_fields_even_on_install_and_without_required_rule(self):
+        # fnOS 1.2.1300 rejected an APP upgrade with 10000 for an install-only file field.
+        for name in ('wizard/install', 'wizard/upgrade'):
+            for required in (True, False):
+                steps = json.loads((ROOT / name).read_text())
+                field = {'type': 'file', 'field': 'wizard_project_path', 'directory': True,
+                         'rules': [{'required': required}]}
+                steps.append({'items': [field]})
+                with self.subTest(name=name, required=required), self.assertRaisesRegex(ValueError, '仅允许提示'):
+                    audit.check_wizard(name, json.dumps(steps).encode())
+
+
 class InstallPhaseTests(unittest.TestCase):
     def test_install_init_does_not_require_or_create_platform_paths(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
@@ -195,6 +268,209 @@ class InstallPhaseTests(unittest.TestCase):
 
 
 class SnapshotRetentionTests(unittest.TestCase):
+    def upgrade(self, root, overrides='', expected=0):
+        env = {'PATH': '/usr/bin:/bin', 'HOME': str(root), 'KIMICODE_TEST_ROOT': str(root)}
+        result = subprocess.run(['bash', '--noprofile', '--norc', '-c', overrides + '\nsource "$1"',
+                                 'upgrade-test', ROOT / 'cmd/upgrade_init'], env=env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, expected, result.stderr)
+        return result.stderr
+
+    def test_interruptions_only_remove_own_private_temporary_archives(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            root = Path(directory)
+            private, snapshots = root / 'new/private', root / 'new/snapshots'
+            private.mkdir(parents=True)
+            private.chmod(0o700)
+            marker = private / 'keep'
+            marker.write_text('preserve')
+            marker.chmod(0o600)
+            snapshots.mkdir()
+            snapshots.chmod(0o700)
+            prefix = '.upgrade-20200101T000000Z.'
+            (snapshots / (prefix + 'symlinkA')).symlink_to(marker)
+            (snapshots / (prefix + 'hardlink')).hardlink_to(marker)
+            (snapshots / (prefix + 'folder00')).mkdir()
+            (snapshots / (prefix + 'filemode')).touch()
+            (snapshots / (prefix + 'filemode')).chmod(0o644)
+            (snapshots / (prefix + 'wrong-length')).touch(mode=0o600)
+            (snapshots / 'README').touch(mode=0o600)
+            keep = set(snapshots.iterdir())
+            for _ in range(2):
+                self.upgrade(root, 'tar() { kill -KILL "$$"; }', expected=-9)
+                self.assertEqual(len(set(snapshots.iterdir()) - keep), 1)
+            self.upgrade(root)
+            archive, = snapshots.glob('upgrade-*.tar.gz')
+            self.assertEqual(set(snapshots.iterdir()), keep | {archive})
+            self.assertEqual(marker.read_text(), 'preserve')
+
+    def test_snapshot_excludes_only_top_level_dated_migration_backup_directories(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            root = Path(directory)
+            private = root / 'new/private'
+            private.mkdir(parents=True)
+            private.chmod(0o700)
+            name = 'binding-migration-backup-20261216-162500'
+            old = private / name
+            old.mkdir()
+            (old / 'original').write_bytes(b'keep in place')
+            # A selected per-version home triggers a full migration archive.
+            state = b'{"engine":"2.7.3-r1"}'
+            (private / 'state.json').write_bytes(state)
+            historical = ['kimi.pre-system-migration-20261216-162500', 'kimi.failed-system-migration-20261216-162500']
+            for folder in historical:
+                (private / folder).mkdir()
+                (private / folder / 'keep').write_text('historical')
+            active = [private / 'engine-homes/2.7.3-r1/sessions/old', private / 'kimi/sessions/current',
+                      private / 'kimi' / historical[0] / 'same-name', private / (historical[1] + '-live') / 'keep',
+                      private / 'binding-migration-backup-20261216-162501',
+                      private / (name + '-current') / 'data', private / 'kimi' / name / 'data',
+                      private / 'kimi/nested/private' / name / 'data']
+            for path in active:
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_bytes(b'active')
+            (private / 'binding-migration-backup-20261216-162502').symlink_to(old)
+            # fnOS inherited ACLs may still allow reads after chmod(0). Model
+            # EACCES if du tries to descend into the old backup, then use real tar.
+            deny_backup = '''du() {
+                local arg
+                for arg in "$@"; do
+                    if [[ $arg == --exclude=./private/binding-migration-backup-20261216-162500 ]]; then
+                        command du "$@"; return
+                    fi
+                done
+                printf 'du: cannot read directory: Permission denied\\n' >&2
+                return 1
+            }'''
+            limit = 'df() { printf "Avail\\n  83886080\\n"; }'
+            with (active[-1].parent / 'large').open('wb') as stream:
+                stream.truncate(32 * 1024 * 1024)
+            self.assertIn('空间不足', self.upgrade(root, limit, expected=1))
+            (active[-1].parent / 'large').rename(old / 'large')
+            self.upgrade(root, deny_backup + '\n' + limit)
+            archive, = (root / 'new/snapshots').glob('upgrade-*.tar.gz')
+            with tarfile.open(archive) as backup:
+                self.assertNotIn('private/' + name, backup.getnames())
+                self.assertEqual(backup.extractfile('private/state.json').read(), state)
+                for folder in historical:
+                    self.assertNotIn('private/' + folder, backup.getnames())
+                    self.assertEqual((private / folder / 'keep').read_text(), 'historical')
+                self.assertTrue(backup.getmember('private/binding-migration-backup-20261216-162502').issym())
+                for path in active:
+                    self.assertEqual(backup.extractfile(str(path.relative_to(root / 'new'))).read(), b'active')
+            self.assertEqual((old / 'original').read_bytes(), b'keep in place')
+
+    def test_low_space_or_failed_measurement_stops_before_tar_and_preserves_backups(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            root = Path(directory)
+            private, snapshots = root / 'new/private', root / 'new/snapshots'
+            private.mkdir(parents=True)
+            private.chmod(0o700)
+            snapshots.mkdir()
+            snapshots.chmod(0o700)
+            for i in range(3):
+                (snapshots / f'upgrade-2020010{i+1}T000000Z.fixtureA.tar.gz').write_bytes(b'old')
+            originals = set(snapshots.iterdir())
+            tmp = snapshots / '.upgrade-20200101T000000Z.fixtureA'
+            tmp.touch()
+            tmp.chmod(0o600)
+            marker = private / 'large'
+            with marker.open('wb') as stream:
+                stream.truncate(32 * 1024 * 1024)
+            # A sparse file counts at its logical size even if it would compress well.
+            limit = 'df() { printf "Avail\\n  83886080\\n"; }'
+            for check in [limit, 'du() { return 1; }', 'df() { return 1; }', 'df() { printf invalid; }']:
+                message = self.upgrade(root, 'tar() { touch "$HOME/started"; return 1; }\n' + check, expected=1)
+                self.assertFalse((root / 'started').exists())
+                self.assertEqual(set(snapshots.iterdir()), originals)
+                self.assertTrue(all(p.read_bytes() == b'old' for p in originals))
+                if check == limit:
+                    self.assertIn('空间不足', message)
+            for name in ['cache', 'tmp']:
+                folder = private / 'kimi' / name
+                folder.mkdir(parents=True)
+                (folder / 'large').hardlink_to(marker)
+            marker.unlink()
+            self.upgrade(root, limit)
+            self.assertEqual(len(list(snapshots.glob('upgrade-*.tar.gz'))), 3)
+
+    def test_config_only_upgrade_skips_large_histories_and_retains_full_backup(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            root = Path(directory)
+            data = root / 'new'
+            private, snapshots = data / 'private', data / 'snapshots'
+            private.mkdir(parents=True)
+            private.chmod(0o700)
+            snapshots.mkdir()
+            snapshots.chmod(0o700)
+            prior = snapshots / 'upgrade-20200101T000000Z.fixtureA.tar.gz'
+            prior.write_bytes(b'last complete archive')
+            manual = snapshots / 'manual-20200101T000000Z.fixtureA.tar.gz'
+            manual.write_bytes(b'admin backup')
+            selected = '2.10.1-o1-node'
+            files = {'state.json': b'{"engine":"2.10.1-o1-node","startup":"manual"}',
+                     'kimi/config.toml': b'[example]', 'kimi/credentials/test.json': b'{}'}
+            for name, value in files.items():
+                path = private / name
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_bytes(value)
+            untouched = {}
+            for name in ('kimi/sessions', 'kimi/server', 'kimi/files', 'engines/' + selected,
+                         'engine-homes/2.7.3-r1', 'kimi.failed-system-migration-20261216-162500', 'other'):
+                path = private / name / 'large'
+                path.parent.mkdir(exist_ok=True, parents=True)
+                with path.open('wb') as stream:
+                    stream.truncate(2 * 1024**3)
+                untouched[path] = path.stat()
+            # Limit the test to 80 MiB of free space and forbid a whole-tree du.
+            limit = '''df() { printf 'Avail\\n  83886080\\n'; }
+            du() {
+                local arg
+                for arg in "$@"; do
+                    case "$arg" in ./private|private|./private/kimi|private/kimi) return 1;; esac
+                done
+                command du "$@"
+            }'''
+            for _ in range(4):
+                self.upgrade(root, limit)
+            archives = list(snapshots.glob('upgrade-*.config.tar.gz'))
+            self.assertEqual(len(archives), 2)
+            self.assertEqual(prior.read_bytes(), b'last complete archive')
+            self.assertEqual(manual.read_bytes(), b'admin backup')
+            for archive in archives:
+                self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
+                self.assertLess(archive.stat().st_size, 4096)
+                with tarfile.open(archive) as backup:
+                    self.assertEqual({member.name for member in backup if member.isfile()}, {'private/' + n for n in files})
+                    for name, value in files.items():
+                        self.assertEqual(backup.extractfile('private/' + name).read(), value)
+            for path, before in untouched.items():
+                self.assertEqual(path.stat().st_ino, before.st_ino)
+                self.assertEqual(path.stat().st_size, before.st_size)
+                self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+            (private / 'engine-homes/2.7.3-r1').rename(private / 'engine-homes' / selected)
+            self.assertIn('空间不足', self.upgrade(root, 'df() { printf "Avail\\n  83886080\\n"; }', expected=1))
+
+    def test_config_snapshot_rejects_linked_sources_and_ignores_empty_install(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            root = Path(directory)
+            private = root / 'new/private'
+            private.mkdir(parents=True)
+            private.chmod(0o700)
+            (private / 'kimi').mkdir()
+            self.upgrade(root)
+            snapshots = root / 'new/snapshots'
+            self.assertFalse(list(snapshots.iterdir()))
+            outside = root / 'outside'
+            outside.write_text('keep')
+            for source in ('state.json', 'kimi/config.toml', 'kimi/credentials', 'engine-homes'):
+                path = private / source
+                path.symlink_to(outside)
+                self.upgrade(root, expected=1)
+                path.unlink()
+            self.assertEqual(outside.read_text(), 'keep')
+            self.assertFalse(list(snapshots.iterdir()))
+
     def test_upgrade_keeps_only_three_recent_generated_snapshots(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             root = Path(directory)

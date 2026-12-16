@@ -1,7 +1,8 @@
 {
   "id": "fnos",
-  "name": "飞牛工作区与文件通道",
-  "version": "0.1.0",
+  "name": "飞牛适配增强",
+  "version": "0.2.0",
+  "description": "项目授权、NAS 附件与会话恢复",
   "client": "/app/kimicode/plugins/fnos/client.js",
-  "capabilities": ["workspace-state", "nas-file-upload"]
+  "capabilities": ["workspace-state", "nas-file-upload", "workspace-authorization"]
 }

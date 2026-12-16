@@ -1577,13 +1577,14 @@ base_url = "http://{model_addr}"
         let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(!text.contains("sk-from-upstream"));
-        let recorded = model_requests.lock().unwrap();
-        assert_eq!(recorded.len(), 4);
-        assert_eq!(
-            recorded[3].headers.get(header::AUTHORIZATION).unwrap(),
-            "Bearer sk-from-upstream"
-        );
-        drop(recorded);
+        {
+            let recorded = model_requests.lock().unwrap();
+            assert_eq!(recorded.len(), 4);
+            assert_eq!(
+                recorded[3].headers.get(header::AUTHORIZATION).unwrap(),
+                "Bearer sk-from-upstream"
+            );
+        }
 
         let changed_url = send(
             router,

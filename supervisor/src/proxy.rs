@@ -50,6 +50,12 @@ pub async fn handle(
     }
     let path = uri.path().strip_prefix(PREFIX).ok_or_else(invalid_path)?;
     let upstream = app.upstream().await?;
+    if upstream.native_web && access.is_none() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "原生版请通过独立反代端口打开 Kimi Web",
+        ));
+    }
     let bound_prefix = format!("/instance/{}/", upstream.instance);
     let path = if path.starts_with("/instance/") {
         if !path.starts_with(&bound_prefix) {
@@ -70,7 +76,7 @@ pub async fn handle(
             .path()
             .strip_prefix(PREFIX)
             .is_some_and(|p| p.starts_with(&bound_prefix))
-        && !app.config.development()
+        && (upstream.native_web || !app.config.development())
     {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -103,6 +109,14 @@ pub async fn handle(
             .await
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "无效的 WebSocket 握手"))?;
         return websocket(app, upstream, ws, access).await;
+    }
+    if !service && upstream.native_web {
+        let grant = access.as_ref().ok_or_else(invalid_path)?;
+        return tokio::select! {
+            _ = upstream.closed.cancelled() => Err(unavailable("Kimi 实例已停止")),
+            _ = grant.revoked() => Err(ApiError::new(StatusCode::UNAUTHORIZED, "工作台登录已失效")),
+            result = native_file(&app, &upstream, request, &decoded, grant) => result,
+        };
     }
     if !service && let Some(root) = upstream.workspace_root.as_deref() {
         let relative = decoded.trim_start_matches('/');
@@ -234,6 +248,92 @@ fn is_page_route(relative: &str) -> bool {
         || relative == "index.html"
 }
 
+// Use the upstream client's own server selector. Its absolute asset links need
+// the same scoped login cookie as the API. Leave the bundled JS untouched.
+async fn native_file(
+    app: &App,
+    upstream: &Upstream,
+    request: Request,
+    path: &str,
+    grant: &Grant,
+) -> Result<Response, ApiError> {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return Err(ApiError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "工作台资源只允许读取",
+        ));
+    }
+    if path == "/_origin.js" {
+        // The browser keeps only the public instance path. There is no API
+        // token in this script or the URL, even in password-protected mode.
+        let script = format!(
+            r#"(()=>{{
+            const url = new URL(location.origin);
+            url.pathname = location.pathname.slice('{PREFIX}'.length);
+            url.searchParams.set('kimi_origin', location.origin + '{PREFIX}/instance/{}');
+            history.replaceState(null, '', url);
+        }})()"#,
+            upstream.instance
+        );
+        return Ok((
+            [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+            script,
+        )
+            .into_response());
+    }
+    let page = is_page_route(&path[1..]);
+    if !page && !matches!(path, "/boot.js" | "/favicon.ico") && !path.starts_with("/assets/") {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "原生 Web 资源不存在"));
+    }
+    let head = request.method() == Method::HEAD;
+    let request = if page {
+        Request::new(Body::empty())
+    } else {
+        request
+    };
+    let response = forward(
+        app,
+        upstream,
+        request,
+        if page { "/" } else { path },
+        policy::Transform::None,
+        Some(grant),
+    )
+    .await?;
+    if !page {
+        return Ok(response);
+    }
+    let invalid = || unavailable("此原生版未提供兼容的 Web 页面，请改用 npm 安装");
+    if response.status() != StatusCode::OK
+        || !response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/html"))
+    {
+        return Err(invalid());
+    }
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .map_err(|_| invalid())?;
+    let html = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    if !html.contains("<head>") || upstream.contains_token(&bytes) {
+        return Err(invalid());
+    }
+    let base = format!("{PREFIX}/instance/{}", upstream.instance);
+    let bootstrap = format!(r#"<head><script src="{base}/_origin.js"></script>"#);
+    let html = html
+        .replace("src=\"/", &format!("src=\"{base}/"))
+        .replace("href=\"/", &format!("href=\"{base}/"))
+        .replacen("<head>", &bootstrap, 1);
+    let mut response = axum::response::Html(html).into_response();
+    static_files::protect_page(&mut response);
+    if head {
+        *response.body_mut() = Body::empty();
+    }
+    Ok(response)
+}
+
 async fn workspace_file(
     root: &Path,
     decoded: &str,
@@ -256,7 +356,12 @@ async fn workspace_file(
         let bytes = to_bytes(body, 1024 * 1024)
             .await
             .map_err(|_| unavailable("工作台入口无效"))?;
-        let plugin = if gateway {
+        let plugin = if gateway && crate::npm_web::is_package(root) {
+            concat!(
+                "<script src=\"/app/kimicode/plugins/fnos/client.js\"></script>",
+                "<script src=\"/app/kimicode/plugins/fnos/projects.js\"></script>"
+            )
+        } else if gateway {
             "<script src=\"/app/kimicode/plugins/fnos/client.js\"></script>"
         } else {
             ""
@@ -266,9 +371,13 @@ async fn workspace_file(
         let token_meta = token
             .map(|token| format!("<meta name=\"kimi-csrf\" content=\"{token}\">"))
             .unwrap_or_default();
-        let html = std::str::from_utf8(&bytes)
-            .map_err(|_| unavailable("工作台入口无效"))?
-            .replacen(
+        let html = String::from_utf8(bytes.to_vec()).map_err(|_| unavailable("工作台入口无效"))?;
+        let html = if crate::npm_web::is_package(root) {
+            crate::npm_web::page(&html, &format!("{PREFIX}/instance/{instance}"))
+        } else {
+            html
+        };
+        let html = html.replacen(
                 "<head>",
                 &format!(
                     "<head><meta name=\"fnos-instance\" content=\"{instance}\">{token_meta}{MOBILE_TRANSCRIPT_STYLE}{console_style}{plugin}"
@@ -289,6 +398,9 @@ async fn workspace_file(
                 Body::from(html)
             },
         ));
+    }
+    if crate::npm_web::is_package(root) {
+        return crate::npm_web::serve(root, relative, head);
     }
     static_files::serve(root, relative, head)
 }

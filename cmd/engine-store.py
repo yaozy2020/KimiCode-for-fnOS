@@ -32,20 +32,20 @@ HEX = re.compile(r'[a-f0-9]{64}')
 ARTIFACT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,128}')
 WEB = re.compile(r'web/(?:index\.html|boot\.js|favicon\.ico|assets/[a-zA-Z0-9_.-]+\.(?:css|js|png|ttf|woff2?))')
 WORKTREE_MARKER = 'FNOS_WORKTREE_ADAPTATION'
+ACORN = Path(__file__).resolve().with_name('acorn.cjs')
+BINDING = 'environmentId: planned === void 0 ? body.environment_id : LOCAL_ENVIRONMENT_ID'
+ENV_CWD = 'environmentCwd: body.environment_cwd'
 WORKTREE_BINDINGS = [
-    ('''\t\tif (value.worktree !== void 0 && value.environment_id !== void 0) ctx.addIssue({
+    ('block', '''\t\tif (value.worktree !== void 0 && value.environment_id !== void 0) ctx.addIssue({
 \t\t\tcode: "custom",
 \t\t\tmessage: "worktree cannot be combined with environment_id",
 \t\t\tpath: ["worktree"]
 \t\t});''', '\t\t// FNOS_WORKTREE_ADAPTATION: the managed fnos environment supports worktrees.'),
-    ('''\t\t\t\tworkDir,
-\t\t\t\tenvironmentId: planned === void 0 ? body.environment_id : LOCAL_ENVIRONMENT_ID,
-\t\t\t\tenvironmentCwd: body.environment_cwd,
-\t\t\t\tmainAgentBinding,''', '''\t\t\t\tworkDir,
+    ('props', f'workDir, {BINDING}, {ENV_CWD}, mainAgentBinding', '''workDir,
 \t\t\t\tenvironmentId: body.environment_id,
 \t\t\t\tenvironmentCwd: body.environment_cwd,
-\t\t\t\tmainAgentBinding: planned === void 0 ? mainAgentBinding : void 0,'''),
-    ('''\t\t\t\tconst currentEnvId = (await this.readMetaFromDisk(sessionId))?.environmentId ?? summary?.environmentId;
+\t\t\t\tmainAgentBinding: planned === void 0 ? mainAgentBinding : void 0'''),
+    ('block', '''\t\t\t\tconst currentEnvId = (await this.readMetaFromDisk(sessionId))?.environmentId ?? summary?.environmentId;
 \t\t\t\tif (currentEnvId !== void 0 && currentEnvId !== "local") throw new Error2(ErrorCodes$1.REQUEST_INVALID, `Session "${sessionId}" runs in remote environment "${currentEnvId}" and cannot be moved to a local worktree`, { details: {
 \t\t\t\t\tsessionId,
 \t\t\t\t\tenvironmentId: currentEnvId
@@ -63,20 +63,24 @@ WORKTREE_BINDINGS = [
 \t\t\t\t\tenvironmentId: currentEnvId ?? LOCAL_ENVIRONMENT_ID,
 \t\t\t\t\tcwd: nextWorkDir
 \t\t\t\t});'''),
-    ('oldMeta.environmentCwd === opts.environmentCwd', 'oldMeta.environmentCwd === nextEnvironmentCwd'),
-    ('nextEnvironmentCwd: opts.environmentCwd', 'nextEnvironmentCwd'),
-    ('''\t\t\t\t\tcwd: nextWorkDir,
+    ('expression', 'oldMeta.environmentCwd === opts.environmentCwd', 'oldMeta.environmentCwd === nextEnvironmentCwd'),
+    ('props', 'nextEnvironmentCwd: opts.environmentCwd', 'nextEnvironmentCwd'),
+    ('props', '''\t\t\t\t\tcwd: nextWorkDir,
 \t\t\t\t\tenvironmentCwd: opts.environmentCwd''', '''\t\t\t\t\tcwd: nextWorkDir,
 \t\t\t\t\tenvironmentCwd: nextEnvironmentCwd'''),
-    ('''\t\t\t\t\t\tenvironmentId: oldMeta.environmentId,
+    ('props', '''\t\t\t\t\t\tenvironmentId: oldMeta.environmentId,
 \t\t\t\t\t\tenvironmentCwd: opts.environmentCwd''', '''\t\t\t\t\t\tenvironmentId: oldMeta.environmentId,
 \t\t\t\t\t\tenvironmentCwd: nextEnvironmentCwd'''),
-    ('ensureMainAgent: body.environment_id !== void 0 && body.environment_id !== "local",',
-     'ensureMainAgent: planned === void 0 && body.environment_id !== void 0 && body.environment_id !== "local",'),
+    ('props', 'ensureMainAgent: body.environment_id !== void 0 && body.environment_id !== "local"',
+     'ensureMainAgent: planned === void 0 && body.environment_id !== void 0 && body.environment_id !== "local"'),
 ]
 
+BUSY_CHECK = '''\t\t\t\tif (snapshot.state === "running" || snapshot.activeTurnId !== void 0 || snapshot.turn !== void 0 || snapshot.queue.length > 0 || snapshot.hasPendingRequests) throw new Error2(ErrorCodes$1.TURN_AGENT_BUSY, `Session "${sessionId}" cannot be moved while a turn or queued message is pending`, { details: {
+\t\t\t\t\tsessionId,
+\t\t\t\t\tagentId: agent.agentId
+\t\t\t\t} });'''
 WORKTREE_PENDING_29 = [
-    ('''\t\thasPendingRequests() {
+    ('method', '''\t\thasPendingRequests() {
 \t\t\tif (this.disposing) return false;
 \t\t\treturn this.pendingSubmissions.length > 0 || this.pendingNotifications.length > 0 || this.pendingReminders.length > 0 || (this.loop?.state.inbox.normal.length ?? 0) > 0 || (this.loop?.state.inbox.notify.length ?? 0) > 0 || (this.loop?.state.inbox.remind.length ?? 0) > 0 || (this.loop?.state.completionPending ?? false) || (this.loop?.state.resetting ?? false) || this.loop !== void 0 && this.loop.state.status !== "idle";
 \t\t}''', '''\t\tpendingDiagnostics() {
@@ -89,23 +93,20 @@ WORKTREE_PENDING_29 = [
 \t\t\tif (this.disposing) return false;
 \t\t\treturn this.pendingSubmissions.length > 0 || this.pendingNotifications.length > 0 || this.pendingReminders.length > 0 || (this.loop?.state.inbox.normal.length ?? 0) > 0 || (this.loop?.state.inbox.notify.length ?? 0) > 0 || (this.loop?.state.inbox.remind.length ?? 0) > 0 || (this.loop?.state.completionPending ?? false) || (this.loop?.state.resetting ?? false) || this.loop !== void 0 && this.loop.state.status !== "idle";
 \t\t}'''),
-    ('''\t\t\t\tif (snapshot.state === "running" || snapshot.activeTurnId !== void 0 || snapshot.turn !== void 0 || snapshot.queue.length > 0 || snapshot.hasPendingRequests) throw new Error2(ErrorCodes$1.TURN_AGENT_BUSY, `Session "${sessionId}" cannot be moved while a turn or queued message is pending`, { details: {
-\t\t\t\t\tsessionId,
-\t\t\t\t\tagentId: agent.agentId
-\t\t\t\t} });''', '''\t\t\t\tconst pending = agentHandle.accessor.get(IAgentLoopService).pendingDiagnostics();
+    ('block', BUSY_CHECK, '''\t\t\t\tconst pending = agentHandle.accessor.get(IAgentLoopService).pendingDiagnostics();
 \t\t\t\tconst onlyReminders = pending.reminders > 0 && pending.submissions === 0 && pending.notifications === 0 && pending.normal === 0 && pending.notify === 0 && pending.remind === 0 && !pending.completionPending && !pending.resetting && (pending.status === void 0 || pending.status === "idle");
 \t\t\t\tif (snapshot.state === "running" || snapshot.activeTurnId !== void 0 || snapshot.turn !== void 0 || snapshot.queue.length > 0 || snapshot.hasPendingRequests && !onlyReminders) throw new Error2(ErrorCodes$1.TURN_AGENT_BUSY, `Session "${sessionId}" cannot be moved while a turn or queued message is pending`, { details: {
 \t\t\t\t\tsessionId,
 \t\t\t\t\tagentId: agent.agentId
 \t\t\t\t} });'''),
-    ('''\t\t\t\tthis.assertSessionIdleForMove(sessionId, oldHandle);''', '''\t\t\t\tconst pendingReminderAgents = [];
+    ('block', '''\t\t\t\tthis.assertSessionIdleForMove(sessionId, oldHandle);''', '''\t\t\t\tconst pendingReminderAgents = [];
 \t\t\t\tfor (const agent of oldHandle.accessor.get(IAgentLifecycleService).list()) {
 \t\t\t\t\tconst handle = oldHandle.accessor.get(IAgentLifecycleService).handleOf(agent.agentId);
 \t\t\t\t\tconst loop = handle?.accessor.get(IAgentLoopService);
 \t\t\t\t\tif (loop?.pendingDiagnostics().reminders > 0) pendingReminderAgents.push({ agentId: agent.agentId, messages: loop.pendingRemindersSnapshot() });
 \t\t\t\t}
 \t\t\t\tthis.assertSessionIdleForMove(sessionId, oldHandle);'''),
-    ('''\t\t\t\tawait this.trackWorktreeRelocation(oldWorkDir, nextWorkDir, relocated).catch(() => void 0);''', '''\t\t\t\tfor (const pending of pendingReminderAgents) relocated.accessor.get(IAgentLifecycleService).handleOf(pending.agentId)?.accessor.get(IAgentLoopService).remind(...pending.messages);
+    ('block', '''\t\t\t\tawait this.trackWorktreeRelocation(oldWorkDir, nextWorkDir, relocated).catch(() => void 0);''', '''\t\t\t\tfor (const pending of pendingReminderAgents) relocated.accessor.get(IAgentLifecycleService).handleOf(pending.agentId)?.accessor.get(IAgentLoopService).remind(...pending.messages);
 \t\t\t\tawait this.trackWorktreeRelocation(oldWorkDir, nextWorkDir, relocated).catch(() => void 0);'''),
 ]
 
@@ -127,28 +128,54 @@ MAILBOX_CLOSE = '''\t\t\t\t\tthis.loop.flushReminders();
 \t\t\t\t\tawait this.turns.drain();
 \t\t\t\t\tawait this.journal.settled();'''
 WORKTREE_PENDING_210 = [
-    (MAILBOX_PENDING, MAILBOX_PENDING.replace('hasPendingWork(state)', 'hasPendingWork(state, includeReminders = true)')
-                                     .replace('return !this.held', 'return includeReminders && !this.held')),
-    (MAILBOX_REQUESTS, MAILBOX_REQUESTS + '''
+    ('method', MAILBOX_PENDING, MAILBOX_PENDING.replace('hasPendingWork(state)', 'hasPendingWork(state, includeReminders = true)')
+                                               .replace('return !this.held', 'return includeReminders && !this.held')),
+    ('method', MAILBOX_REQUESTS, MAILBOX_REQUESTS + '''
 \t\thasBlockingRequestsForMove() {
 \t\t\tconst loop = this.loop;
 \t\t\treturn this.disposing || !loop.open() || loop.state.resetting || loop.hasPendingWork(loop.actor.state, false);
 \t\t}'''),
-    ('snapshot.queue.length > 0 || snapshot.hasPendingRequests) throw new Error2(ErrorCodes$1.TURN_AGENT_BUSY,',
-     'snapshot.queue.length > 0 || agentHandle.accessor.get(IAgentLoopService).hasBlockingRequestsForMove()) throw new Error2(ErrorCodes$1.TURN_AGENT_BUSY,'),
+    ('block', BUSY_CHECK, BUSY_CHECK.replace('snapshot.hasPendingRequests',
+        'agentHandle.accessor.get(IAgentLoopService).hasBlockingRequestsForMove()')),
+    ('block', MAILBOX_CLOSE, None),
+    ('props', 'hasPendingWork: this.hasPendingWork(this.actor.state)', None),
 ]
 
+MAIN_REBIND = '''await mainHandle.accessor.get(IAgentEnvironmentBindingService).rebindLocalWorkDir({
+\t\t\t\t\t\tcwd: input.nextEnvironmentCwd,
+\t\t\t\t\t\toriginCwd: relocation.originCwd,
+\t\t\t\t\t\tpendingBaseline: relocation.pendingBaseline
+\t\t\t\t\t});'''
+COLD_RESTORE = '''await this.appendColdAgentLocalBinding(sessionId, agentId, agentId === "main" ? {
+\t\t\t\tcwd: oldMeta.environmentCwd,
+\t\t\t\toriginCwd: input.relocation.previousOriginCwd ?? null,
+\t\t\t\tpendingBaseline: input.relocation.previousPendingBaseline ?? null
+\t\t\t} : { cwd: oldMeta.environmentCwd })'''
+COLD_BINDING = '''async appendColdAgentLocalBinding(sessionId, agentId, binding) {
+\t\t\tconst bindingRecord = {
+\t\t\t\ttype: EnvironmentSetBinding.type,
+\t\t\t\ttime: Date.now(),
+\t\t\t\tagentId,
+\t\t\t\tenvironmentId: LOCAL_ENVIRONMENT_ID,
+\t\t\t\t...binding.cwd === void 0 ? {} : { cwd: binding.cwd },
+\t\t\t\t...binding.originCwd === void 0 ? {} : { originCwd: binding.originCwd },
+\t\t\t\t...binding.pendingBaseline === void 0 ? {} : { pendingBaseline: binding.pendingBaseline }
+\t\t\t};
+\t\t\tawait this.appendRecordToColdAgentLog(sessionId, agentId, bindingRecord, {
+\t\t\t\tcreateIfEmpty: false,
+\t\t\t\tcheckReaderVersion: false
+\t\t\t});
+\t\t}'''
 WORKTREE_RELOCATION = [
-    ('failedEnvironmentCwd: opts.environmentCwd', 'failedEnvironmentCwd: nextEnvironmentCwd'),
-    ('await mainHandle.accessor.get(IAgentEnvironmentBindingService).rebindLocalWorkDir({',
-     'await mainHandle.accessor.get(IAgentEnvironmentBindingService).rebindWorkDir(input.oldMeta.environmentId ?? LOCAL_ENVIRONMENT_ID, {'),
-    ('if (subHandle !== void 0) await subHandle.accessor.get(IAgentEnvironmentBindingService).rebindLocalWorkDir({ cwd: input.nextEnvironmentCwd });',
+    ('props', 'failedEnvironmentCwd: opts.environmentCwd', 'failedEnvironmentCwd: nextEnvironmentCwd'),
+    ('block', MAIN_REBIND, MAIN_REBIND.replace('.rebindLocalWorkDir(',
+        '.rebindWorkDir(input.oldMeta.environmentId ?? LOCAL_ENVIRONMENT_ID, ')),
+    ('block', 'if (subHandle !== void 0) await subHandle.accessor.get(IAgentEnvironmentBindingService).rebindLocalWorkDir({ cwd: input.nextEnvironmentCwd });',
      'if (subHandle !== void 0) await subHandle.accessor.get(IAgentEnvironmentBindingService).rebindWorkDir(input.oldMeta.environmentId ?? LOCAL_ENVIRONMENT_ID, { cwd: input.nextEnvironmentCwd });'),
-    ('await this.appendColdAgentLocalBinding(input.sessionId, agentId, { cwd: input.nextEnvironmentCwd });',
+    ('block', 'await this.appendColdAgentLocalBinding(input.sessionId, agentId, { cwd: input.nextEnvironmentCwd });',
      'await this.appendColdAgentLocalBinding(input.sessionId, agentId, { cwd: input.nextEnvironmentCwd }, input.oldMeta.environmentId ?? LOCAL_ENVIRONMENT_ID);'),
-    ('''\t\t\t} : { cwd: oldMeta.environmentCwd });''',
-     '''\t\t\t} : { cwd: oldMeta.environmentCwd }, oldMeta.environmentId ?? LOCAL_ENVIRONMENT_ID);'''),
-    ('''\t\tasync rebindLocalWorkDir(input) {
+    ('expression', COLD_RESTORE, COLD_RESTORE[:-1] + ', oldMeta.environmentId ?? LOCAL_ENVIRONMENT_ID)'),
+    ('method', '''\t\tasync rebindLocalWorkDir(input) {
 \t\t\tconst next = {
 \t\t\t\tenvironmentId: LOCAL_ENVIRONMENT_ID,
 \t\t\t\tcwd: input.cwd
@@ -184,47 +211,187 @@ WORKTREE_RELOCATION = [
 \t\tasync rebindLocalWorkDir(input) {
 \t\t\treturn this.rebindWorkDir(LOCAL_ENVIRONMENT_ID, input);
 \t\t}'''),
-    ('async appendColdAgentLocalBinding(sessionId, agentId, binding) {',
-     'async appendColdAgentLocalBinding(sessionId, agentId, binding, environmentId = LOCAL_ENVIRONMENT_ID) {'),
-    ('''\t\t\t\tagentId,
-\t\t\t\tenvironmentId: LOCAL_ENVIRONMENT_ID,
-\t\t\t\t...binding.cwd === void 0''', '''\t\t\t\tagentId,
-\t\t\t\tenvironmentId,
-\t\t\t\t...binding.cwd === void 0'''),
+    ('method', COLD_BINDING, COLD_BINDING.replace('agentId, binding) {',
+        'agentId, binding, environmentId = LOCAL_ENVIRONMENT_ID) {').replace(
+            'environmentId: LOCAL_ENVIRONMENT_ID,', 'environmentId,')),
 ]
 
 
 WORKTREE_REPLACEMENTS = WORKTREE_BINDINGS + WORKTREE_PENDING_29 + WORKTREE_RELOCATION
 WORKTREE_MAILBOX_REPLACEMENTS = WORKTREE_BINDINGS + WORKTREE_PENDING_210 + WORKTREE_RELOCATION
 
+# 2.10.1 removed the environment fields and the session binding endpoint
+# from KAP. Restore the contract before evaluating optional Worktree edits.
+CREATE_SCHEMA = """sessionCreateSchema = object$1({
+    title: string$1().min(1).optional(),
+    cwd: string$1().min(1).optional().meta({ deprecated: true }),
+    metadata: sessionMetadataSchema.partial().optional(),
+    agent_config: sessionAgentConfigPartialSchema.extend({ profile: string$1().min(1).optional() }).optional(),
+    workspace_id: workspaceIdSchema.optional(),
+    workspace_root: string$1().min(1).optional(),
+    worktree: worktreeSetupRequestSchema.optional()
+}).superRefine((value, ctx) => {
+    if (value.agent_config?.tower_mode === true) ctx.addIssue({
+        code: "custom",
+        message: "tower_mode cannot be enabled while creating a session; enable it through the session profile afterwards",
+        path: ["agent_config", "tower_mode"]
+    });
+});"""
+CREATE_WITH_ENVIRONMENT = CREATE_SCHEMA.replace('    worktree:', '''    environment_id: string$1().min(1).optional(),
+    environment_cwd: string$1().min(1).optional(),
+    worktree:''').replace('    if (value.agent_config', WORKTREE_BINDINGS[0][1] + '''
+    if (value.environment_cwd !== void 0 && value.environment_id === void 0) ctx.addIssue({
+        code: "custom",
+        message: "environment_cwd requires environment_id",
+        path: ["environment_cwd"]
+    });
+    if (value.agent_config''')
+PROFILE_REGISTRATION = 'app.post(updateProfileRoute.path, updateProfileRoute.options, updateProfileRoute.handler);'
+ENVIRONMENT_ROUTE = PROFILE_REGISTRATION + '''
+    const fnosEnvironmentRoute = defineRoute({
+        method: "GET",
+        path: "/sessions/{session_id}/environment",
+        params: sessionIdParamSchema$2,
+        success: { data: object$1({ environment_id: string$1(), cwd: string$1().optional() }) },
+        errors: { [ErrorCode.SESSION_NOT_FOUND]: {}, ...sessionConflictErrors },
+        description: "Read the current main agent environment binding",
+        tags: ["sessions"]
+    }, async (req, reply) => {
+        try {
+            const agent = await resolveMainAgent(core, req.params.session_id);
+            const binding = agent.accessor.get(IAgentEnvironmentBindingService).current;
+            reply.send(okEnvelope({ environment_id: binding.environmentId, cwd: binding.cwd }, req.id));
+        } catch (error) {
+            sendMappedError$2(reply, req, error);
+        }
+    });
+    app.get(fnosEnvironmentRoute.path, fnosEnvironmentRoute.options, fnosEnvironmentRoute.handler);'''
+ENVIRONMENT_BINDINGS_2101 = [
+    ('block', CREATE_SCHEMA, CREATE_WITH_ENVIRONMENT),
+    ('props', 'workspace_id: workspaceIdSchema, workspace_root: string$1().optional(), cwd: string$1(), title: string$1()',
+     'workspace_id: workspaceIdSchema, workspace_root: string$1().optional(), environment_id: string$1().optional(), '
+     'environment_cwd: string$1().optional(), cwd: string$1(), title: string$1()'),
+    ('props', 'workspaceId: planned?.workspaceId ?? workspaceId, workDir, environmentId: LOCAL_ENVIRONMENT_ID, mainAgentBinding, clientKind',
+     f'workspaceId: planned?.workspaceId ?? workspaceId, workDir, {BINDING}, {ENV_CWD}, mainAgentBinding, '
+     'ensureMainAgent: body.environment_id !== void 0 && body.environment_id !== "local", clientKind'),
+    ('props', 'workspace_id: fields.projectId, workspace_root: fields.workspaceRoot, cwd, title: fields.title ?? ""',
+     'workspace_id: fields.projectId, workspace_root: fields.workspaceRoot, environment_id: fields.environmentId, '
+     'environment_cwd: fields.environmentCwd, cwd, title: fields.title ?? ""'),
+    ('block', PROFILE_REGISTRATION, ENVIRONMENT_ROUTE),
+    ('block', 'const environment = sessionEnvironment(opts.environmentId, opts.environmentCwd); '
+              'const workDir = this.sessionWorkDir(opts.workDir, environment);', None),
+    ('block', 'const session = await resumeSessionById(core.accessor, sessionId); '
+              'if (session === void 0) throw new Error2(ErrorCodes$1.SESSION_NOT_FOUND, `session ${sessionId} does not exist`); '
+              'return ensureMainAgent(session);', None),
+]
 
-def apply_worktree_patch(source, *, mailbox=False):
-    if WORKTREE_MARKER in source:
-        return source
-    if mailbox:
-        for anchor in (MAILBOX_CLOSE, 'hasPendingWork: this.hasPendingWork(this.actor.state),'):
-            if source.count(anchor) != 1:
-                raise ValueError('worktree adaptation anchor is missing or ambiguous')
-    replacements = WORKTREE_MAILBOX_REPLACEMENTS if mailbox else WORKTREE_REPLACEMENTS
-    for old, new in replacements:
-        if source.count(old) != 1:
+# A suspended task is still blocking even when only reminders are in the mailbox.
+MAILBOX_REQUESTS_2101 = '''hasPendingRequests() {
+    if (this.disposing) return false;
+    if (this.loop.state.hasPendingWork) return true;
+    for (const barrier of this.suspensionBarriers) if (barrier.hasPendingWork()) return true;
+    return false;
+}'''
+MOVE_REQUESTS_2101 = MAILBOX_REQUESTS_2101 + '''
+    hasBlockingRequestsForMove() {
+        const loop = this.loop;
+        if (this.disposing || !loop.open() || loop.state.resetting || loop.hasPendingWork(loop.actor.state, false)) return true;
+        for (const barrier of this.suspensionBarriers) if (barrier.hasPendingWork()) return true;
+        return false;
+    }'''
+WORKTREE_MAILBOX_2101_REPLACEMENTS = [
+    (kind, old, new) if old != MAILBOX_REQUESTS else ('method', MAILBOX_REQUESTS_2101, MOVE_REQUESTS_2101)
+    for kind, old, new in WORKTREE_MAILBOX_REPLACEMENTS
+]
+
+
+def syntax_matches(source, rules, node):
+    helper = Path(__file__).resolve().with_name('worktree-match.cjs')
+    templates = json.dumps([(kind, old) for kind, old, _ in rules])
+    result = subprocess.run([
+        node, '--max-old-space-size=192', '--permission', '--allow-fs-read=' + str(helper),
+        '--allow-fs-read=' + str(ACORN), helper, ACORN, templates,
+    ], input=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=45,
+        env={'PATH': '/usr/bin:/bin'})
+    if result.returncode != 0:
+        raise ValueError('JavaScript parser failed')
+    matches = json.loads(result.stdout)
+    if not isinstance(matches, list) or len(matches) != len(rules):
+        raise ValueError('invalid parser response')
+    for hits in matches:
+        if not isinstance(hits, list) or any(
+            not isinstance(pair, list) or len(pair) != 2 or any(type(n) is not int for n in pair)
+            or not 0 <= pair[0] < pair[1] <= len(source) for pair in hits
+        ):
+            raise ValueError('invalid parser range')
+        if len(hits) > 1:
             raise ValueError('worktree adaptation anchor is missing or ambiguous')
-        source = source.replace(old, new, 1)
-    return source
+    return matches
 
 
-def adapt_npm_source(source, version):
-    # Pre-2.9 engines use the existing fnos environment binding, but do not
-    # support the 2.9 Worktree relocation patch. Keep their official source
-    # intact and omit the capability marker so policy continues to deny Worktree.
-    numeric = tuple(int(part) for part in version.split('.'))
+def apply_replacements(source, rules, matches):
+    edits = sorted((hits[0][0], hits[0][1], new) for hits, (_, _, new) in zip(matches, rules)
+                   if hits and new is not None)
+    cursor = 0
+    parts = []
+    for start, end, new in edits:
+        replacement = new.lstrip().encode()
+        if replacement.startswith(b'//'):
+            if not re.compile(rb'\s*if\b').match(source, end):
+                replacement = b'; ' + replacement
+            if source[end:end + 1] not in (b'\r', b'\n'):
+                replacement += b'\n'
+        parts.extend((source[cursor:start], replacement))
+        cursor = end
+    parts.append(source[cursor:])
+    return b''.join(parts)
+
+
+def prepare_npm_source(source, version, engine_id, node):
+    numeric = tuple(map(int, version.split('.')))
     if numeric < (2, 9, 0):
-        if source.count('environmentId: body.environment_id') != 1:
+        if source.count(b'environmentId: body.environment_id') != 1:
             raise ValueError('legacy environment adaptation anchor is missing or ambiguous')
-        return source, None
-    if WORKTREE_MARKER in source:
+        return source, None, engine_id
+    if WORKTREE_MARKER.encode() in source:
         raise ValueError('worktree adaptation anchor is missing or ambiguous')
-    return apply_worktree_patch(source, mailbox=numeric >= (2, 10, 0)), 'fnos-worktree-v1'
+
+    if numeric >= (2, 10, 1):
+        if b'/sessions/{session_id}/environment' in source:
+            raise ValueError('environment adaptation anchor is missing or ambiguous')
+        matches = syntax_matches(source, ENVIRONMENT_BINDINGS_2101, node)
+        if not all(matches):
+            raise ValueError('environment adaptation anchor is missing or ambiguous')
+        check_disjoint(matches)
+        source = apply_replacements(source, ENVIRONMENT_BINDINGS_2101, matches)
+    return prepare_worktree_source(source, version, engine_id, node)
+
+
+def check_disjoint(matches):
+    ranges = sorted(hits[0] for hits in matches if hits)
+    if any(current[0] < previous[1] for previous, current in zip(ranges, ranges[1:])):
+        raise ValueError('worktree adaptation anchor is missing or ambiguous')
+
+
+def prepare_worktree_source(source, version, engine_id, node):
+    # Require unique properties and their adjacency in the same object, even
+    # in basic mode. Only these three read-only checks overlap worktree edits.
+    core = [('props', old, None) for old in (BINDING, ENV_CWD, f'{BINDING}, {ENV_CWD}')]
+    numeric = tuple(map(int, version.split('.')))
+    if numeric >= (2, 10, 1):
+        rules = WORKTREE_MAILBOX_2101_REPLACEMENTS
+    else:
+        rules = WORKTREE_MAILBOX_REPLACEMENTS if numeric >= (2, 10, 0) else WORKTREE_REPLACEMENTS
+    matches = syntax_matches(source, core + rules, node)
+    if not all(matches[:len(core)]):
+        raise ValueError('environment adaptation anchor is missing or ambiguous')
+    optional = matches[len(core):]
+    check_disjoint(optional)
+    if not all(optional):
+        if engine_id != version + '-o1-node':
+            raise ValueError('worktree adaptation anchor is missing or ambiguous')
+        return source, None, engine_id + '-basic'
+    return apply_replacements(source, rules, optional), 'fnos-worktree-v1', engine_id
 
 
 CURRENT_STAGE = 'prepare'
@@ -597,8 +764,6 @@ def extract_package(archive, stage):
 
 def install_native(engine_id, root, temp):
     version = OFFICIAL_ID.fullmatch(engine_id).group(1)
-    set_phase('baseline')
-    baseline_root()
     set_phase('manifest')
     manifest_path = temp / 'manifest'
     download(OFFICIAL + 'binaries/' + version + '/manifest.json', manifest_path, MAX_MANIFEST, OFFICIAL_HOSTS)
@@ -642,7 +807,6 @@ def install_native(engine_id, root, temp):
         raise ValueError('official binary checksum mismatch')
     if run_version(binary, temp) != version:
         raise ValueError('official binary version mismatch')
-    copy_baseline_web(stage)
     meta = {
         'abi': 1,
         'binary_sha256': checksum,
@@ -714,8 +878,10 @@ def install_official(engine_id, root, temp, source=None):
         extract_package(archive, stage)
     main = stage / 'package' / 'dist' / 'main.mjs'
     set_phase('adaptation')
-    adapted, adaptation = adapt_npm_source(main.read_text(), version)
-    main.write_text(adapted)
+    original = main.read_bytes()
+    adapted, adaptation, engine_id = prepare_npm_source(original, version, engine_id, node)
+    if adapted != original:
+        main.write_bytes(adapted)
     binary = stage / 'kimi'
     binary.write_text(f'''#!/bin/sh
 exec "{node}" "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/package/dist/main.mjs" "$@"

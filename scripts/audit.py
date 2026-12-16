@@ -13,36 +13,14 @@ import tarfile
 import tempfile
 
 
+from fpk_layout import (
+    APP_CONFIG_COPIES, APP_FILES, EXECUTABLES, OUTER_FILES, PARSER_FILES, ROOT,
+    SHELL_PROGRAMS, SOURCE_FILES, STAGE_FILES, SUPERVISOR, check_source_layout, file_mode,
+)
+
 SCRIPTS = Path(__file__).resolve().parent
-ROOT = SCRIPTS.parent
-HOOKS = (
-    "main install_init install_callback upgrade_init upgrade_callback "
-    "uninstall_init uninstall_callback config_init config_callback kimi-code-managed kimi-code-sandbox"
-).split()
-SOURCE_FILES = {
-    "manifest": "app/manifest",
-    "cmd/engine-store.py": "cmd/engine-store.py",
-    "cmd/runtime-environment.py": "cmd/runtime-environment.py",
-    "app/www/licenses/QwenPaw.txt": "web/public/licenses/QwenPaw.txt",
-    "LICENSE": "app/LICENSE.kimi-code",
-    "config/privilege": "app/config/privilege",
-    "config/resource": "app/config/resource",
-    "app/ui/config": "app/ui/config",
-    "app/ui/images/icon_64.png": "app/ui/images/icon_64.png",
-    "app/ui/images/icon_256.png": "app/ui/images/icon_256.png",
-    "app/www/kimi-icon.png": "web/public/kimi-icon.png",
-    "app/www/plugins/fnos/client.js": "web/public/plugins/fnos/client.js",
-    "app/www/plugins/fnos/manifest.json": "web/public/plugins/fnos/manifest.json",
-    "ICON.PNG": "app/ui/images/icon_64.png",
-    "ICON_256.PNG": "app/ui/images/icon_256.png",
-    **{f"wizard/{name}": f"wizard/{name}" for name in ("install", "upgrade", "uninstall")},
-    **{f"cmd/{name}": f"cmd/{name}" for name in (*HOOKS, "lifecycle")},
-}
-APP_CONFIG_COPIES = {f"app/config/{name}": f"app/config/{name}" for name in ("privilege", "resource")}
 NATIVE = "cmd/kimi-code"
-SUPERVISOR = "cmd/kimicode-supervisor"
-EXECUTABLES = {f"cmd/{hook}" for hook in HOOKS} | {SUPERVISOR}
-ARTIFACT = "https://code.kimi.com/kimi-code/binaries/2.10.0/kimi-code-linux-x64.zst"
+ARTIFACT = "https://code.kimi.com/kimi-code/binaries/2.10.1/kimi-code-linux-x64.zst"
 WEB_ASSET = re.compile(r"app/www/assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8,}\.(?:js|css|png|gif|svg|webp|ico|woff2?)")
 KIMI_WEB_ASSET = re.compile(r"app/kimi-web/(?:index\.html|boot\.js|favicon\.ico|assets/[A-Za-z0-9_.-]+\.(?:js|css|png|ttf|woff2?))")
 SECRET_PATTERNS = [
@@ -76,8 +54,8 @@ def settings(contents):
 
 
 def locked_artifact():
-    lock = settings((SCRIPTS / "kimi-2.10.0.lock").read_bytes())
-    require(lock.get("KIMI_VERSION") == "2.10.0" and lock.get("KIMI_PLATFORM") == "linux-x64"
+    lock = settings((SCRIPTS / "kimi-2.10.1.lock").read_bytes())
+    require(lock.get("KIMI_VERSION") == "2.10.1" and lock.get("KIMI_PLATFORM") == "linux-x64"
             and lock.get("KIMI_ARTIFACT_URL") == ARTIFACT, "Kimi 官方制品地址、版本或平台不符")
     for key in ("KIMI_ARCHIVE_SHA256", "KIMI_BINARY_SHA256", "KIMI_LICENSE_SHA256"):
         require(re.fullmatch(r"[0-9a-f]{64}", lock.get(key, "")), f"缺少合法的官方校验字段 {key}")
@@ -92,7 +70,7 @@ def manifest_info(contents):
         "maintainer_url": "https://github.com/yaozy2020/KimiCode-for-fnOS",
         "platform": "x86", "desktop_uidir": "ui", "micro_app": "true",
         "desktop_applaunchname": "kimicode.console", "checkport": "false", "ctl_stop": "true",
-        "disable_authorization_path": "false", "os_min_version": "1.2.0401",
+        "disable_authorization_path": "false", "os_min_version": "1.2.1200",
     }.items():
         require(info.get(key) == expected, f"manifest 的 {key} 不符合 FPK 入口契约")
     for key in ("desc", "changelog"):
@@ -151,6 +129,12 @@ def check_wizard(name, contents):
     steps = json.loads(contents)
     require(isinstance(steps, list) and steps and all(isinstance(step.get("items"), list) for step in steps),
             f"{name} 的向导格式无效")
+    if name in ("wizard/install", "wizard/upgrade"):
+        # The fnOS APP can validate install-only file fields during an upgrade.
+        items = [item for step in steps for item in step["items"]]
+        require(items and all(isinstance(item, dict) and item.get("type") == "tips"
+                              and "field" not in item and item.get("helpText") for item in items),
+                f"{name} 仅允许提示，项目目录请在安装后的管理页授权")
     if name == "wizard/uninstall":
         choices = [item for step in steps for item in step["items"] if item.get("field") == "wizard_keep_data"]
         require(len(choices) == 1 and choices[0]["initValue"] == "keep"
@@ -160,6 +144,7 @@ def check_wizard(name, contents):
 
 def check_sources():
     lock = locked_artifact()
+    check_source_layout(ROOT)
     for name, relative in SOURCE_FILES.items():
         file = ROOT / relative
         require(file.is_file() and not file.is_symlink(), f"缺少源文件 {relative}")
@@ -169,11 +154,13 @@ def check_sources():
             scan_stream(stream, name, lock["KIMI_LICENSE_SHA256"] if name == "LICENSE" else None)
         if name.startswith("wizard/"):
             check_wizard(name, file.read_bytes())
-        if name in {f"cmd/{item}" for item in (*HOOKS, 'lifecycle')}:
+        if name in SHELL_PROGRAMS or name == 'cmd/lifecycle':
             subprocess.run(["bash", "-n", file], check=True)
     for script in ("build.sh", "audit.sh"):
         subprocess.run(["bash", "-n", SCRIPTS / script], check=True)
     source_manifest = manifest_info((ROOT / "app/manifest").read_bytes())
+    require(source_manifest.get('install_dep_apps') == 'nodejs_v24>24.16.0:python312',
+            '清单须声明飞牛 Node.js v24（24.16.0 及以上）和 Python 3.12 套件依赖')
     check_desktop((ROOT / "app/ui/config").read_bytes())
     require(json.loads((ROOT / "app/config/privilege").read_bytes()) == {"defaults": {"run-as": "package"}},
             "FPK 必须使用默认的低权限包账号")
@@ -205,7 +192,7 @@ def check_inventory(entries, required, web=False, signed=False):
         require(name in required or (web and (WEB_ASSET.fullmatch(name) or KIMI_WEB_ASSET.fullmatch(name))),
                 f"包内出现白名单外文件 {name!r}")
         require(0 < size <= MAX_SIZE, f"包内文件尺寸无效 {name!r}")
-        expected_mode = 0o755 if name in EXECUTABLES else 0o644
+        expected_mode = file_mode(name)
         require(mode == expected_mode, f"文件 {name!r} 的权限须为 {expected_mode:04o}")
         files.add(name)
     if signed:
@@ -224,7 +211,7 @@ def check_contents(files, open_file, lock, *, packed=False, supervisor_sha=None)
     for name in sorted(files):
         if name == "app.tgz" or (packed and name == "manifest"):
             continue
-        expected = None
+        expected = PARSER_FILES[name][1] if name in PARSER_FILES else None
         if name == SUPERVISOR and supervisor_sha is not None:
             expected = supervisor_sha
         source = SOURCE_FILES.get(name) or APP_CONFIG_COPIES.get(name)
@@ -251,7 +238,7 @@ def check_contents(files, open_file, lock, *, packed=False, supervisor_sha=None)
                     "Kimi Web 的编译资源缺失")
 
 
-def audit_stage(stage, lock, signed=False):
+def audit_stage(stage, lock):
     entries = []
     for parent, directories, files in os.walk(stage, followlinks=False):
         for name in (*directories, *files):
@@ -261,9 +248,7 @@ def audit_stage(stage, lock, signed=False):
             require(directory or (stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1),
                     f"预打包文件不能是链接或特殊文件 {path.relative_to(stage)!s}")
             entries.append((path.relative_to(stage).as_posix(), stat.S_IMODE(metadata.st_mode), directory, metadata.st_size))
-    required = set(SOURCE_FILES) | {SUPERVISOR, "app/www/index.html",
-                                    "app/kimi-web/index.html", "app/kimi-web/boot.js", "app/kimi-web/favicon.ico"}
-    files = check_inventory(entries, required | (APP_CONFIG_COPIES.keys() if signed else set()), web=True)
+    files = check_inventory(entries, STAGE_FILES, web=True)
     check_contents(files, lambda name: (stage / name).open("rb"), lock)
 
 
@@ -361,8 +346,7 @@ def audit_fpk(path, lock, source_manifest, supervisor_sha):
         entries, outer_members = tar_entries(outer)
         signed = any(name.startswith('META-INF/') for name in outer_members)
         require(os.environ.get('FPK_SIGN') != '1' or signed, '签名构建不得生成未签名 FPK')
-        check_inventory(entries, {name for name in SOURCE_FILES if not name.startswith("app/")}
-                        | {SUPERVISOR, "app.tgz"}, signed=signed)
+        check_inventory(entries, OUTER_FILES, signed=signed)
         if signed:
             verify_signature(outer, outer_members)
         with outer.extractfile(outer_members["manifest"]) as stream:
@@ -380,24 +364,90 @@ def audit_fpk(path, lock, source_manifest, supervisor_sha):
                 app_entries, app_members = tar_entries(app, prefix="app/", signed=signed)
                 if "app" not in app_members:
                     app_entries.append(("app", 0o755, True, 0))
-                app_files = check_inventory(app_entries, {name for name in SOURCE_FILES if name.startswith("app/")}
-                                            | APP_CONFIG_COPIES.keys() | {"app/www/index.html",
-                                            "app/kimi-web/index.html", "app/kimi-web/boot.js", "app/kimi-web/favicon.ico"}, web=True)
+                app_files = check_inventory(app_entries, APP_FILES, web=True)
                 check_contents(app_files, lambda name: app.extractfile(app_members[name]), lock)
         check_contents({name for name, member in outer_members.items() if member.isfile()},
                        lambda name: outer.extractfile(outer_members[name]), lock,
                        packed=True, supervisor_sha=supervisor_sha)
 
 
+def certificate_info(cert):
+    der = subprocess.run(['openssl', 'x509', '-outform', 'DER'], input=cert,
+                         capture_output=True, check=True).stdout
+    identity = subprocess.run(['openssl', 'x509', '-noout', '-subject', '-issuer'], input=cert,
+                              capture_output=True, check=True).stdout.decode('utf-8').splitlines()
+    return {'sha256': hashlib.sha256(der).hexdigest(), 'subject': identity[0].removeprefix('subject='),
+            'issuer': identity[1].removeprefix('issuer=')}
+
+
+def capability_report(path):
+    lock, source_manifest = check_sources()
+    audit_fpk(path, lock, source_manifest, supervisor_sha=None)
+    with tarfile.open(path, 'r:*') as outer:
+        members = {member.name: member for member in outer}
+        manifest = manifest_info(outer.extractfile(members['manifest']).read())
+        shared = json.loads(outer.extractfile(members['config/resource']).read())
+        with outer.extractfile(members['app.tgz']) as stream:
+            with tarfile.open(fileobj=stream, mode='r:gz') as app:
+                app_members = {member.name: member for member in app}
+                desktop = json.loads(app.extractfile(app_members['ui/config']).read())['.url']
+                wizards = {}
+                for name in ('install', 'upgrade', 'uninstall', 'config'):
+                    member = members.get(f'wizard/{name}')
+                    if member is None:
+                        continue
+                    steps = json.loads(outer.extractfile(member).read())
+                    wizards[name] = [item['field'] for step in steps for item in step['items'] if item.get('field')]
+                app_files = set(app_members)
+                packaged = set(members)
+                signed = 'META-INF/signature.json' in packaged
+                certificate = None
+                if signed:
+                    certificate = certificate_info(outer.extractfile(members['META-INF/developer.crt']).read())
+                return {
+                    'artifact': {'file': path.name, 'bytes': path.stat().st_size,
+                                 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'audit_passed': True},
+                    'application': {key: manifest.get(key) for key in (
+                        'appname', 'display_name', 'version', 'platform', 'os_min_version', 'install_dep_apps',
+                        'os_max_version', 'desktop_uidir', 'ctl_stop', 'checkport', 'disable_authorization_path')},
+                    'desktop_entries': [
+                        {'id': key, 'title': value.get('title'), 'url': value.get('url'),
+                         'gateway_prefix': value.get('gatewayPrefix'), 'gateway_socket': value.get('gatewaySocket'),
+                         'all_users': value.get('allUsers'), 'hidden': value.get('noDisplay', False),
+                         'access_permission': value.get('control', {}).get('accessPerm')}
+                        for key, value in desktop.items()],
+                    'permissions': {'api_scope': shared.get('api-scope'), 'data_shares': [
+                        item.get('name') for item in shared.get('data-share', {}).get('shares', [])]},
+                    'wizards': wizards,
+                    'packaged_components': {
+                        'management_page': 'www/index.html' in app_files,
+                        'native_kimi_web': 'kimi-web/index.html' in app_files,
+                        'fnos_project_picker_plugin': 'www/plugins/fnos/client.js' in app_files,
+                        'workspace_sandbox_launcher': 'cmd/kimi-code-sandbox' in packaged,
+                        'external_engine_installer': 'cmd/engine-store.py' in packaged,
+                        'bundled_kimi_engine': NATIVE in packaged,
+                        'lifecycle_hooks': [f'cmd/{name}' for name in ('main', 'install_init', 'install_callback',
+                            'upgrade_init', 'upgrade_callback', 'uninstall_init', 'uninstall_callback',
+                            'config_init', 'config_callback') if f'cmd/{name}' in packaged],
+                    },
+                    'signature': {'signed': signed, 'verification': 'passed' if signed else 'unsigned',
+                                 'certificate': certificate},
+                }
+
+
 def main():
-    parser = argparse.ArgumentParser(description="审计 Kimi Code 的包源码、打包目录或 fnOS FPK")
+    parser = argparse.ArgumentParser(description="审计 fnOS FPK 并探索实际包声明与包含的能力")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--static", action="store_true", help="仅审计包源码，默认模式")
     inputs.add_argument("--stage", type=Path, help="审计 fnpack 的打包目录")
+    inputs.add_argument("--capabilities", type=Path, metavar="FPK", help="完整审计 FPK 并输出其能力 JSON 报告")
     inputs.add_argument("fpk", type=Path, nargs="?", help="审计实际 FPK")
     parser.add_argument("--supervisor-sha", help="核对本次构建的 supervisor SHA-256")
     args = parser.parse_args()
     try:
+        if args.capabilities:
+            print(json.dumps(capability_report(args.capabilities), ensure_ascii=False, indent=2))
+            return 0
         lock, manifest = check_sources()
         if args.stage:
             require(args.stage.is_dir() and not args.stage.is_symlink(), "打包目录无效")

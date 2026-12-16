@@ -295,41 +295,150 @@ reject_mounts() {
     done < /proc/self/mountinfo
 }
 
+# All upgrade hooks hold the lifecycle lock, including while tar has a file open.
+cleanup_snapshot_temps() {
+    private_directory "$snapshots"
+    reject_mounts "$snapshots"
+    local file name LC_ALL=C
+    for file in "$snapshots"/.upgrade-*; do
+        name=${file##*/}
+        [[ $name =~ ^\.upgrade-[0-9]{8}T[0-9]{6}Z\.[A-Za-z0-9]{8}$ ]] || continue
+        [[ ! -L $file && -f $file && -O $file && $(stat -c '%a:%h' -- "$file") == 600:1 ]] || continue
+        rm -- "$file" || fail '无法清理中断的升级快照，升级已中止。'
+    done
+}
+
+# Only the selected legacy engine home can trigger migrate_legacy_home on boot.
+# Old, unselected homes may remain indefinitely. Never interpret their mere
+# presence as a reason to repeatedly compress the entire installation.
+needs_full_snapshot() {
+    [[ ! -d $private/kimi || -x ${cmd_dir:-/var/apps/kimicode/cmd}/kimi-code ]] && return 0
+    [[ -d $private/engine-homes && -f $private/state.json ]] || return 1
+    # Do not expose any field of state.json to the shell. On uncertainty fall
+    # back to the migration backup. Only an explicit 'keep' takes the fast path.
+    local plan
+    plan=$(python3 -I -B -c '
+import json, os, re, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+with (root / "state.json").open("rb") as f:
+    engine = json.loads(f.read(65537)).get("engine")
+if engine is None:
+    print("keep")
+elif isinstance(engine, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-(r[0-9]+|o1(-node(-basic)?|-native)?)", engine):
+    try:
+        os.lstat(root / "engine-homes" / engine)
+    except FileNotFoundError:
+        print("keep")
+' "$private" 2>/dev/null) || return 0
+    [[ $plan != keep ]]
+}
+
+check_snapshot_space() {
+    # The same sources and exclusions are used for estimation and archiving.
+    # Assume no compression, allow 5% for archive overhead and leave 64 MiB free.
+    local -n inputs=$1 omitted=$2
+    local size=0 available needed path
+    local -a options=()
+    # du matches suffixes as well. Prefix with ./ so only top-level paths match.
+    for path in "${omitted[@]}"; do options+=("--exclude=./$path"); done
+    if (( ${#inputs[@]} )); then
+        size=$(cd -- "$data_root" && du -sbxc "${options[@]}" -- "${inputs[@]/#/.\/}") ||
+            fail '无法读取待备份的应用数据，升级已中止。请检查私有数据目录的读取权限及存储状态。'
+        size=${size##*$'\n'}
+        size=${size%%[[:space:]]*}
+    fi
+    available=$(df -B1 --output=avail -- "$snapshots") || fail '无法检查快照目录可用空间，升级已中止。'
+    available=${available##*$'\n'}
+    [[ $size =~ ^[0-9]+$ && $available =~ ^[[:space:]]*([0-9]+)$ ]] || fail '无法确认升级所需空间，升级已中止。'
+    available=${BASH_REMATCH[1]}
+    needed=$((size + size / 20 + 64 * 1024 * 1024))
+    (( needed >= size && available >= needed )) ||
+        fail "升级快照空间不足，预计至少需要 $(((needed + 1048575) / 1048576)) MiB，可用 $((available / 1048576)) MiB。请释放应用所在存储空间后重试。"
+}
+
 snapshot_data() {
     [[ -e $private || -L $private ]] || return 0
     private_directory "$private"
-    private_directory "$snapshots"
     reject_mounts "$private"
-    reject_mounts "$snapshots"
+    cleanup_snapshot_temps
+    local mode=${1:-upgrade} suffix='' backup name path
+    local -a sources=() excludes=() options=()
+    for path in kimi engine-homes; do
+        [[ ! -L $private/$path && ( ! -e $private/$path || ( -d $private/$path && -r $private/$path && -x $private/$path ) ) ]] ||
+            fail '应用数据目录类型或权限异常，无法确认迁移范围。'
+    done
+    for path in state.json kimi/config.toml; do
+        [[ ! -L $private/$path && ( ! -e $private/$path || ( -f $private/$path && -r $private/$path ) ) ]] ||
+            fail '应用配置类型或权限异常，无法安全备份。'
+    done
+    if [[ $mode == manual ]] || needs_full_snapshot; then
+        sources=(private)
+        excludes=(private/kimi/cache private/kimi/tmp)
+        # Prior migration copies stay recoverable in place. Match only real,
+        # dated directories directly under private, not similarly named files.
+        for backup in "$private"/binding-migration-backup-* "$private"/kimi.{pre,failed}-system-migration-*; do
+            name=${backup##*/}
+            [[ $name =~ ^(binding-migration-backup|kimi\.(pre|failed)-system-migration)-[0-9]{8}-[0-9]{6}$ ]] || continue
+            [[ ! -L $backup && -d $backup ]] || continue
+            excludes+=("private/$name")
+        done
+        options=(--anchored "${excludes[@]/#/--exclude=}")
+    else
+        # The shell reuses engines and the shared home in place. Only include
+        # management settings, startup configuration and account settings.
+        suffix=.config
+        [[ ! -L $private/kimi/credentials && ( ! -e $private/kimi/credentials || -d $private/kimi/credentials ) ]] ||
+            fail '账号目录类型异常，无法安全备份。'
+        for path in state.json kimi/config.toml kimi/credentials; do
+            if [[ -e $private/$path ]]; then sources+=("private/$path"); fi
+        done
+        # An unused installation has no settings to archive or rotate.
+        (( ${#sources[@]} )) || return 0
+    fi
+    check_snapshot_space sources excludes
+    if [[ $mode == --check-only ]]; then return 0; fi
     local stamp temp archive
     stamp=$(date -u +%Y%m%dT%H%M%SZ) || fail '无法生成升级快照时间。'
     temp=$(mktemp -- "$snapshots/.upgrade-$stamp.XXXXXXXX") || fail '无法创建升级快照。'
-    archive="$snapshots/${temp##*/.}.tar.gz"
+    archive="$snapshots/${temp##*/.}$suffix.tar.gz"
+    if [[ $mode == manual ]]; then archive="$snapshots/manual-${temp##*/.upgrade-}.tar.gz"; fi
     if ! chmod '=0600' -- "$temp" ||
         ! tar --create --gzip --file="$temp" --directory="$data_root" --one-file-system \
-            --exclude=private/kimi/cache --exclude=private/kimi/tmp private 2>/dev/null ||
+            "${options[@]}" -- "${sources[@]}" 2>/dev/null ||
         ! tar --list --gzip --file="$temp" >/dev/null 2>&1 || ! sync -f -- "$temp" ||
         ! mv -T -- "$temp" "$archive" || ! sync -f -- "$snapshots"; then
         rm -f -- "$temp"
         fail '无法创建并保存私有数据快照，升级已中止。'
     fi
-    prune_snapshots
+    if [[ $mode == manual ]]; then
+        printf '已保存完整备份 %s\n' "$archive"
+    else
+        prune_snapshots "$archive"
+    fi
 }
 
 prune_snapshots() {
-    local snapshot name
+    # Keep the just-written snapshot even on a clock rollback or two upgrades
+    # in the same second. Reserve one of the three slots for the latest full
+    # migration archive so config-only upgrades cannot displace it.
+    local latest=$1 snapshot name full='' slots=2 LC_ALL=C
     local -a archives=()
-    shopt -s nullglob
     for snapshot in "$snapshots"/upgrade-*.tar.gz; do
         name=${snapshot##*/}
-        [[ $name =~ ^upgrade-[0-9]{8}T[0-9]{6}Z\.[A-Za-z0-9]{8}\.tar\.gz$ ]] || continue
+        [[ $name =~ ^upgrade-[0-9]{8}T[0-9]{6}Z\.[A-Za-z0-9]{8}(\.config)?\.tar\.gz$ ]] || continue
         [[ -f $snapshot && ! -L $snapshot && -O $snapshot ]] || fail '升级快照目录包含不安全的文件。'
+        [[ $snapshot != "$latest" ]] || continue
         archives+=("$snapshot")
+        if [[ $latest == *.config.tar.gz && $snapshot != *.config.tar.gz ]]; then full=$snapshot; fi
     done
-    shopt -u nullglob
-    (( ${#archives[@]} > 3 )) || return 0
-    mapfile -t archives < <(printf '%s\n' "${archives[@]}" | sort -r)
-    for snapshot in "${archives[@]:3}"; do
+    (( ${#archives[@]} > 2 )) || return 0
+    if [[ $full ]]; then slots=1; fi
+    local i
+    for ((i=${#archives[@]}-1; i>=0; i--)); do
+        snapshot=${archives[i]}
+        [[ $snapshot != "$full" ]] || continue
+        if (( slots > 0 )); then slots=$((slots - 1)); continue; fi
         rm -f -- "$snapshot" || fail '无法清理历史升级快照。'
     done
     sync -f -- "$snapshots" || fail '无法保存升级快照清理结果。'
@@ -372,14 +481,36 @@ lifecycle() {
     lock_lifecycle
     case "$1" in
         install) check_programs; prepare_shared_root; prepare_data ;;
-        upgrade-complete) check_programs; prepare_shared_root; prepare_data ;;
+        # An older upgrade_init may have left partial archives behind.
+        upgrade-complete) check_programs; prepare_shared_root; prepare_data; cleanup_snapshot_temps ;;
         start) prepare_shared_root; start_supervisor ;;
         stop) stop_supervisor ;;
         status)
             if read_identity && supervisor_alive && socket_ready; then return 0; fi
             return 3
             ;;
-        upgrade) stop_supervisor; snapshot_data; preserve_bundled_engine ;;
+        backup)
+            # An explicit, offline full backup. Never stop a running instance
+            # for this command. Hold the same file lock as Store::open as well
+            # as the lifecycle lock, even if the PID file is stale.
+            [[ -d $private && ! -L $private && -O $private ]] || fail '未找到可备份的应用私有目录。'
+            if read_identity && supervisor_alive; then fail '请先停止 Kimi Code 应用再进行完整备份。'; fi
+            local lock="$private/supervisor.lock"
+            if [[ -e $lock || -L $lock ]]; then
+                [[ -f $lock && ! -L $lock && -O $lock && $(stat -c %h -- "$lock") == 1 ]] || fail '管理服务锁文件无效。'
+                exec 8<"$lock"
+                flock -n -x 8 || fail '管理服务仍在运行，请先停止应用。'
+            fi
+            snapshot_data manual
+            ;;
+        upgrade)
+            # fnOS may already have stopped the old instance. If still running,
+            # catch preflight failures before stopping it, then recheck at rest.
+            if read_identity && supervisor_alive; then snapshot_data --check-only; fi
+            stop_supervisor
+            snapshot_data
+            preserve_bundled_engine
+            ;;
         uninstall)
             stop_supervisor
             if [[ ${TRIM_APP_STATUS:-UNINSTALL} == UNINSTALL && ${wizard_keep_data:-keep} == remove ]]; then

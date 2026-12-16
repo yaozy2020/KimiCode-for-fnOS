@@ -23,7 +23,7 @@ export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
 work=$(mktemp -d -- "$script_dir/.build.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 stage="$work/stage"
-mkdir -p -- "$stage" "$work/web" "$work/package"
+mkdir -p -- "$work/web" "$work/package"
 python3 "$project/tools/resolve-fnpack.py" --verify "$(command -v fnpack)" > "$work/fnpack.json" ||
     fail 'fnpack 身份校验失败。'
 
@@ -72,9 +72,9 @@ while IFS='=' read -r name value; do
     case $name in
         KIMI_SOURCE_COMMIT) kimi_commit=$value ;;
     esac
-done < "$script_dir/kimi-2.10.0.lock"
+done < "$script_dir/kimi-2.10.1.lock"
 [[ $kimi_commit =~ ^[0-9a-f]{40}$ ]] || fail '锁定文件缺少合法的 KIMI_SOURCE_COMMIT。'
-kimi_source=${KIMI_SOURCE_DIR:-$script_dir/out/kimi-code-src-2.10.0}
+kimi_source=${KIMI_SOURCE_DIR:-$script_dir/out/kimi-code-src-2.10.1}
 if [[ ! -d $kimi_source/.git ]]; then
     mkdir -p -- "${kimi_source%/*}"
     git clone --filter=blob:none --no-checkout https://github.com/MoonshotAI/kimi-code.git "$kimi_source" || fail '无法取得 Kimi 上游源码。'
@@ -88,11 +88,13 @@ patched() {
         && grep -q 'KIMI_CODE_BASE_PATH' -- "$kimi_source/apps/desktop/vite.web.config.ts" \
         && grep -q '/app/kimicode/web' -- "$kimi_source/packages/app-client/src/client/sessionRoute.ts" \
         && grep -q 'SOURCE_DATE_EPOCH' -- "$kimi_source/packages/vite-preset/src/index.ts" \
+        && grep -q 'kimiFnosProjects' -- "$kimi_source/apps/desktop/src/renderer/App.vue" \
+        && grep -q 'fnos-project-picker' -- "$kimi_source/packages/app-components/src/dialogs/WorkspaceEditDialog.vue" \
         && [[ -f $kimi_source/packages/vite-preset/vitest.config.ts ]]
 }
 patch_fingerprint=$(sha256sum -- "$project/patches/kimi-code-2.7.3-fnos-web.patch" \
     "$project/patches/kimi-code-2.7.3-fnos-web-tests.patch" \
-    "$project/patches/kimi-code-fnos-instance.patch" | sha256sum)
+    "$project/patches/kimi-code-fnos-instance.patch" "$project/patches/kimi-code-fnos-project.patch" | sha256sum)
 patch_fingerprint=${patch_fingerprint%% *}
 patch_marker="$kimi_source/.git/fnos-patch-fingerprint"
 cached_fingerprint=''
@@ -106,7 +108,7 @@ else
     git -C "$kimi_source" diff --quiet || fail 'Kimi 源码存在未审查的本地修改。'
     [[ ! -e $kimi_source/packages/app-client/test/sessionRoute.test.ts ]] || fail 'Kimi 测试补丁处于不完整状态。'
     for patch in kimi-code-2.7.3-fnos-web.patch kimi-code-2.7.3-fnos-web-tests.patch \
-        kimi-code-fnos-instance.patch; do
+        kimi-code-fnos-instance.patch kimi-code-fnos-project.patch; do
         git -C "$kimi_source" apply -- "$project/patches/$patch" || fail "无法应用 fnOS Web 补丁 $patch。"
     done
     patched || fail 'fnOS Web 补丁未完整生效。'
@@ -146,30 +148,8 @@ for asset in ('/app/kimicode/web/boot.js', '/app/kimicode/web/assets/', '/app/ki
         raise SystemExit(f'Kimi Web 入口缺少受控路径 {asset}')
 PY
 
-for size in 64 256; do
-    install -D -m 0644 -- "$project/app/ui/images/icon_$size.png" "$stage/app/ui/images/icon_$size.png"
-done
-install -m 0644 -- "$project/app/ui/images/icon_64.png" "$stage/ICON.PNG"
-install -m 0644 -- "$project/app/ui/images/icon_256.png" "$stage/ICON_256.PNG"
-install -m 0644 -- "$project/app/manifest" "$stage/manifest"
-install -m 0644 -- "$project/app/LICENSE.kimi-code" "$stage/LICENSE"
-install -m 0644 -- "$project/app/ui/config" "$stage/app/ui/config"
-for name in privilege resource; do
-    install -D -m 0644 -- "$project/app/config/$name" "$stage/config/$name"
-done
-for name in install upgrade uninstall; do
-    install -D -m 0644 -- "$project/wizard/$name" "$stage/wizard/$name"
-done
-for name in main install_init install_callback upgrade_init upgrade_callback uninstall_init \
-    uninstall_callback config_init config_callback kimi-code-managed kimi-code-sandbox; do
-    install -D -m 0755 -- "$project/cmd/$name" "$stage/cmd/$name"
-done
-install -m 0644 -- "$project/cmd/lifecycle" "$project/cmd/engine-store.py" "$project/cmd/runtime-environment.py" "$stage/cmd/"
-install -m 0755 -- "$rust_binary" "$stage/cmd/kimicode-supervisor"
-cp -a -- "$work/web/dist" "$stage/app/www"
-cp -a -- "$kimi_source/apps/desktop/web-dist" "$stage/app/kimi-web"
-find "$stage" -type d -exec chmod '=0755' -- {} +
-find "$stage/app/www" "$stage/app/kimi-web" -type f -exec chmod 0644 -- {} +
+python3 -B "$script_dir/fpk_layout.py" stage "$stage" "$rust_binary" \
+    "$work/web/node_modules/acorn" "$work/web/dist" "$kimi_source/apps/desktop/web-dist"
 "$script_dir/audit.sh" --stage "$stage"
 
 if [[ -n ${FPK_SIGN:-} ]]; then

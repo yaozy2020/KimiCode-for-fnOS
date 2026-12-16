@@ -10,9 +10,8 @@ sandbox_inside() {
     local root=$1 program=$2
     shift 2
     local -a projects=()
-    local source target device shared_tmp='' sandbox_path runtime_bins='' runtime_libs='' canonical suite
-    local -a runtime_roots=()
-    local -A mounted_runtimes=()
+    local source target device shared_tmp='' runtime_config canonical suite
+    local -a runtime_paths=()
     if [[ ${1:-} == --shared-tmp ]]; then
         shared_tmp=$2
         shift 2
@@ -42,25 +41,16 @@ sandbox_inside() {
         mount -o remount,bind,ro "$target"
     done
 
-    # Reuse only recognized runtime packages, never mount @appcenter wholesale.
-    shopt -s nullglob
-    runtime_roots=(/var/apps/{nodejs_v*,python3*,git,go,golang,rust,jdk*,java*,php8*}/target
-                   /vol*/@appcenter/{nodejs_v*,python3*,git,go,golang,rust,jdk*,java*,php8*})
-    shopt -u nullglob
-    for source in "${runtime_roots[@]}"; do
-        [[ -d $source/bin ]] || continue
-        canonical=$(realpath -e -- "$source") || continue
-        [[ $canonical =~ ^/vol[1-9][0-9]*/@appcenter/(nodejs_v[0-9]+|python3[0-9]*|git|go|golang|rust|jdk[0-9]*|java[0-9]*|php8[0-9]*)$ ]] || continue
-        [[ -z ${mounted_runtimes[$canonical]:-} ]] || continue
-        mounted_runtimes[$canonical]=1
+    # The same helper supplies PATH, LD_LIBRARY_PATH and allowed read-only roots
+    # for the environment check and project commands. Never evaluate its output.
+    runtime_config=$(/usr/bin/python3 -IB "${BASH_SOURCE[0]%/*}/runtime-environment.py" --sandbox-paths)
+    mapfile -t runtime_paths <<< "$runtime_config"
+    [[ -n ${runtime_paths[0]:-} ]] || fail '无法确定运行时路径'
+    for canonical in "${runtime_paths[@]:2}"; do
         target="$root$canonical"
         mkdir -p -- "$target"
         mount --bind "$canonical" "$target"
         mount -o remount,bind,ro "$target"
-        runtime_bins="$canonical/bin${runtime_bins:+:$runtime_bins}"
-        if [[ -d $canonical/lib ]]; then
-            runtime_libs="$canonical/lib${runtime_libs:+:$runtime_libs}"
-        fi
         # fnOS entry scripts use /var/apps/<suite>/target shebangs.
         suite=${canonical##*/}
         mkdir -p -- "$root/var/apps/$suite"
@@ -109,13 +99,9 @@ sandbox_inside() {
     /bin/umount -l /.oldroot
     rmdir /.oldroot
 
-    sandbox_path=/usr/local/bin:/usr/bin:/bin
-    if [[ -n $runtime_bins ]]; then
-        sandbox_path="$runtime_bins:$sandbox_path"
-    fi
     exec /usr/bin/env -i \
-        PATH="$sandbox_path" \
-        LD_LIBRARY_PATH="$runtime_libs" \
+        PATH="${runtime_paths[0]}" \
+        LD_LIBRARY_PATH="${runtime_paths[1]:-}" \
         HOME=/tmp/kimicode-fnos-home \
         TMPDIR=/tmp \
         USER=root \

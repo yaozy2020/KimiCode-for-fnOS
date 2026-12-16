@@ -24,9 +24,12 @@ export interface Status {
   kimi_version: string
   engine_installed: boolean
   error: string | null
+  native_web: boolean
+  web_source: 'npm' | 'native' | 'compatibility' | null
   workspace_available: boolean
   workspace_message: string | null
   setup_completed?: boolean
+  startup: 'follow' | 'manual'
 }
 
 export interface WebAccess {
@@ -347,16 +350,22 @@ export async function saveWebAccess(value: { enabled: boolean; port: number; aut
 
 export async function getStatus(): Promise<Status> {
   const { body, headers } = await request('/status')
-  const { owner, current_user, authenticated, service, project, projects, kimi_version, engine_installed, error, workspace_available, workspace_message, setup_completed } = object(body)
+  const { owner, current_user, authenticated, service, project, projects, kimi_version, engine_installed, error, native_web = false, web_source = null, workspace_available, workspace_message, setup_completed, startup = 'follow' } = object(body)
+  if (startup !== 'manual' && startup !== 'follow') throw new Error('无法读取启动方式，请刷新管理页。')
   if ((owner !== null && !isAccount(owner)) || typeof authenticated !== 'boolean' || !serviceStates.includes(service)
     || (project !== null && !isProject(project)) || !Array.isArray(projects) || !projects.every(isProject) || typeof kimi_version !== 'string' || typeof engine_installed !== 'boolean' || (error !== null && typeof error !== 'string')
-    || typeof workspace_available !== 'boolean' || (workspace_message !== null && typeof workspace_message !== 'string')) {
+    || (web_source !== null && web_source !== 'npm' && web_source !== 'native' && web_source !== 'compatibility')
+    || typeof native_web !== 'boolean' || typeof workspace_available !== 'boolean' || (workspace_message !== null && typeof workspace_message !== 'string')) {
     throw new Error('管理 API 返回了无效状态。请检查应用版本后刷新。')
   }
   const username = headers.get('X-Trim-Username')
   const uid = headers.get('X-Trim-Userid')
   const account = isAccount(current_user) ? current_user : uid && username ? { uid, username: decodeHeader(username) } : undefined
-  return { owner, current_user: account, authenticated, service: service as ServiceState, project, projects, kimi_version, engine_installed, error, workspace_available, workspace_message, setup_completed: setup_completed === true }
+  return { owner, current_user: account, authenticated, service: service as ServiceState, project, projects, kimi_version, engine_installed, error, native_web, web_source, workspace_available, workspace_message, setup_completed: setup_completed === true, startup }
+}
+
+export async function setStartup(startup: Status['startup']): Promise<void> {
+  await request('/service/startup', { startup })
 }
 
 function decodeHeader(value: string): string {
@@ -398,6 +407,10 @@ export async function startDevice(): Promise<DeviceStatus> {
 
 export async function setProject(path: string): Promise<void> {
   await request('/project', { path })
+}
+
+export async function renewProject(path: string): Promise<void> {
+  await request('/project', { path, renew_only: true })
 }
 
 export async function removeProject(path: string): Promise<void> {

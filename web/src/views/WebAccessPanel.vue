@@ -3,7 +3,8 @@ import { computed, ref, watch } from 'vue'
 import { errorMessage, getWebAccess, saveWebAccess, type WebAccess } from '../api'
 import ActionLink from '../components/ActionLink.vue'
 
-const props = defineProps<{ stopped: boolean }>()
+const props = defineProps<{ stopped: boolean; nativeWeb: boolean; canOpen?: boolean }>()
+const emit = defineEmits<{ changed: [] }>()
 const state = ref<WebAccess | null>(null)
 const port = ref(5494)
 const accessEnabled = ref(false)
@@ -56,6 +57,7 @@ async function save(): Promise<void> {
     port.value = state.value.port
     accessEnabled.value = state.value.enabled
     enabled.value = state.value.auth_enabled
+    emit('changed')
     notice.value = !accessEnabled.value ? '已关闭内网访问，旧登录会话和连接已失效。'
       : enabled.value ? '已启用内网工作台鉴权，旧登录会话已失效。' : '已开启免密内网访问，能连接此入口的人都可使用已授权工作区。'
   } catch (reason) {
@@ -82,13 +84,14 @@ watch(() => props.stopped, () => { void refresh() }, { immediate: true })
       </div>
       <template v-if="state?.listening_port">
         <div v-if="address" class="address-action">
-          <ActionLink :href="address" new-window>打开内网工作台</ActionLink>
+          <ActionLink v-if="!nativeWeb || canOpen" :href="address" new-window>{{ nativeWeb ? '打开原生 Web' : '打开内网工作台' }}</ActionLink>
           <code class="card-note action-address">{{ address }}</code>
         </div>
         <p v-else class="card-note">内网地址：<code class="action-address">http://NAS内网IP:{{ state.listening_port }}/app/kimicode/web/</code></p>
       </template>
       <p v-else-if="!loading && state && !state.error" class="card-note">{{ state.enabled ? '此运行环境未开启独立反代监听。' : '内网访问已关闭，开启并保存后才会监听端口。' }}</p>
-      <p class="card-note">飞牛网关入口沿用管理员身份，无需重复输入此密码；“从 NAS 选择”仍需从飞牛入口使用，普通附件上传不受影响。</p>
+      <p v-if="nativeWeb" class="card-note">原生二进制仅通过此端口使用自带 Web，不支持 NAS 文件选择和 Worktree。建议开启访问鉴权。</p>
+      <p v-else class="card-note">飞牛网关入口沿用管理员身份，无需重复输入此密码；“从 NAS 选择”仍需从飞牛入口使用，普通附件上传不受影响。</p>
       <details class="web-access-details" :open="stopped">
         <summary>
           <span>内网访问设置</span>

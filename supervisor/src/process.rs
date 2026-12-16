@@ -227,6 +227,7 @@ fn stat(pid: i32) -> Option<ProcessStat> {
 #[derive(Clone)]
 pub struct Upstream {
     pub instance: String,
+    pub native_web: bool,
     pub workspace_root: Option<PathBuf>,
     pub worktree_root: Option<PathBuf>,
     pub addr: SocketAddr,
@@ -250,6 +251,7 @@ impl Upstream {
         bearer.set_sensitive(true);
         Self {
             instance: "test-instance".into(),
+            native_web: false,
             workspace_root: None,
             worktree_root: None,
             addr,
@@ -318,6 +320,7 @@ impl Upstream {
                     .ok()?
                     .as_nanos()
             ),
+            native_web: false,
             workspace_root: None,
             worktree_root: None,
             addr,
@@ -418,7 +421,7 @@ impl Upstream {
         .map_err(|_| ())?
     }
 
-    async fn post_json(
+    pub(crate) async fn post_json(
         &self,
         path: &str,
         value: serde_json::Value,
@@ -614,11 +617,11 @@ pub async fn spawn_web(
     config: &Config,
     cwd: &Path,
     projects: &[PathBuf],
-    version: &str,
-    worktrees_supported: bool,
+    release: &crate::engines::Release,
 ) -> Result<(Group, Upstream), (&'static str, Option<Box<Group>>)> {
     configure_environment(config, projects).map_err(|_| ("无法配置项目隔离环境", None))?;
     let mut command = config.command().map_err(|_| ("尚未启用 Kimi Code", None))?;
+    let version = release.version.as_str();
     configure_search(&mut command, version);
     let mut group = Group::spawn(
         command
@@ -641,7 +644,10 @@ pub async fn spawn_web(
         let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
     });
     upstream.workspace_root = config.workspace_root.clone();
-    upstream.worktree_root = worktrees_supported.then(|| config.kimi_home.join("worktrees"));
+    upstream.native_web = release.native_web();
+    upstream.worktree_root = release
+        .worktrees_supported()
+        .then(|| config.kimi_home.join("worktrees"));
     if !upstream.health(Some(version)).await {
         return Err(("Kimi 实例身份、版本或健康检查失败", Some(Box::new(group))));
     }

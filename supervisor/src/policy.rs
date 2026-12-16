@@ -706,7 +706,7 @@ async fn replace_json(request: Request, value: Value) -> Result<(Request, Transf
     ))
 }
 
-fn authorized_path(projects: &[Project], raw: &str) -> Option<PathBuf> {
+pub(crate) fn authorized_path(projects: &[Project], raw: &str) -> Option<PathBuf> {
     if !Path::new(raw).is_absolute() {
         return None;
     }
@@ -1369,7 +1369,30 @@ async fn allowed_sessions(
         let Some(id) = item.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if item.get("host_id").is_none() && session_allowed(upstream, projects, id).await {
+        if id.is_empty()
+            || id.len() > 200
+            || id.bytes().any(|b| b.is_ascii_control())
+            || item.get("host_id").is_some()
+            || item.get("environment_id").is_some_and(|env| env != "fnos")
+        {
+            continue;
+        }
+        // A full row from the bound engine already supplies both paths. Use
+        // them for list visibility only, never seed the action/WS permission
+        // cache. Sparse projections and Worktrees still need the detail check.
+        let visible = match (
+            item["environment_id"].as_str(),
+            item["workspace_root"].as_str(),
+            item["environment_cwd"].as_str(),
+        ) {
+            (Some("fnos"), Some(root), Some(cwd)) if item["worktree"].is_null() => {
+                root == cwd
+                    && authorized_path(projects, root)
+                        .is_some_and(|p| p.to_str() == Some(cwd) && p.is_dir())
+            }
+            _ => session_allowed(upstream, projects, id).await,
+        };
+        if visible {
             allowed.push(item.clone());
         }
     }
@@ -1503,6 +1526,40 @@ mod tests {
             .body(Body::from(serde_json::to_vec(&value).unwrap()))
             .unwrap();
         prepare(app, upstream, path, request).await
+    }
+
+    #[tokio::test]
+    async fn full_session_rows_do_not_grant_action_access_or_require_detail_requests() {
+        let (root, app, upstream) = isolated_app().await;
+        let project = root.path().join("project");
+        let projects = app.projects().await.unwrap();
+        let row = json!({"id":"fresh", "archived":true, "environment_id":"fnos",
+            "environment_cwd":project, "workspace_root":project});
+        let mut items = vec![row.clone()];
+        for fields in [
+            json!({"environment_id":"local"}),
+            json!({"host_id":"remote"}),
+            json!({"id":""}),
+            json!({"workspace_root":root.path()}),
+            json!({"environment_cwd":root.path()}),
+            json!({"workspace_root":root.path(),"environment_cwd":root.path()}),
+            json!({"worktree":{"path":root.path()}}),
+            json!({"environment_cwd":null}),
+        ] {
+            let mut invalid = row.clone();
+            invalid
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            items.push(invalid);
+        }
+        assert_eq!(
+            allowed_sessions(&upstream, &projects, &items).await,
+            vec![row]
+        );
+        assert!(!upstream.sessions.lock().await.contains("fresh"));
+        assert!(!session_allowed(&upstream, &projects, "fresh").await);
+        assert!(allowed_sessions(&upstream, &[], &items).await.is_empty());
     }
 
     #[tokio::test]

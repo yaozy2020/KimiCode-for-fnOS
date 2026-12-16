@@ -23,11 +23,13 @@ use crate::{
     engines::{self, Engine, Release, Source},
     process::{self, Group, Upstream},
     proxy, static_files,
-    storage::{self, Account, Project, Saved, Store},
+    storage::{self, Account, Project, Saved, StartupMode, Store},
     web_access,
 };
 
 const MOUNT: &str = "/app/kimicode";
+const NATIVE_PROXY_REQUIRED: &str =
+    "原生版仅支持独立反代，请在「概览 → Kimi Web 内网访问」开启并保存，确认端口可用";
 const WORKSPACE: &str = "/app/kimicode/web/";
 const WORKSPACE_UNAVAILABLE: &str =
     "项目工具系统隔离与 Kimi Web 子路径适配尚未通过 fnOS 真机验收，生产工作台暂未开放";
@@ -289,6 +291,25 @@ impl App {
         })))
     }
 
+    pub async fn start_on_boot(&self) {
+        let operation = self.operation.clone().lock_owned().await;
+        {
+            let state = self.state.lock().await;
+            if state.saved.startup != StartupMode::Follow
+                || state.engine.is_none()
+                || state.saved.projects.is_empty()
+                || !matches!(state.service, Service::Stopped)
+            {
+                return;
+            }
+        }
+        if let Err(error) = start_locked(self.clone(), operation).await {
+            let mut state = self.state.lock().await;
+            state.log(format!("跟随应用启动失败，{}", error.message));
+            state.service = Service::Error("启动自检未通过，请检查工作台和工作区授权");
+        }
+    }
+
     async fn stop(&self, reason: Option<&'static str>) -> Result<(), ApiError> {
         let group = {
             let mut state = self.state.lock().await;
@@ -388,17 +409,16 @@ impl App {
                 .unwrap_or(false)
     }
 
-    async fn valid_project(&self, project: &Project) -> bool {
-        project.writable() && self.authorized(project).await
-    }
-
     async fn valid_projects(&self, projects: &[Project]) -> bool {
-        for project in projects {
-            if !self.valid_project(project).await {
-                return false;
-            }
+        if projects.is_empty() {
+            return true;
         }
-        true
+        let Ok(grants) = storage::folder_grants(&self.config).await else {
+            return false;
+        };
+        projects
+            .iter()
+            .all(|project| project.authorized && grants.covers(&project.path) && project.writable())
     }
 
     pub async fn projects(&self) -> Result<Vec<Project>, ApiError> {
@@ -575,6 +595,7 @@ pub fn router(app: App) -> Router {
         .route("/engines/remove", post(remove_engine))
         .route("/engines/cancel", post(cancel_engine))
         .route("/plugin/fnos/state", get(plugin_state))
+        .route("/plugin/fnos/projects", post(add_plugin_projects))
         .route("/plugin/fnos/file", post(plugin_file))
         .route("/providers", any(proxy::manage))
         .route("/providers:discover", post(discovery::discover))
@@ -586,6 +607,7 @@ pub fn router(app: App) -> Router {
             get(web_access::status).post(change_web_access),
         )
         .route("/project", post(project).delete(remove_project))
+        .route("/service/startup", post(set_startup))
         .route("/service/start", post(start))
         .route("/service/stop", post(stop))
         .route("/logs", get(logs))
@@ -943,11 +965,20 @@ async fn status(
         (state.saved.clone(), state.service, state.engine.clone())
     };
     let mut projects = Vec::new();
-    for project in &saved.projects {
-        projects.push(json!({"path": project.path, "writable": project.writable(), "authorized": app.authorized(project).await}));
+    if !saved.projects.is_empty() {
+        let grants = storage::folder_grants(&app.config).await.ok();
+        for project in &saved.projects {
+            let authorized =
+                project.authorized && grants.as_ref().is_some_and(|g| g.covers(&project.path));
+            projects.push(json!({"path": project.path, "writable": project.writable(), "authorized": authorized}));
+        }
     }
     let project = projects.first().cloned();
-    let workspace_available = engine.is_some() && app.config.workspace_available();
+    let native_web = engine
+        .as_ref()
+        .is_some_and(|engine| engine.release.native_web());
+    let proxy_ready = !native_web || app.web_access.listening().await;
+    let workspace_available = engine.is_some() && app.config.workspace_available() && proxy_ready;
     let setup_ready = workspace_available
         && matches!(service, Service::Running)
         && !saved.projects.is_empty()
@@ -955,15 +986,17 @@ async fn status(
             .iter()
             .all(|project| project["authorized"] == true && project["writable"] == true);
     if setup_ready && !saved.setup_completed {
-        let mut updated = saved.clone();
-        updated.setup_completed = true;
         let mut state = app.state.lock().await;
-        if save(&app, &mut state, updated).is_ok() {
+        let mut updated = state.saved.clone();
+        updated.setup_completed = true;
+        if matches!(state.service, Service::Running) && save(&app, &mut state, updated).is_ok() {
             state.log("初始化引导已完成，后续不再重复提示");
         }
     }
     let workspace_message = if engine.is_none() {
         Some(ENGINE_UNAVAILABLE)
+    } else if !proxy_ready {
+        Some(NATIVE_PROXY_REQUIRED)
     } else {
         (!workspace_available).then_some(WORKSPACE_UNAVAILABLE)
     };
@@ -971,12 +1004,19 @@ async fn status(
         "owner": saved.owner,
         "authenticated": engine.as_ref().is_some_and(|engine| device::authenticated(&engine.config.kimi_home)),
         "service": service.name(),
+        "startup": saved.startup,
         "project": project,
         "projects": projects,
         "kimi_version": engine.as_ref().map(|engine| engine.release.version.as_str()).unwrap_or_default(),
         "device_login": engine.as_ref().is_some_and(|engine| engine.release.device_login),
         "engine_installed": engine.is_some(),
         "error": service.error(),
+        "native_web": native_web,
+        "web_source": engine.as_ref().map(|engine| {
+            if native_web { "native" }
+            else if engine.config.workspace_root.as_deref().is_some_and(crate::npm_web::is_package) { "npm" }
+            else { "compatibility" }
+        }),
         "workspace_available": workspace_available,
         "workspace_message": workspace_message,
         "setup_completed": saved.setup_completed,
@@ -992,11 +1032,16 @@ async fn status(
 }
 
 async fn plugin_state(State(app): State<App>) -> Result<Json<serde_json::Value>, ApiError> {
-    let projects = app.state.lock().await.saved.projects.clone();
+    let (projects, instance) = {
+        let state = app.state.lock().await;
+        let instance = state.upstream.as_ref().map(|u| u.instance.clone());
+        (state.saved.projects.clone(), instance)
+    };
     let authorized = !projects.is_empty() && app.valid_projects(&projects).await;
     Ok(Json(json!({
         "paths": projects.iter().map(|project| project.path.as_path()).collect::<Vec<_>>(),
         "authorized": authorized,
+        "instance": instance.filter(|_| authorized),
     })))
 }
 
@@ -1115,6 +1160,11 @@ async fn engine_catalog(
 #[serde(deny_unknown_fields)]
 struct EngineChoice {
     id: String,
+    // Confirmation applies only to this switch and the number just shown.
+    #[serde(default)]
+    confirm_worktree_loss: Option<usize>,
+    // Explicit consent to interrupt only the running release shown in the dialog.
+    restart_from: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1233,91 +1283,131 @@ fn cleanup_download_temps(config: &Config) {
 
 async fn select_engine(
     State(app): State<App>,
+    Extension(caller): Extension<Account>,
     Json(choice): Json<EngineChoice>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
+    // Keep the entire operation alive even if the browser disconnects after stopping.
     tokio::spawn(async move {
         let _operation = app.operation.lock().await;
+        let restart = choice.restart_from.is_some();
         let project = {
             let state = app.state.lock().await;
-            if state
+            require_active(&state, &caller)?;
+            let current = state
                 .engine
                 .as_ref()
-                .is_some_and(|engine| engine.release.id == choice.id)
-            {
-                return Ok(StatusCode::NO_CONTENT);
-            }
-            if state.shutdown
-                || state.group.is_some()
-                || state.login.as_ref().is_some_and(|l| !l.finished())
+                .map(|engine| engine.release.id.as_str());
+            if restart
+                && (!matches!(state.service, Service::Running)
+                    || choice.restart_from.as_deref() != current)
             {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
-                    "请先结束任务、停止服务并完成设备登录，再切换版本",
+                    "当前版本或运行状态已改变，请刷新后重新确认切换",
+                ));
+            }
+            if current == Some(&choice.id) {
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            if !restart
+                && (state.group.is_some()
+                    || !matches!(state.service, Service::Stopped | Service::Error(_)))
+            {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "服务状态已改变，请刷新后确认是否停止并切换",
+                ));
+            }
+            if state.login.as_ref().is_some_and(|l| !l.finished()) {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "请先完成设备登录，再切换版本",
                 ));
             }
             state.saved.projects.clone()
         };
         let next = engines::resolve(&app.config, app.bundled.as_ref(), &choice.id)
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "所选版本尚未下载"))?;
-        // Precheck the target version against a temporary private copy of the
-        // shared home. The real home and the saved selection stay unchanged
-        // when any precheck step fails.
-        let temp = engines::precheck_home(&app.config)
-            .await
-            .map_err(|_| unavailable("无法准备版本预检数据，请检查剩余空间"))?;
-        let mut candidate = next.config.clone();
-        candidate.kimi_home = temp.path().to_path_buf();
-        // Every selection completes a spawn and WebSocket precheck. Before any
-        // project is selected it runs against a private temporary directory:
-        // the real project and the shared home stay untouched.
-        let probe = if project.is_empty() {
-            Some(
-                engines::probe_project(&app.config)
-                    .map_err(|_| unavailable("无法准备版本预检目录，请检查剩余空间"))?,
-            )
-        } else {
-            None
-        };
-        let verified = async {
-            if process::version(&candidate).await.as_deref() != Some(&next.release.version) {
-                return Err(unavailable("所选版本核验失败"));
+        if restart && next.release.native_web() && !app.web_access.listening().await {
+            return Err(ApiError::new(StatusCode::CONFLICT, NATIVE_PROXY_REQUIRED));
+        }
+        if restart {
+            app.stop(None).await?;
+        }
+        let mut result = select_stopped(&app, choice, project, next).await;
+        if restart {
+            // A failed probe or a Worktree prompt leaves the original selection in place.
+            if let Err(mut failure) = restart_checked(&app).await {
+                let context = match &result {
+                    Ok(response) if response.status().is_success() => {
+                        "已切换版本，但启动失败".to_owned()
+                    }
+                    Ok(_) => "未切换版本，原服务恢复失败".to_owned(),
+                    Err(error) => format!("{}。原服务恢复失败", error.message),
+                };
+                failure.message = format!("{context}，{}", failure.message).into();
+                return Err(failure);
             }
-            // Holds the opened project directory so its pinned /proc fd stays
-            // alive for the whole spawn and WebSocket precheck.
-            let mut directory = Vec::new();
-            let (project_path, cwd) = if !project.is_empty() {
-                if !app.valid_projects(&project).await {
-                    return Err(unavailable("工作区需要重新授权"));
-                }
-                for item in &project {
-                    let opened = item
-                        .open_writable()
-                        .map_err(|_| unavailable("工作区不可访问"))?;
-                    directory.push(opened);
-                }
-                let cwd = storage::pinned_path(&directory[0]);
-                let paths = project
-                    .iter()
-                    .map(|item| item.path.clone())
-                    .collect::<Vec<_>>();
-                (paths, cwd)
-            } else {
-                let path = probe
-                    .as_ref()
-                    .map(|temp| temp.path().to_path_buf())
-                    .expect("probe project prepared");
-                let cwd = path.clone();
-                (vec![path], cwd)
-            };
-            let (group, upstream) = match process::spawn_web(
-                &candidate,
-                &cwd,
-                &project_path,
-                &next.release.version,
-                next.release.worktrees_supported(),
-            )
-            .await
-            {
+            if let Err(error) = &mut result {
+                error.message = format!("{}。原服务已恢复运行。", error.message).into();
+            }
+        }
+        result
+    })
+    .await
+    .map_err(|_| unavailable("版本切换中断"))?
+}
+
+async fn select_stopped(
+    app: &App,
+    choice: EngineChoice,
+    project: Vec<Project>,
+    next: Engine,
+) -> Result<Response, ApiError> {
+    // Precheck the target version against a temporary private copy of the
+    // shared home. The real home and the saved selection stay unchanged
+    // when any precheck step fails.
+    let temp = engines::precheck_home(&app.config).await.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::StorageFull {
+            unavailable("版本预检空间不足，已保留当前版本。请释放应用所在存储空间后重试")
+        } else {
+            unavailable("无法准备版本预检数据，请检查目录权限和剩余空间")
+        }
+    })?;
+    let mut candidate = next.config.clone();
+    candidate.kimi_home = temp.path().to_path_buf();
+    // Never create a trial session in a user's project.
+    let probe = engines::probe_project(&app.config)
+        .map_err(|_| unavailable("无法准备版本预检目录，请检查剩余空间"))?;
+    let verified = async {
+        if process::version(&candidate).await.as_deref() != Some(&next.release.version) {
+            return Err(unavailable("所选版本核验失败"));
+        }
+        // Holds the opened project directory so its pinned /proc fd stays
+        // alive for the whole spawn and WebSocket precheck.
+        let mut directory = Vec::new();
+        let (mut project_path, cwd) = if !project.is_empty() {
+            if !app.valid_projects(&project).await {
+                return Err(unavailable("工作区需要重新授权"));
+            }
+            for item in &project {
+                let opened = item
+                    .open_writable()
+                    .map_err(|_| unavailable("工作区不可访问"))?;
+                directory.push(opened);
+            }
+            let cwd = storage::pinned_path(&directory[0]);
+            let paths = project
+                .iter()
+                .map(|item| item.path.clone())
+                .collect::<Vec<_>>();
+            (paths, cwd)
+        } else {
+            (Vec::new(), probe.path().to_path_buf())
+        };
+        project_path.push(probe.path().to_path_buf());
+        let (group, upstream) =
+            match process::spawn_web(&candidate, &cwd, &project_path, &next.release).await {
                 Ok(instance) => instance,
                 Err((message, group)) => {
                     app.state.lock().await.group = group.map(|g| *g);
@@ -1325,34 +1415,46 @@ async fn select_engine(
                     return Err(unavailable(message));
                 }
             };
-            let websocket_ok = proxy::probe_websocket(&upstream).await;
-            upstream.closed.cancel();
-            app.state.lock().await.group = Some(group);
-            app.stop(None).await?;
-            let project_ok = app.valid_projects(&project).await;
-            if !websocket_ok || !project_ok {
-                return Err(unavailable(
-                    "目标工作台连接或项目授权核验失败，已保留原版本",
-                ));
-            }
-            Ok(())
+        // Collect errors before teardown. No failure or confirmation path
+        // may leave the candidate process running against a deleted home.
+        let checked = if proxy::probe_websocket(&upstream).await {
+            crate::compatibility::precheck(&upstream, probe.path(), &project, &app.config.kimi_home)
+                .await
+        } else {
+            Err("目标工作台连接核验失败，已保留原版本")
+        };
+        upstream.closed.cancel();
+        app.state.lock().await.group = Some(group);
+        app.stop(None).await?;
+        let affected = checked.map_err(unavailable)?;
+        if !app.valid_projects(&project).await {
+            return Err(unavailable("项目授权核验失败，已保留原版本"));
         }
-        .await;
-        drop(probe);
-        drop(temp);
-        verified?;
-        let mut state = app.state.lock().await;
-        let mut saved = state.saved.clone();
-        saved.engine = Some(choice.id);
-        save(&app, &mut state, saved)?;
-        state.engine = Some(next);
-        state.login = None;
-        state.service = Service::Stopped;
-        state.log("已启用所选服务版本");
-        Ok(StatusCode::NO_CONTENT)
-    })
-    .await
-    .map_err(|_| unavailable("版本切换中断"))?
+        Ok(affected)
+    }
+    .await;
+    drop(probe);
+    drop(temp);
+    let affected = verified?;
+    if !next.release.worktrees_supported()
+        && affected > 0
+        && choice.confirm_worktree_loss != Some(affected)
+    {
+        return Ok((StatusCode::CONFLICT, Json(json!({
+                "code": "worktree_confirmation_required",
+                "affected_sessions": affected,
+                "error": format!("目标版本不支持 Worktree，切换后有 {affected} 个相关会话暂时无法打开。项目文件会保留，可切回已适配版本。")
+            }))).into_response());
+    }
+    let mut state = app.state.lock().await;
+    let mut saved = state.saved.clone();
+    saved.engine = Some(choice.id);
+    save(app, &mut state, saved)?;
+    state.engine = Some(next);
+    state.login = None;
+    state.service = Service::Stopped;
+    state.log("已启用所选服务版本");
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[derive(Deserialize)]
@@ -1361,10 +1463,18 @@ struct Pick {
     path: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveProject {
+    path: String,
+    #[serde(default)]
+    renew_only: bool,
+}
+
 async fn project(
     State(app): State<App>,
     Extension(caller): Extension<Account>,
-    Json(pick): Json<Pick>,
+    Json(pick): Json<SaveProject>,
 ) -> Result<StatusCode, ApiError> {
     // Once accepted, finish the operation even if a browser tab is closed.
     tokio::spawn(async move {
@@ -1372,6 +1482,24 @@ async fn project(
         require_active(&*app.state.lock().await, &caller)?;
         let selected = Project::select(&pick.path, &app.config)
             .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error))?;
+        // A callback may arrive after removal, or after a path became a symlink.
+        // Check the exact saved path under the same operation lock as removal.
+        let existing = app
+            .state
+            .lock()
+            .await
+            .saved
+            .projects
+            .iter()
+            .position(|current| current.path == selected.path);
+        if pick.renew_only
+            && (existing.is_none() || selected.path.to_str() != Some(pick.path.as_str()))
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "原工作区已移除或路径已改变，请重新选择目录",
+            ));
+        }
         let authorized = storage::authorized(&selected.path, &app.config)
             .await
             .map_err(|_| unavailable("无法向飞牛核对目录授权"))?;
@@ -1389,21 +1517,15 @@ async fn project(
         }
         {
             let state = app.state.lock().await;
-            if state.saved.projects.iter().any(|current| {
-                current.path == selected.path
-                    && current.device == selected.device
+            if let Some(index) = existing {
+                let current = &state.saved.projects[index];
+                if current.device == selected.device
                     && current.inode == selected.inode
                     && current.authorized
-            }) {
-                return Ok(StatusCode::NO_CONTENT);
-            }
-            if !state
-                .saved
-                .projects
-                .iter()
-                .any(|current| current.path == selected.path)
-                && state.saved.projects.len() >= 16
-            {
+                {
+                    return Ok(StatusCode::NO_CONTENT);
+                }
+            } else if state.saved.projects.len() >= 16 {
                 return Err(ApiError::new(StatusCode::CONFLICT, "最多授权 16 个工作区"));
             }
         }
@@ -1414,10 +1536,11 @@ async fn project(
         let selected_path = selected.path.clone();
         let mut state = app.state.lock().await;
         let mut saved = state.saved.clone();
-        saved
-            .projects
-            .retain(|current| current.path != selected_path);
-        saved.projects.push(selected);
+        if let Some(index) = existing {
+            saved.projects[index] = selected;
+        } else {
+            saved.projects.push(selected);
+        }
         save(&app, &mut state, saved)?;
         state.log(format!("工作区授权已保存：{}", selected_path.display()));
         Ok(StatusCode::NO_CONTENT)
@@ -1502,23 +1625,222 @@ fn save(app: &App, state: &mut Runtime, saved: Saved) -> Result<(), ApiError> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginProjects {
+    instance: String,
+    paths: Vec<String>,
+    #[serde(default)]
+    renew: Vec<String>,
+}
+
+async fn add_plugin_projects(
+    State(app): State<App>,
+    Extension(caller): Extension<Account>,
+    Json(input): Json<PluginProjects>,
+) -> Result<StatusCode, ApiError> {
+    // Keep the stop, save and restart together even if the workbench disconnects.
+    tokio::spawn(async move {
+        let operation = app.operation.clone().lock_owned().await;
+        let mut saved = {
+            let state = app.state.lock().await;
+            require_active(&state, &caller)?;
+            if state
+                .upstream
+                .as_ref()
+                .is_none_or(|u| u.instance != input.instance)
+            {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "工作台实例已变化，请刷新页面",
+                ));
+            }
+            state.saved.clone()
+        };
+        if !(1..=16).contains(&(input.paths.len() + input.renew.len())) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "请选择 1 至 16 个目录",
+            ));
+        }
+        let previous = saved.projects.len();
+        let mut replaced = false;
+        for raw in input.renew.iter().chain(&input.paths) {
+            let project = Project::select(raw, &app.config)
+                .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error))?;
+            if project.path.to_str() != Some(raw.as_str()) {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, "请直接选择真实目录"));
+            }
+            let renewal = input.renew.contains(raw);
+            if !renewal
+                && saved
+                    .projects
+                    .iter()
+                    .any(|p| project.path.starts_with(&p.path))
+            {
+                continue;
+            }
+            if !app.authorized(&project).await || !project.check_write() {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "请检查飞牛目录授权和读写权限",
+                ));
+            }
+            if renewal {
+                let current = saved
+                    .projects
+                    .iter_mut()
+                    .find(|p| p.path == project.path)
+                    .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "原工作区已移除"))?;
+                replaced |= current.device != project.device
+                    || current.inode != project.inode
+                    || !current.authorized;
+                *current = project;
+            } else {
+                saved.projects.push(project);
+            }
+        }
+        if saved.projects.len() > 16 {
+            return Err(ApiError::new(StatusCode::CONFLICT, "最多授权 16 个工作区"));
+        }
+        if !app.valid_projects(&saved.projects).await {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "请在控制面板重新授权失效目录",
+            ));
+        }
+        if !replaced && saved.projects.len() == previous {
+            return Ok(StatusCode::NO_CONTENT);
+        }
+        app.stop(None).await?;
+        if !app.valid_projects(&saved.projects).await {
+            return Err(unavailable(
+                "目录已发生变化，未新增授权，请在控制面板检查并启动服务",
+            ));
+        }
+        {
+            let mut state = app.state.lock().await;
+            saved.setup_completed = state.saved.setup_completed;
+            save(&app, &mut state, saved)?;
+            state.log("已从工作台新增目录授权，正在重启服务");
+        }
+        start_locked(app, operation).await
+    })
+    .await
+    .map_err(|_| unavailable("工作区授权中断"))?
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartupChoice {
+    startup: StartupMode,
+}
+
+async fn set_startup(
+    State(app): State<App>,
+    Extension(caller): Extension<Account>,
+    Json(choice): Json<StartupChoice>,
+) -> Result<StatusCode, ApiError> {
+    let _operation = app.operation.lock().await;
+    let mut state = app.state.lock().await;
+    require_active(&state, &caller)?;
+    if state.engine.is_none() {
+        return Err(ApiError::new(StatusCode::CONFLICT, ENGINE_UNAVAILABLE));
+    }
+    if state.saved.startup != choice.startup {
+        let mut saved = state.saved.clone();
+        saved.startup = choice.startup;
+        save(&app, &mut state, saved)?;
+        state.log(match choice.startup {
+            StartupMode::Follow => "Kimi 已设为跟随应用启动",
+            StartupMode::Manual => "Kimi 已设为手动启动",
+        });
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn start(
     State(app): State<App>,
     Extension(caller): Extension<Account>,
 ) -> Result<StatusCode, ApiError> {
-    // Serialize starts, stops, project switches and the process health monitor.
     let operation = app.operation.clone().lock_owned().await;
+    require_active(&*app.state.lock().await, &caller)?;
+    start_locked(app, operation).await
+}
+
+async fn startup_check(app: &App, engine: &Engine) -> Result<(), &'static str> {
+    let report = engines::helper(&app.config, "environment", &[])
+        .await
+        .map_err(|_| "启动自检失败，请在服务版本页重新探测本机环境")?;
+    if report["sandbox_status"] != "verified" {
+        return Err("项目沙箱自检未通过，请检查系统隔离环境");
+    }
+    if engine.release.runtime.as_deref() == Some("node")
+        && report["node_installer"]["available"] != true
+    {
+        return Err("Node.js 自检未通过，请安装或启用 Node.js 24.16 及以上版本");
+    }
+    if process::version(&engine.config).await.as_deref() != Some(&engine.release.version) {
+        return Err("Kimi 服务版本自检未通过，请检查已启用的版本");
+    }
+    Ok(())
+}
+
+async fn start_locked(
+    app: App,
+    operation: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<StatusCode, ApiError> {
+    let Some(prepared) = prepare_start(&app).await? else {
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    tokio::spawn(async move {
+        let _operation = operation;
+        launch_checked(&app, prepared).await;
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
+// During a switch the caller already owns the operation lock. Wait for health
+// before acknowledging success or asking for a second confirmation.
+async fn restart_checked(app: &App) -> Result<(), ApiError> {
+    if let Some(prepared) = prepare_start(app).await? {
+        launch_checked(app, prepared).await;
+    }
+    match app.state.lock().await.service {
+        Service::Running => Ok(()),
+        Service::Error(reason) => Err(unavailable(reason)),
+        _ => Err(unavailable("未通过服务健康检查")),
+    }
+}
+
+struct PreparedStart {
+    projects: Vec<Project>,
+    directories: Vec<std::fs::File>,
+}
+
+async fn prepare_start(app: &App) -> Result<Option<PreparedStart>, ApiError> {
+    let proxy_ready = app.web_access.listening().await;
     let projects = {
         let state = app.state.lock().await;
-        require_active(&state, &caller)?;
+        if state.shutdown {
+            return Err(unavailable("管理服务正在关闭"));
+        }
         if state.engine.is_none() {
             return Err(unavailable(ENGINE_UNAVAILABLE));
         }
         if !app.config.workspace_available() {
             return Err(unavailable(WORKSPACE_UNAVAILABLE));
         }
+        if !proxy_ready
+            && state
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.release.native_web())
+        {
+            return Err(ApiError::new(StatusCode::CONFLICT, NATIVE_PROXY_REQUIRED));
+        }
         if matches!(state.service, Service::Running) {
-            return Ok(StatusCode::NO_CONTENT);
+            return Ok(None);
         }
         if state.group.is_some() {
             return Err(unavailable("请先确认上一次 Kimi 实例已停止"));
@@ -1550,47 +1872,55 @@ async fn start(
         return Err(ApiError::new(StatusCode::CONFLICT, "请先完成设备登录"));
     }
     state.service = Service::Starting;
-    state.log("正在启动 Kimi");
-    drop(state);
-    tokio::spawn(async move {
-        let _operation = operation;
-        let cwd = storage::pinned_path(&directories[0]);
-        let project_paths = projects
-            .iter()
-            .map(|project| project.path.clone())
-            .collect::<Vec<_>>();
-        let Some(engine) = app.state.lock().await.engine.clone() else {
-            return;
-        };
-        let result = process::spawn_web(
-            &engine.config,
-            &cwd,
-            &project_paths,
-            &engine.release.version,
-            engine.release.worktrees_supported(),
-        )
-        .await;
-        drop(directories);
-        match result {
-            Ok((group, upstream)) if app.valid_projects(&projects).await => {
-                let mut state = app.state.lock().await;
-                state.group = Some(group);
-                state.upstream = Some(upstream);
-                state.service = Service::Running;
-                state.log("Kimi 实例已通过健康检查");
-            }
-            Ok((group, upstream)) => {
-                upstream.closed.cancel();
-                app.state.lock().await.group = Some(group);
-                let _ = app.stop(Some("Kimi 启动期间项目授权或访问权限失效")).await;
-            }
-            Err((message, group)) => {
-                app.state.lock().await.group = group.map(|group| *group);
-                let _ = app.stop(Some(message)).await;
-            }
+    state.log("正在自检 Kimi 服务版本和项目沙箱");
+    Ok(Some(PreparedStart {
+        projects,
+        directories,
+    }))
+}
+
+async fn launch_checked(app: &App, prepared: PreparedStart) {
+    let PreparedStart {
+        projects,
+        directories,
+    } = prepared;
+    let cwd = storage::pinned_path(&directories[0]);
+    let project_paths = projects
+        .iter()
+        .map(|project| project.path.clone())
+        .collect::<Vec<_>>();
+    let Some(engine) = app.state.lock().await.engine.clone() else {
+        return;
+    };
+    if let Err(reason) = startup_check(app, &engine).await {
+        let _ = app.stop(Some(reason)).await;
+        return;
+    }
+    if !app.valid_projects(&projects).await {
+        let _ = app.stop(Some("启动自检期间工作区授权或访问权限失效")).await;
+        return;
+    }
+    app.state.lock().await.log("自检通过，正在启动 Kimi");
+    let result = process::spawn_web(&engine.config, &cwd, &project_paths, &engine.release).await;
+    drop(directories);
+    match result {
+        Ok((group, upstream)) if app.valid_projects(&projects).await => {
+            let mut state = app.state.lock().await;
+            state.group = Some(group);
+            state.upstream = Some(upstream);
+            state.service = Service::Running;
+            state.log("Kimi 实例已通过健康检查");
         }
-    });
-    Ok(StatusCode::ACCEPTED)
+        Ok((group, upstream)) => {
+            upstream.closed.cancel();
+            app.state.lock().await.group = Some(group);
+            let _ = app.stop(Some("Kimi 启动期间项目授权或访问权限失效")).await;
+        }
+        Err((message, group)) => {
+            app.state.lock().await.group = group.map(|group| *group);
+            let _ = app.stop(Some(message)).await;
+        }
+    }
 }
 
 async fn stop(

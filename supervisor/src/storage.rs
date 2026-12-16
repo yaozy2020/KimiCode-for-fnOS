@@ -50,6 +50,16 @@ pub struct Saved {
     pub web_access: crate::web_access::Settings,
     #[serde(default)]
     pub setup_completed: bool,
+    #[serde(default)]
+    pub startup: StartupMode,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StartupMode {
+    #[default]
+    Follow,
+    Manual,
 }
 
 pub struct Store {
@@ -282,16 +292,30 @@ fn forbidden(path: &Path, config: &Config) -> bool {
             .is_some_and(|home| home.starts_with(path))
 }
 
-pub async fn authorized(path: &Path, config: &Config) -> Result<bool, ()> {
-    if config.development() {
-        return Ok(true);
+// One gateway response already describes every shared folder. Keep it only
+// for this check, never across requests, WS events or monitoring ticks.
+pub struct FolderGrants(Vec<PathBuf>);
+
+impl FolderGrants {
+    pub fn covers(&self, path: &Path) -> bool {
+        self.0.iter().any(|entry| path.starts_with(entry))
     }
-    tokio::time::timeout(Duration::from_secs(3), fnos_authorized(path))
+}
+
+pub async fn authorized(path: &Path, config: &Config) -> Result<bool, ()> {
+    Ok(folder_grants(config).await?.covers(path))
+}
+
+pub async fn folder_grants(config: &Config) -> Result<FolderGrants, ()> {
+    if config.development() {
+        return Ok(FolderGrants(vec![PathBuf::from("/")]));
+    }
+    tokio::time::timeout(Duration::from_secs(3), fnos_folders())
         .await
         .map_err(|_| ())?
 }
 
-async fn fnos_authorized(path: &Path) -> Result<bool, ()> {
+async fn fnos_folders() -> Result<FolderGrants, ()> {
     #[derive(Deserialize)]
     struct Paths {
         paths: Vec<PathBuf>,
@@ -337,12 +361,84 @@ async fn fnos_authorized(path: &Path) -> Result<bool, ()> {
     if reply.code != 0 {
         return Err(());
     }
-    Ok(reply
-        .data
-        .ok_or(())?
-        .paths
-        .into_iter()
-        .filter(|entry| entry.is_absolute())
-        .filter_map(|entry| fs::canonicalize(entry).ok())
-        .any(|entry| path.starts_with(entry)))
+    Ok(FolderGrants(
+        reply
+            .data
+            .ok_or(())?
+            .paths
+            .into_iter()
+            .filter(|entry| entry.is_absolute())
+            .filter_map(|entry| fs::canonicalize(entry).ok())
+            .collect(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Listen;
+
+    #[test]
+    fn folder_grants_are_component_scoped_and_revocation_is_immediate() {
+        let first = FolderGrants(vec!["/share/a".into(), "/share/b".into()]);
+        let next = FolderGrants(vec!["/share/b".into()]);
+        assert!(first.covers(Path::new("/share/a/sub")));
+        assert!(!first.covers(Path::new("/share/ab")));
+        assert!(!next.covers(Path::new("/share/a/sub")));
+        assert!(next.covers(Path::new("/share/b")));
+        assert!(!FolderGrants(vec![]).covers(Path::new("/share/b")));
+    }
+
+    fn fixture() -> (tempfile::TempDir, Config, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let data = private_dir(&root.path().join("data")).unwrap();
+        let kimi_home = private_dir(&data.join("kimi")).unwrap();
+        let project = root.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let config = Config {
+            listen: Listen::Development("127.0.0.1:0".parse().unwrap()),
+            data,
+            kimi_home,
+            binary: None,
+            static_root: None,
+            workspace_root: None,
+            sandbox: None,
+            executor: None,
+            public_origin: None,
+            package_root: None,
+            web_listen: None,
+        };
+        (root, config, project)
+    }
+
+    #[test]
+    fn opening_new_store_does_not_grant_project_access() {
+        let (_root, config, project) = fixture();
+        let (store, mut saved) = Store::open(&config.data).unwrap();
+        assert!(saved.projects.is_empty());
+        saved
+            .projects
+            .push(Project::select(project.to_str().unwrap(), &config).unwrap());
+        store.write(&saved).unwrap();
+        drop(store);
+        let (_store, restored) = Store::open(&config.data).unwrap();
+        assert_eq!(restored.projects.len(), 1);
+        assert_eq!(restored.projects[0].path, project);
+        assert!(restored.projects[0].authorized);
+        assert!(restored.projects[0].check_write());
+    }
+
+    #[test]
+    fn project_selection_rejects_private_directories_including_aliases() {
+        let (root, config, _) = fixture();
+        let link = root.path().join("private-link");
+        std::os::unix::fs::symlink(&config.data, &link).unwrap();
+        for path in [&link, &config.data] {
+            assert_eq!(
+                Project::select(path.to_str().unwrap(), &config).err(),
+                Some("不能选择系统目录、应用私有目录或凭证目录")
+            );
+        }
+        assert!(!config.data.join("state.json").exists());
+    }
 }

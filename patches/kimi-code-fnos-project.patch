@@ -1,0 +1,236 @@
+diff --git a/packages/app-components/src/dialogs/WorkspaceEditDialog.vue b/packages/app-components/src/dialogs/WorkspaceEditDialog.vue
+--- a/packages/app-components/src/dialogs/WorkspaceEditDialog.vue
++++ b/packages/app-components/src/dialogs/WorkspaceEditDialog.vue
+@@ -1,5 +1,5 @@
+ <script setup lang="ts">
+-import { computed, nextTick, ref, watch } from 'vue';
++import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+ import { useI18n } from 'vue-i18n';
+ import type { AppHost } from '@moonshot-ai/app-core/api';
+ import { basename, hostDisplayName, hostDisplayState, isHostBlocked, nativePath, workspaceRootKey } from '@moonshot-ai/app-core/lib';
+@@ -18,6 +18,11 @@
+     initialDirs?: string[];
+     initialHostId?: string;
+     pick: () => Promise<string[]>;
++    panel?: {
++      panelDirectories: () => Promise<{ path: string; usable: boolean }[]>;
++      pickDirectories: (path: string | undefined, signal: AbortSignal) => Promise<string[]>;
++      prepareProject: (draft: { name: string; dirs: string[] }, picked: string[], renewed: string[], progress: (message: string) => void) => Promise<boolean>;
++    };
+     pickRemote?: (hostId: string, path: string) => Promise<string[]>;
+     hosts?: AppHost[];
+     manageHosts?: () => void;
+@@ -170,6 +175,60 @@
+   prefillNameFromDirs();
+ }
+ 
++const panelActive = computed(() => props.mode === 'create' && hostId.value === undefined && props.panel !== undefined);
++const panelDirs = ref<{ path: string; usable: boolean }[]>([]);
++const picked = new Set<string>();
++const renewed = new Set<string>();
++const panelError = ref('');
++const panelProgress = ref('');
++const preparing = ref(false);
++const controller = new AbortController();
++onUnmounted(() => controller.abort());
++
++async function refreshPanel(): Promise<void> {
++  if (!props.panel) return;
++  try {
++    panelDirs.value = await props.panel.panelDirectories();
++  } catch {
++    panelError.value = '无法读取控制面板授权，请刷新工作台。';
++  }
++}
++
++watch(panelActive, active => {
++  if (active) void refreshPanel();
++}, { immediate: true });
++
++function panelLabel(path: string): string {
++  if (panelDirs.value.some(item => item.usable && (path === item.path || path.startsWith(item.path + '/')))) return '控制面板已授权';
++  if (renewed.has(path)) return '重新授权 · 待更新';
++  if (panelDirs.value.some(item => item.path === path)) return '授权失效';
++  return picked.has(path) ? '新授权 · 待加入控制面板' : '需从飞牛新增授权';
++}
++
++function choosePanelDir(event: Event): void {
++  const select = event.target;
++  if (!(select instanceof HTMLSelectElement) || !select.value) return;
++  appendDirs([select.value]);
++  select.value = '';
++}
++
++async function pickPanel(path?: string): Promise<void> {
++  if (!props.panel || picking.value || props.busy || importing.value) return;
++  panelError.value = '';
++  picking.value = true;
++  try {
++    const selected = await props.panel.pickDirectories(path, controller.signal);
++    if (selected.length === 0) return;
++    for (const dir of selected) (path ? renewed : picked).add(dir);
++    appendDirs(selected);
++    await refreshPanel();
++  } catch (error) {
++    panelError.value = error instanceof Error ? error.message : '无法打开飞牛目录选择器。';
++  } finally {
++    picking.value = false;
++  }
++}
++
+ async function addDirectory(): Promise<void> {
+   if (props.busy || picking.value || importing.value || selectedHostBlocked.value) return;
+   const target = hostId.value;
+@@ -235,12 +294,27 @@
+ }
+ 
+ const canSubmit = computed(
+-  () => !props.busy && !picking.value && !importing.value && !selectedHostBlocked.value && dirs.value.length > 0 && name.value.trim().length > 0,
++  () => !preparing.value && !props.busy && !picking.value && !importing.value && !selectedHostBlocked.value && dirs.value.length > 0 && name.value.trim().length > 0,
+ );
+ 
+-function submit(): void {
++async function submit(): Promise<void> {
+   if (!canSubmit.value) return;
+   const deduped = distinctDirs(dirs.value);
++  if (panelActive.value && props.panel) {
++    preparing.value = true;
++    panelError.value = '';
++    try {
++      const draft = { name: name.value.trim(), dirs: deduped };
++      if (!await props.panel.prepareProject(draft, [...picked], [...renewed], message => { panelProgress.value = message; })) return;
++    } catch (error) {
++      panelError.value = error instanceof Error ? error.message : '无法更新目录授权。';
++      await refreshPanel();
++      return;
++    } finally {
++      panelProgress.value = '';
++      preparing.value = false;
++    }
++  }
+   const kept = new Set(deduped.map(workspaceRootKey));
+   emit('submit', {
+     name: name.value.trim(),
+@@ -267,12 +341,12 @@
+     size="md"
+     panel-class="we-panel"
+     :initial-focus="() => nameInput?.el ?? null"
+-    :close-on-overlay="!busy"
+-    :close-on-esc="!busy"
+-    :hide-close="busy"
++    :close-on-overlay="!busy && !preparing"
++    :close-on-esc="!busy && !preparing"
++    :hide-close="busy || preparing"
+     @close="emit('cancel')"
+   >
+-    <div class="we">
++    <div class="we" :inert="preparing">
+       <Field v-if="showSourceField" :label="t('workspace.dialog.sourceLabel')">
+         <Select
+           v-model="sourceId"
+@@ -330,6 +404,17 @@
+           </span>
+         </div>
+ 
++        <div v-if="panelActive" class="fnos-project-picker">
++          <select aria-label="控制面板已授权" :disabled="busy || picking || importing" @change="choosePanelDir">
++            <option value="">控制面板已授权（{{ panelDirs.filter(item => item.usable).length }}）</option>
++            <option v-for="item in panelDirs" :key="item.path" :value="item.path" :disabled="!item.usable || dirs.includes(item.path)">{{ item.path }}</option>
++          </select>
++          <Button size="sm" variant="ghost" :disabled="busy || picking || importing" @click="pickPanel()">
++            <Icon name="plus" size="sm" />从飞牛新增授权
++          </Button>
++          <Button v-for="item in panelDirs.filter(entry => !entry.usable)" :key="item.path" size="sm" variant="ghost" :disabled="busy || picking || importing" @click="pickPanel(item.path)">重新授权 {{ item.path }}</Button>
++        </div>
++        <Banner v-if="panelActive && panelError" variant="danger" role="alert">{{ panelError }}</Banner>
+         <button
+           v-if="dirs.length === 0"
+           class="we-drop we-add-directory"
+@@ -362,6 +447,7 @@
+                 </Tooltip>
+                 <span v-if="hostName" class="we-dir-host" :title="hostName">{{ hostName }}</span>
+               </div>
++              <span v-if="panelActive" class="fnos-dir-status" :data-existing="panelLabel(dir) === '控制面板已授权'">{{ panelLabel(dir) }} · {{ dir }}</span>
+               <Tooltip v-if="i === 0 && primaryEnclosingRepo" :text="primaryEnclosingRepo">
+                 <div class="we-dir-warning" data-dir-warning="subfolder" tabindex="0">
+                   <Icon name="alert-triangle" size="sm" />
+@@ -410,7 +496,8 @@
+     </div>
+ 
+     <template #foot>
+-      <Button variant="secondary" :disabled="busy" @click="emit('cancel')">{{ t('workspace.cancel') }}</Button>
++      <span v-if="panelProgress" role="status">{{ panelProgress }}</span>
++      <Button variant="secondary" :disabled="busy || preparing" @click="emit('cancel')">{{ t('workspace.cancel') }}</Button>
+       <Tooltip :text="submitHint" placement="top">
+         <Button variant="primary" :disabled="!canSubmit" :loading="busy" @click="submit">
+           {{ mode === 'create' ? t('workspace.dialog.create') : t('workspace.dialog.save') }}
+@@ -421,6 +508,10 @@
+ </template>
+ 
+ <style scoped>
++.fnos-project-picker { display: flex; gap: var(--space-2); flex-wrap: wrap; align-items: center; }
++.fnos-project-picker select { flex: 1 1 180px; min-width: 0; max-width: 100%; font: inherit; color: inherit; background: var(--color-surface); border: 1px solid var(--color-line); border-radius: var(--radius-md); padding: var(--space-2); }
++.fnos-dir-status { color: var(--color-warning); font-size: var(--text-xs); overflow-wrap: anywhere; white-space: normal; }
++.fnos-dir-status[data-existing="true"] { color: var(--color-success); }
+ .we-dir-warning {
+   display: flex;
+   align-items: flex-start;
+diff --git a/apps/desktop/src/renderer/App.vue b/apps/desktop/src/renderer/App.vue
+--- a/apps/desktop/src/renderer/App.vue
++++ b/apps/desktop/src/renderer/App.vue
+@@ -2380,6 +2380,32 @@
+ 
+ const workspaceDialog = ref<WorkspaceDialogState | null>(null);
+ const workspaceDialogBusy = ref(false);
++type PanelProject = { name: string; dirs: string[]; roots: string[] };
++type ProjectPanel = NonNullable<InstanceType<typeof WorkspaceEditDialog>['$props']['panel']> & { takeProject: () => PanelProject | undefined };
++const projectPanel = (window as Window & { kimiFnosProjects?: ProjectPanel }).kimiFnosProjects;
++
++if (projectPanel) {
++  runWhenInitialized(initialized, () => {
++    const draft = projectPanel.takeProject();
++    if (draft) void resumePanelProject(draft);
++  });
++}
++
++async function resumePanelProject(draft: PanelProject): Promise<void> {
++  const [root, ...additionalDirs] = draft.dirs;
++  if (!root) return;
++  const registered = draft.roots.includes(root) && workspaces.workspaces.find(item => item.hostId === undefined && item.root === root);
++  if (registered) {
++    if (registered.name !== draft.name || additionalDirs.length > 0) {
++      const saved = await saveWorkspace({ id: registered.id, name: draft.name, additionalDirs: [...new Set([...registered.additionalDirs, ...additionalDirs])] });
++      if (!saved) return;
++    }
++    client.openWorkspaceDraft(registered.id, { entry: 'workspace' });
++  } else if (!await createWorkspace({ name: draft.name, paths: draft.dirs })) {
++    return;
++  }
++  await completeWorkspaceCreation();
++}
+ const remoteHosts = computed(() => hostsStore().hosts);
+ const {
+   folderPickerRequest,
+@@ -2431,6 +2457,14 @@
+   workspaceDialogBusy.value = true;
+   try {
+     if (dialog.mode === 'create') {
++      const existing = projectPanel && payload.hostId === undefined && payload.dirs.length === 1
++        && workspaces.workspaces.find(item => item.hostId === undefined && item.root === payload.dirs[0] && item.name === payload.name);
++      if (existing) {
++        client.openWorkspaceDraft(existing.id, { entry: 'workspace' });
++        await completeWorkspaceCreation();
++        workspaceDialog.value = null;
++        return;
++      }
+       const created = await createWorkspace({ paths: payload.dirs, name: payload.name, hostId: payload.hostId });
+       if (created === undefined) return;
+       await completeWorkspaceCreation();
+@@ -2857,6 +2891,7 @@
+       :initial-dirs="workspaceDialog.dirs"
+       :initial-host-id="workspaceDialog.hostId"
+       :pick="pickMoreWorkspaceDirs"
++      :panel="projectPanel"
+       :pick-remote="pickRemoteWorkspaceDirs"
+       :hosts="remoteHosts"
+       :manage-hosts="() => openHostSettings(undefined, { addIfEmpty: true })"

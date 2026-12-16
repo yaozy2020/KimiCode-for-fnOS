@@ -33,6 +33,12 @@ pub fn serve(root: &Path, relative: &str, head: bool) -> Result<Response, ApiErr
     } else {
         relative
     };
+    let body = read(root, relative, MAX_STATIC_BYTES)?;
+    response(relative, body, head)
+}
+
+pub(crate) fn read(root: &Path, relative: &str, limit: u64) -> Result<Vec<u8>, ApiError> {
+    let limit = limit.min(MAX_STATIC_BYTES);
     validate_relative(relative)?;
     let root = open_root(root).map_err(resource_response)?;
     let file = open_resource(&root, relative).map_err(resource_response)?;
@@ -43,17 +49,21 @@ pub fn serve(root: &Path, relative: &str, head: bool) -> Result<Response, ApiErr
     if !metadata.is_file() {
         return Err(not_found());
     }
-    if metadata.len() > MAX_STATIC_BYTES {
+    if metadata.len() > limit {
         return Err(resource_response(ResourceError::Internal));
     }
-    let mut body = Vec::new();
-    file.take(MAX_STATIC_BYTES + 1)
+    let mut body = Vec::with_capacity(metadata.len() as usize);
+    file.take(limit + 1)
         .read_to_end(&mut body)
         .map_err(resource_error)
         .map_err(resource_response)?;
-    if body.len() as u64 > MAX_STATIC_BYTES {
+    if body.len() as u64 > limit {
         return Err(resource_response(ResourceError::Internal));
     }
+    Ok(body)
+}
+
+pub(crate) fn response(relative: &str, body: Vec<u8>, head: bool) -> Result<Response, ApiError> {
     let length = body.len();
     let mut response = Response::new(if head {
         Body::empty()
@@ -73,18 +83,22 @@ pub fn serve(root: &Path, relative: &str, head: bool) -> Result<Response, ApiErr
         relative.rsplit_once('.').map(|(_, extension)| extension),
         Some("html" | "htm")
     ) {
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(
-                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
-            ),
-        );
+        protect_page(&mut response);
         response.headers_mut().insert(
             header::REFERRER_POLICY,
             HeaderValue::from_static("same-origin"),
         );
     }
     Ok(response)
+}
+
+pub(crate) fn protect_page(response: &mut Response) {
+    response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
+            ),
+        );
 }
 
 fn validate_relative(relative: &str) -> Result<(), ApiError> {
@@ -159,6 +173,24 @@ fn not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "静态资源不存在")
 }
 
+fn mime_type(path: &str) -> &'static str {
+    match path.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") => "application/javascript; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("ttf") => "font/ttf",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,23 +222,5 @@ mod tests {
                 .headers()
                 .contains_key(header::CONTENT_SECURITY_POLICY)
         );
-    }
-}
-
-fn mime_type(path: &str) -> &'static str {
-    match path.rsplit_once('.').map(|(_, extension)| extension) {
-        Some("html" | "htm") => "text/html; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("js") => "application/javascript; charset=utf-8",
-        Some("json") => "application/json; charset=utf-8",
-        Some("png") => "image/png",
-        Some("gif") => "image/gif",
-        Some("svg") => "image/svg+xml",
-        Some("webp") => "image/webp",
-        Some("ico") => "image/x-icon",
-        Some("ttf") => "font/ttf",
-        Some("woff") => "font/woff",
-        Some("woff2") => "font/woff2",
-        _ => "application/octet-stream",
     }
 }

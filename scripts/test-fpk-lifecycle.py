@@ -1,5 +1,6 @@
 """Exercise the real FPK callbacks in an isolated layout, without fnOS deployment."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -40,8 +41,17 @@ def check(fpk):
             share.chmod(0o770)
             project.mkdir(parents=True)
             (project / 'HEAD').write_text('keep project')
+            # Neither an empty APP submission nor stale 1.2.1 fields should grant a project.
+            for name in ('install', 'upgrade'):
+                steps = json.loads((root / 'wizard' / name).read_text())
+                assert all(item['type'] == 'tips' and 'field' not in item
+                           for step in steps for item in step['items']), name
+            state_file = data / 'private/state.json'
+            stale_input = {'wizard_project_path': str(project.parent), 'KIMICODE_DEV_TCP': '127.0.0.1:0'}
             hook('install_callback')
-            hook('install_callback')
+            hook('install_callback', extra=stale_input)
+            assert not state_file.exists(), 'installation must not grant projects before explicit authorization'
+            print('PASS both packaged wizards accept no-input upgrades; stale install fields ignored')
             assert not (share / '.private').exists(), 'new private files must never be placed in data-share'
             hook('main', 'status', expected=3)
             hook('main', 'start')
@@ -69,14 +79,87 @@ def check(fpk):
             assert not leftover, f'旧进程未被回收: {leftover}'
             marker = data / 'private/kimi/sentinel'
             marker.write_text('keep account and session data')
+            config = marker.parent / 'config.toml'
+            config.write_text('# keep config')
+            config.chmod(0o600)
+            hook('main', 'start')
+            hook('main', 'backup', expected=1)
+            hook('main', 'status')
+            hook('main', 'stop')
+            hook('main', 'backup')
+            manual, = (data / 'snapshots').glob('manual-*.tar.gz')
+            with tarfile.open(manual) as snapshot:
+                assert snapshot.extractfile('private/kimi/sentinel').read() == b'keep account and session data'
             hook('upgrade_init')
             hook('main', 'status', expected=3)
-            snapshots = list((data / 'snapshots').glob('*.tar.gz'))
-            assert snapshots, 'upgrade must save a recoverable private-data snapshot'
-            with tarfile.open(snapshots[0]) as snapshot:
-                assert snapshot.extractfile('private/kimi/sentinel').read() == b'keep account and session data'
+            settings, = (data / 'snapshots').glob('upgrade-*.config.tar.gz')
+            snapshots = [manual, settings]
+            with tarfile.open(settings) as snapshot:
+                assert snapshot.extractfile('private/kimi/config.toml').read() == b'# keep config'
+                assert 'private/kimi/sentinel' not in snapshot.getnames()
+            print('PASS offline manual backup includes session data; routine upgrade only saves settings')
+            before = state_file.read_bytes() if state_file.exists() else None
             hook('upgrade_callback')
+            hook('upgrade_callback', extra=stale_input)
+            assert (state_file.read_bytes() if state_file.exists() else None) == before
             assert marker.read_text() == 'keep account and session data'
+            # A subsequent upgrade runs this FPK's own upgrade_init. A stale
+            # partial archive must be removed even if preflight still fails.
+            stale = data / 'snapshots/.upgrade-20200101T000000Z.fixtureA'
+            stale.write_bytes(b'interrupted')
+            stale.chmod(0o600)
+            tools = root / 'snapshot-test-tools'
+            tools.mkdir()
+            (tools / 'df').write_text('#!/bin/sh\n[ "$4" = "$HOME/new/snapshots" ] || exit 1\nprintf "Avail\\n 1\\n"\n')
+            (tools / 'tar').write_text('#!/bin/sh\ntouch "$HOME/tar-started"\nexit 1\n')
+            for tool in tools.iterdir():
+                tool.chmod(0o700)
+            log = root / 'upgrade.log'
+            log.touch()
+            hook('upgrade_init', expected=1, extra={'PATH': f"{tools}:{env['PATH']}", 'TRIM_TEMP_LOGFILE': str(log)})
+            assert '升级快照空间不足' in log.read_text() and not (root / 'tar-started').exists()
+            assert not stale.exists() and set((data / 'snapshots').iterdir()) == set(snapshots)
+            assert marker.read_text() == 'keep account and session data'
+            print('PASS packaged upgrade: stale temporary removed, low space reported before tar, complete backup preserved')
+            # A post-write verification failure must never rotate a known-good
+            # archive or publish the temporary file as a completed snapshot.
+            (tools / 'df').unlink()
+            (tools / 'tar').write_text('#!/bin/sh\nif [ "$1" = --list ]; then exit 1; fi\nexec /usr/bin/tar "$@"\n')
+            hook('upgrade_init', expected=1, extra={'PATH': f"{tools}:{env['PATH']}"})
+            assert set((data / 'snapshots').iterdir()) == set(snapshots)
+            assert config.read_text() == '# keep config'
+            # Stage legacy data in this disposable installation and exercise
+            # the complete migration through the packaged supervisor.
+            previous = state_file.read_bytes() if state_file.exists() else None
+            selected = '2.7.3-r1'
+            staged = data / 'private/engine-homes' / selected
+            staged.mkdir(parents=True)
+            staged.chmod(0o700)
+            (staged / 'sentinel').write_text('selected home')
+            state_file.write_text(json.dumps({'engine': selected, 'startup': 'manual'}))
+            state_file.chmod(0o600)
+            hook('upgrade_init')
+            complete, = set((data / 'snapshots').iterdir()) - set(snapshots)
+            assert complete.name.startswith('upgrade-') and not complete.name.endswith('.config.tar.gz')
+            with tarfile.open(complete) as snapshot:
+                assert snapshot.extractfile('private/kimi/sentinel').read() == b'keep account and session data'
+                assert snapshot.extractfile(f'private/engine-homes/{selected}/sentinel').read() == b'selected home'
+            hook('upgrade_callback')
+            hook('main', 'start')
+            hook('main', 'stop')
+            assert marker.read_text() == 'selected home' and not staged.exists()
+            assert (data / 'private/kimi-backup-1/sentinel').read_text() == 'keep account and session data'
+            hook('upgrade_init')
+            new_settings, = set((data / 'snapshots').iterdir()) - set(snapshots) - {complete}
+            assert new_settings.name.endswith('.config.tar.gz') and complete.is_file() and manual.is_file()
+            # Restore the original fixture and continue exercising uninstall.
+            marker.parent.rename(staged)
+            (data / 'private/kimi-backup-1').rename(marker.parent)
+            if previous is None:
+                state_file.unlink()
+            else:
+                state_file.write_bytes(previous)
+            print('PASS failed archive verification, full snapshot before migration, settings only after migration')
             hook('config_init')
             hook('config_callback')
             hook('main', 'start')

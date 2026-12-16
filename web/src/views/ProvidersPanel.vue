@@ -585,7 +585,7 @@ onMounted(load)
       <div class="card-body">
         <p class="card-note">可按模型配置思考档位与工具调用能力；保存后立即生效，在工作台中可直接使用。</p>
         <p v-if="loading && !providers.length" class="card-note" role="status">正在加载供应商与模型列表…</p>
-        <div v-else-if="!customProviders.length" class="empty">
+        <div v-else-if="!customProviders.length" class="empty provider-empty">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="8" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg>
           <p class="empty-title">暂未配置自定义供应商</p>
           <p class="card-note">支持添加 OpenAI 兼容、Kimi、Anthropic 或 Google 服务，并在此统一管理模型能力。</p>
@@ -927,6 +927,22 @@ onMounted(load)
 @media (pointer: coarse) {
   .provider-form input, .provider-form select { min-height: 48px; }
   .provider-form input[type="checkbox"] { min-height: 24px; min-width: 24px; width: 24px; height: 24px; }
+}
+@media (max-width: 768px) {
+  .providers-panel { gap: 10px; }
+  .theme-options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .theme-options > legend, .theme-option small { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  .theme-option { position: relative; align-items: center; justify-content: center; text-align: center; }
+  .theme-option strong { color: inherit; font-weight: inherit; }
+  .theme-option input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+  .theme-option:has(input:focus:not(:focus-visible)) { outline: none; }
+  .provider-empty > svg, .provider-empty > button { display: none; }
+  .provider-form .card-body, .provider-section, .provider-connection-grid, .provider-models, .provider-advanced-body { gap: var(--sp-3); }
+  .provider-row, .provider-form .field { gap: 6px; }
+  .provider-form input, .provider-form select { min-height: 44px; }
+}
+@media (forced-colors: active) {
+  .theme-option.is-selected { outline: 2px solid Highlight; }
 }
 @media (max-width: 480px) {
   .provider-model { padding: var(--sp-3); }

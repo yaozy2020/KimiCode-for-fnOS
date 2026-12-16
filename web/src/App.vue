@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  ApiError, WORKSPACE_URL, errorMessage, getDevice, getLogs, getStatus, removeProject, setProject, setService, startDevice,
+  ApiError, WORKSPACE_URL, errorMessage, getDevice, getLogs, getStatus, removeProject, renewProject, setProject, setService, setStartup, startDevice,
   type DeviceStatus, type ServiceState, type Status,
 } from './api'
 import SectionNav from './views/SectionNav.vue'
@@ -15,7 +15,7 @@ import { authorizeProject, readProjectAuthorization } from './projectPicker'
 import { getSetupStep } from './setup'
 
 type View = 'engines' | 'overview' | 'device' | 'project' | 'providers' | 'logs' | 'waiting' | 'unavailable'
-type Action = 'device' | 'project' | 'remove' | 'start' | 'stop'
+type Action = 'device' | 'project' | 'remove' | 'start' | 'stop' | 'startup'
 type EngineIntent = 'check' | 'manage'
 type NavSection = 'overview' | 'configuration' | 'providers' | 'authorization' | 'logs'
 type RequestedView = 'overview' | 'device' | 'project' | 'providers' | 'logs' | 'engines'
@@ -26,6 +26,7 @@ function viewFromHash(hash: string): RequestedView | null {
   if (hash === '#authorization') return 'project'
   if (hash === '#logs') return 'logs'
   if (hash === '#overview') return 'overview'
+  if (hash === '#device') return 'device'
   return null
 }
 
@@ -69,12 +70,19 @@ const liveLogs = ref<LiveLogLine[]>([])
 const autoScrollLogs = ref(true)
 const logListEl = ref<HTMLElement | null>(null)
 let logSource: EventSource | null = null
+let logGeneration = 0
+const logConnection = ref<'idle' | 'connecting' | 'connected' | 'reconnecting' | 'closed'>('idle')
+const logConnectionLabel = computed(() => ({
+  idle: '', connecting: '正在连接实时日志…', connected: '实时连接正常',
+  reconnecting: '连接中断，正在重连…', closed: '实时连接已关闭，请刷新日志重试。',
+})[logConnection.value])
 
 function appendLogLine(raw: string) {
-  for (const line of raw.split('\n')) {
+  for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue
-    const time = line.slice(0, 19)
-    const text = line.slice(20) || line
+    const timestamp = /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) (.*)$/.exec(line)
+    const time = timestamp?.[1] ?? ''
+    const text = timestamp?.[2] ?? line
     const last = liveLogs.value[liveLogs.value.length - 1]
     if (last && last.text === text) {
       last.count += 1
@@ -95,19 +103,34 @@ function logLevel(text: string): 'error' | 'info' {
 }
 
 function startLogStream() {
-  if (logSource) return
-  logSource = new EventSource(engineLogStreamUrl)
-  logSource.onmessage = event => appendLogLine(event.data)
+  if (logSource || view.value !== 'logs') return
+  const source = new EventSource(engineLogStreamUrl)
+  logSource = source
+  logConnection.value = 'connecting'
+  source.onopen = () => {
+    if (logSource === source) logConnection.value = 'connected'
+  }
+  source.onmessage = event => {
+    if (logSource === source) appendLogLine(event.data)
+  }
+  source.onerror = () => {
+    if (logSource === source) {
+      logConnection.value = source.readyState === EventSource.CLOSED ? 'closed' : 'reconnecting'
+    }
+  }
 }
 
 function stopLogStream() {
+  // 作废尚未返回的历史请求，离开后再返回时可立即发起新请求。
+  logGeneration += 1
+  logsLoading.value = false
   logSource?.close()
   logSource = null
+  logConnection.value = 'idle'
 }
 
 onUnmounted(stopLogStream)
 
-const logs = ref<string | null>(null)
 const logsError = ref('')
 const logsLoading = ref(false)
 const device = ref<DeviceStatus | null>(null)
@@ -130,7 +153,8 @@ const view = computed<View>(() => {
   return requestedView.value
 })
 const service = computed(() => status.value?.service)
-const existingWorkspace = computed(() => !!status.value?.projects.some(project => project.path === confirmedPath.value))
+const existingWorkspace = computed(() => status.value?.projects.find(project => project.path === confirmedPath.value))
+const needsRenewal = computed(() => existingWorkspace.value && (!existingWorkspace.value.authorized || !existingWorkspace.value.writable))
 const serviceChanging = computed(() => service.value === 'starting' || service.value === 'stopping')
 const canUseProject = computed(() => !!status.value?.projects.length && status.value.projects.every(project => project.authorized && project.writable))
 const canOpen = computed(() => !action.value && !statusError.value && status.value?.workspace_available && canUseProject.value && service.value === 'running')
@@ -149,7 +173,7 @@ const expirationLabel = computed(() => {
 const showSetup = computed(() => setupStep.value !== null && (view.value === 'engines' || view.value === 'project' || view.value === 'overview'))
 const pageTitle = computed(() => {
   if (showSetup.value && view.value === 'engines') return '安装 Kimi Code'
-  if (showSetup.value && view.value === 'project') return '新增工作区'
+  if (showSetup.value && view.value === 'project' && !status.value?.projects.length) return '新增工作区'
   return titles[view.value]
 })
 const serviceState = computed(() => {
@@ -186,7 +210,7 @@ function refreshStatus(): Promise<boolean> {
   statusRequest = (async () => {
     try {
       const fresh = await getStatus()
-      if (fresh.authenticated && requestedView.value === 'device') requestedView.value = 'overview'
+      if (fresh.authenticated && requestedView.value === 'device') showSection('overview', '#overview', true)
       status.value = fresh
       statusError.value = ''
       return true
@@ -239,25 +263,25 @@ function refreshDevice(): Promise<void> {
 }
 
 async function refreshLogs(): Promise<void> {
-  if (logsLoading.value) return
+  if (logsLoading.value || view.value !== 'logs') return
+  stopLogStream()
+  const generation = logGeneration
   logsLoading.value = true
   logsError.value = ''
   liveLogs.value = []
-  stopLogStream()
   try {
-    logs.value = await getLogs()
-    for (const line of (logs.value ?? '').split('\n')) {
-      if (line.trim()) appendLogLine(line)
-    }
+    const text = await getLogs()
+    if (generation !== logGeneration || view.value !== 'logs') return
+    appendLogLine(text)
     startLogStream()
   } catch (error) {
+    if (generation !== logGeneration || view.value !== 'logs') return
     logsError.value = errorMessage(error)
     if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
-      logs.value = null
       await refreshStatus()
     }
   } finally {
-    logsLoading.value = false
+    if (generation === logGeneration) logsLoading.value = false
   }
 }
 
@@ -319,10 +343,13 @@ async function copyCode(): Promise<void> {
 }
 
 // 页内按钮与导航保持地址栏一致：刷新、收藏和浏览器前进后退都能回到同一入口。
-function showSection(next: RequestedView, hash: string): void {
+function showSection(next: RequestedView, hash: string, replace = false): void {
   navigated.value = true
   requestedView.value = next
-  if (location.hash !== hash) history.replaceState(history.state, '', hash)
+  if (location.hash !== hash) {
+    if (replace) history.replaceState(history.state, '', hash)
+    else history.pushState(history.state, '', hash)
+  }
 }
 
 function editProject(): void {
@@ -351,7 +378,7 @@ function continueSetup(target: 'engines' | 'project' | 'overview'): void {
 
 function navigateSection(id: NavSection): void {
   if (id === 'authorization') {
-    editProject()
+    showSection('project', '#authorization')
     return
   }
   if (id === 'configuration') {
@@ -429,6 +456,11 @@ function preventCancelDuringRemoval(event: Event): void {
   if (action.value === 'remove') event.preventDefault()
 }
 
+function chooseStartup(mode: Status['startup']): void {
+  if (!status.value?.engine_installed || status.value.startup === mode || serviceChanging.value) return
+  void mutate('startup', () => setStartup(mode), '启动方式已保存，下次启动应用时生效。')
+}
+
 async function updateService(next: 'start' | 'stop', event: MouseEvent): Promise<void> {
   const trigger = event.currentTarget
   await mutate(next, () => setService(next), next === 'start' ? '已发送服务启动指令。' : '已发送服务停止指令。')
@@ -439,12 +471,13 @@ async function updateService(next: 'start' | 'stop', event: MouseEvent): Promise
 }
 
 function syncNavigation(): void {
-  if (location.hash === '#configuration') openEngines('manage')
-  else if (location.hash === '#providers') { navigated.value = true; requestedView.value = 'providers' }
-  else if (location.hash === '#authorization') editProject()
-  else if (location.hash === '#logs') { navigated.value = true; requestedView.value = 'logs' }
-  else if (location.hash === '#overview' || !location.hash) {
-    if (location.hash === '#overview') navigated.value = true
+  const next = viewFromHash(location.hash)
+  if (next) {
+    if (next === 'engines' && requestedView.value !== next) engineIntent.value = 'manage'
+    navigated.value = true
+    requestedView.value = next
+  } else if (!location.hash) {
+    navigated.value = false
     requestedView.value = 'overview'
   }
 }
@@ -457,41 +490,57 @@ function tick(): void {
 }
 
 onMounted(async () => {
+  window.addEventListener('focus', tick)
+  window.addEventListener('hashchange', syncNavigation)
+  window.addEventListener('popstate', syncNavigation)
   const result = readProjectAuthorization()
   if (result) {
-    navigated.value = true
-    requestedView.value = 'project'
+    showSection('project', '#authorization')
     pickedPaths.value = result.paths
     projectPath.value = result.paths[0] ?? ''
     projectError.value = result.error
   }
-  await refreshStatus()
+  const path = result?.renewPath
+  if (path) {
+    const saved = await mutate('project', () => renewProject(path), '')
+    if (saved && !statusError.value) {
+      const project = status.value?.projects.find(item => item.path === path)
+      if (project?.authorized && project.writable) {
+        notice.value = canUseProject.value
+          ? `工作区已恢复读写权限：${path}`
+          : `工作区已恢复读写权限：${path}。请检查列表中其他不可用的目录。`
+      } else {
+        actionError.value = `未能确认工作区可读写，请检查飞牛应用权限和目录状态：${path}`
+      }
+    }
+  } else {
+    await refreshStatus()
+  }
   timer = window.setInterval(tick, 1_000)
-  window.addEventListener('focus', tick)
-  window.addEventListener('hashchange', syncNavigation)
 })
 
 onUnmounted(() => {
   window.clearInterval(timer)
   window.removeEventListener('focus', tick)
   window.removeEventListener('hashchange', syncNavigation)
+  window.removeEventListener('popstate', syncNavigation)
 })
 </script>
 
 <template>
   <a class="skip" href="#main">跳到主要内容</a>
   <div id="consoleRoot">
-    <SectionNav :active="view === 'engines' ? 'configuration' : view === 'project' ? 'authorization' : view" @navigate="navigateSection" />
+    <SectionNav :active="view === 'engines' ? 'configuration' : view === 'project' ? 'authorization' : view === 'device' ? 'overview' : view" @navigate="navigateSection" />
 
     <main id="main" class="main-content" tabindex="-1">
       <header class="page-header">
         <div>
-          <div class="page-brand"><span class="page-brand-icon" aria-hidden="true"><KimiIcon :size="30" /></span>Kimi Code</div>
+          <div class="page-brand"><span class="page-brand-icon" aria-hidden="true"><KimiIcon :size="24" /></span><span class="sr-only">Kimi Code</span></div>
           <h1 ref="heading" tabindex="-1">{{ pageTitle }}</h1>
-          <p v-if="view === 'engines'">在线下载官方版本，校验通过后可选择启用。</p>
+          <p v-if="view === 'engines'" class="engine-intro">在线下载官方版本，校验通过后可选择启用。</p>
           <p v-else-if="view === 'device'">使用 Kimi 账号登录并授权此 NAS 设备。</p>
           <p v-else-if="view === 'project'">仅已授权的目录可供 Kimi 读取和修改项目文件。</p>
-          <p v-else-if="view === 'providers'">管理自定义模型供应商、思考档位与工具能力。</p>
+          <p v-else-if="view === 'providers'">管理启动方式、自定义模型供应商与工具能力。</p>
           <p v-else-if="view === 'logs'">查看管理服务的近期运行事件与异常记录。</p>
         </div>
         <button v-if="view === 'overview'" class="btn-outline btn-xs" type="button" :disabled="!!action || statusLoading" @click="refreshStatus">刷新状态</button>
@@ -516,8 +565,24 @@ onUnmounted(() => {
         :workspace-available="status.workspace_available"
         @continue="continueSetup"
       />
-      <EnginesPanel v-if="view === 'engines'" :stopped="service === 'stopped' || service === 'error'" :autostart="engineIntent === 'check'" @changed="refreshStatus" />
-      <ProvidersPanel v-else-if="view === 'providers' && status" :engine-installed="status.engine_installed" :engine-selected="Boolean(status.kimi_version)" />
+      <EnginesPanel v-if="view === 'engines'" :service="statusError ? undefined : service" :has-projects="canUseProject" :autostart="engineIntent === 'check'" @changed="refreshStatus" />
+      <template v-else-if="view === 'providers' && status">
+        <section class="card" aria-labelledby="startup-title">
+          <h2 class="card-title-left" id="startup-title">Kimi 服务启动方式</h2>
+          <div class="startup-options" role="group" aria-labelledby="startup-title" aria-describedby="startup-help" :aria-busy="action === 'startup'">
+            <button v-for="mode in (['follow', 'manual'] as const)" :key="mode" type="button"
+              :class="status.engine_installed && status.startup === mode ? 'btn-primary' : 'btn-outline'"
+              :aria-pressed="status.startup === mode" :disabled="!status.engine_installed || !!action || !!statusError || serviceChanging"
+              @click="chooseStartup(mode)">{{ mode === 'follow' ? '跟随应用启动' : '手动启动' }}</button>
+          </div>
+          <p class="card-note" id="startup-help">
+            <template v-if="!status.engine_installed">请先在「服务版本」下载并启用 Kimi Code，之后即可选择启动方式。</template>
+            <template v-else-if="action === 'startup'">正在保存启动方式…</template>
+            <template v-else>{{ status.startup === 'follow' ? '飞牛启动应用时，Kimi 服务通过自检后自动运行。' : '请在「服务概览」手动启动 Kimi 服务，通过自检后运行。' }}切换方式不影响当前服务。</template>
+          </p>
+        </section>
+        <ProvidersPanel :engine-installed="status.engine_installed" :engine-selected="Boolean(status.kimi_version)" />
+      </template>
 
       <section v-else-if="view === 'device'" class="card" aria-labelledby="device-title">
         <div class="card-title">
@@ -573,20 +638,22 @@ onUnmounted(() => {
           </h2>
         </div>
         <div v-if="status?.projects.length" class="card-body">
-          <div class="section-label">已授权工作区</div>
-          <div v-for="item in status.projects" :key="item.path" class="info-row">
-            <code>{{ item.path }}</code>
-            <span class="info-val is-text" :class="{ 'is-muted': !item.authorized || !item.writable }">{{ item.authorized && item.writable ? '可读写' : '需重新授权' }}</span>
-            <button class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" @click="reviewRemoval(item.path)">移除授权</button>
-          </div>
-          <p class="card-note">此处仅管理目录授权，新增目录不会影响已有工作区；移除授权不会删除目录或文件。进入 Kimi 工作台后可自由切换。</p>
+          <div class="section-label" id="workspace-label">已授权工作区</div>
+          <ul class="workspace-list" aria-labelledby="workspace-label">
+            <li v-for="(item, index) in status.projects" :key="item.path" class="info-row workspace-row">
+              <code :id="`workspace-${index}`" dir="ltr">{{ item.path }}</code>
+              <span class="workspace-state" :class="{ 'is-invalid': !item.authorized || !item.writable }">{{ !item.authorized ? '需重新授权' : item.writable ? '可读写' : '目录不可用' }}</span>
+              <div class="workspace-actions">
+                <button v-if="!item.authorized || !item.writable" class="btn-outline btn-sm renew" type="button" :disabled="!!action || !!statusError" :aria-label="`重新授权 ${item.path}`" @click="pickProject(item.path)">重新授权</button>
+                <button class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" :aria-describedby="`workspace-${index}`" @click="reviewRemoval(item.path)">移除授权</button>
+              </div>
+            </li>
+          </ul>
+          <p class="card-note">在 Kimi 工作台中切换目录。移除授权会保留目录和文件。</p>
         </div>
         <form class="card-body" @submit.prevent="reviewProject">
           <div class="actions">
             <button class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" @click="pickProject()">从飞牛选择目录</button>
-            <template v-for="item in status?.projects.filter(item => !item.authorized || !item.writable)" :key="item.path">
-              <button class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" @click="pickProject(item.path)">重新授权 {{ item.path }}</button>
-            </template>
           </div>
           <div v-if="pickedPaths.length > 1" class="field">
             <label class="field-label" for="authorized-path">本次授权的目录</label>
@@ -627,10 +694,12 @@ onUnmounted(() => {
           </div>
           <div class="card-body">
             <p v-if="statusError" class="card-note">暂时无法获取服务状态，请点击右上角“刷新状态”重试。</p>
-            <p v-else-if="status.service === 'stopped' && canUseProject" class="card-note">启动后即可进入工作台，无需重复登录。</p>
+            <p v-else-if="status.native_web && status.workspace_available && canUseProject && status.service === 'running'" class="card-note">原生版正在运行，请从下方「Kimi Web 内网访问」打开原生 Web。</p>
+            <p v-else-if="status.native_web && status.workspace_available && canUseProject && status.service === 'stopped'" class="card-note">启动服务后，通过下方内网地址访问原生 Web。</p>
+            <p v-else-if="status.workspace_available && status.service === 'stopped' && canUseProject" class="card-note">启动后即可进入工作台，无需重复登录。</p>
             <p v-else-if="status.service === 'starting' || status.service === 'stopping'" class="card-note">服务状态切换中，请稍候…</p>
             <p v-else-if="status.service === 'running' && canUseProject && status.workspace_available" class="card-note">服务运行正常，可随时进入工作台。</p>
-            <div v-else-if="!status.workspace_available" class="notice notice-warn">
+            <div v-else-if="!status.workspace_available" class="notice notice-warn" role="status">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
               <span>{{ status.workspace_message }}</span>
             </div>
@@ -638,7 +707,7 @@ onUnmounted(() => {
             <p v-else class="card-note">部分工作区缺少读写权限或授权已失效，请前往“项目授权”检查。</p>
           </div>
           <div class="card-actions">
-            <ActionLink v-if="canOpen" :href="WORKSPACE_URL" variant="primary">进入工作台</ActionLink>
+            <ActionLink v-if="canOpen && !status.native_web" :href="WORKSPACE_URL" variant="primary">进入工作台</ActionLink>
             <button v-if="status.workspace_available && (status.service === 'stopped' || status.service === 'error')" class="btn-primary btn-sm" type="button" :disabled="!!action || !!statusError || !canUseProject" @click="updateService('start', $event)">
               {{ action === 'start' ? '启动中…' : '启动服务' }}
             </button>
@@ -662,6 +731,12 @@ onUnmounted(() => {
               <span class="info-label">当前版本</span>
               <strong class="engine-version">{{ status.kimi_version || '尚未安装' }}</strong>
             </div>
+            <div v-if="status.web_source" class="info-row">
+              <span class="info-label">工作台页面</span>
+              <span v-if="status.web_source === 'npm'">官方 Web {{ status.kimi_version }}</span>
+              <span v-else-if="status.web_source === 'native'">原生 Web · 独立端口</span>
+              <span v-else>兼容页面 · 未随服务更新</span>
+            </div>
             <div v-if="!status.engine_installed" class="notice notice-info">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9Z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg>
               <span>尚未启用 Kimi Code。请在服务版本页下载并启用所需版本。</span>
@@ -672,7 +747,7 @@ onUnmounted(() => {
           </div>
         </section>
 
-        <WebAccessPanel :stopped="!action && !statusError && (status.service === 'stopped' || status.service === 'error')" />
+        <WebAccessPanel :native-web="status.native_web" :can-open="canOpen" @changed="refreshStatus" :stopped="!action && !statusError && (status.service === 'stopped' || status.service === 'error')" />
 
         <section class="card" aria-labelledby="instance-title">
           <div class="card-title">
@@ -687,7 +762,7 @@ onUnmounted(() => {
             <div v-if="appVersion" class="info-row"><span class="info-label">应用版本</span><strong class="info-val">{{ appVersion }}</strong></div>
             <p v-if="appVersion" class="card-note">飞牛应用与 Kimi Code 服务版本独立更新；升级应用会保留已启用的服务版本。</p>
             <div class="actions">
-              <button v-if="!status.authenticated" class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" @click="requestedView = 'device'">账号登录（可选）</button>
+              <button v-if="!status.authenticated" class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" @click="showSection('device', '#device')">账号登录（可选）</button>
               <button class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" @click="showSection('providers', '#providers')">自定义供应商</button>
             </div>
             <p class="section-label">最近错误</p>
@@ -703,15 +778,17 @@ onUnmounted(() => {
         </section>
       </div>
 
-      <section v-else-if="view === 'logs'" class="card" aria-labelledby="log-title">
+      <section v-else-if="view === 'logs'" class="card log-panel" aria-labelledby="log-title">
         <div class="card-title">
           <h2 class="card-title-left" id="log-title">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8m-8 4h5"/></svg>
             最近日志
           </h2>
-          <button class="btn-outline btn-sm" type="button" :disabled="logsLoading" @click="refreshLogs">{{ logsLoading ? '读取中…' : '刷新日志' }}</button>
-          <ActionLink :href="engineLogUrl">下载 Kimi 日志</ActionLink>
-          <label class="log-autoscroll"><input v-model="autoScrollLogs" type="checkbox" />自动滚动</label>
+          <div class="card-title-actions">
+            <button class="btn-outline btn-sm" type="button" :disabled="logsLoading" @click="refreshLogs">{{ logsLoading ? '读取中…' : '刷新日志' }}</button>
+            <ActionLink :href="engineLogUrl">下载 Kimi 日志</ActionLink>
+            <label class="log-autoscroll"><input v-model="autoScrollLogs" type="checkbox" />自动滚动</label>
+          </div>
         </div>
         <div class="card-body">
           <p class="card-note">日志仅记录运维所需信息，不包含内部令牌、账号凭证与访问密码；管理操作失败会记下路由、状态与原因。Kimi 日志按凭据形态脱敏后下载，最多包含末尾 8 MB。</p>
@@ -723,9 +800,10 @@ onUnmounted(() => {
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5m0 3h.01"/></svg>
             <span>{{ logsError }}</span>
           </div>
-          <div v-if="liveLogs.length" ref="logListEl" class="log-list" role="log" aria-live="polite" aria-label="实时日志内容">
+          <p v-if="logConnectionLabel" class="card-note" role="status">{{ logConnectionLabel }}</p>
+          <div v-if="liveLogs.length" ref="logListEl" class="log-list" role="log" aria-live="polite" aria-label="实时日志内容" tabindex="0">
             <p v-for="(entry, index) in liveLogs" :key="index" class="log-line" :class="logLevel(entry.text)">
-              <span class="log-time">{{ entry.time }}</span>
+              <span v-if="entry.time" class="log-time">{{ entry.time }}</span>
               <span class="log-text">{{ entry.text }}</span>
               <span v-if="entry.count > 1" class="log-repeat">（重复 {{ entry.count }} 次）</span>
             </p>
@@ -744,7 +822,8 @@ onUnmounted(() => {
   <dialog ref="dialog" class="dialog-confirm" aria-labelledby="confirm-project-title" aria-describedby="confirm-project-description" @cancel="preventCancelDuringSave">
     <div class="modal-title" id="confirm-project-title">{{ existingWorkspace ? '确认已有工作区' : '确认新增工作区' }}</div>
     <div id="confirm-project-description">
-      <p class="modal-msg">{{ existingWorkspace ? '该目录已在授权列表中，无需重复添加。' : '该目录将加入授权列表，原有工作区与历史会话均会保留。若服务正在运行，保存后将自动停止，重启服务后全部工作区即可生效。' }}</p>
+      <p v-if="needsRenewal" class="modal-msg">将重新检查该目录的飞牛授权和读写权限。若目录已重建，保存后会更新工作区记录并停止正在运行的服务。</p>
+      <p v-else class="modal-msg">{{ existingWorkspace ? '该目录已在授权列表中，无需重复添加。' : '该目录将加入授权列表，原有工作区与历史会话均会保留。若服务正在运行，保存后将自动停止，重启服务后全部工作区即可生效。' }}</p>
       <code class="project-path">{{ confirmedPath }}</code>
       <p class="modal-msg">任务涉及的项目内容会发送至 Kimi 模型；添加后可在 Kimi 工作台内切换工作区。</p>
     </div>

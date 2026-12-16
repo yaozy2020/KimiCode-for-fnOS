@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import tarfile
 import tempfile
@@ -35,15 +36,69 @@ def live(pid):
         return False
 
 
+def native_web(origin, request, project, password):
+    settings = json.loads(request('/api/web-access'))
+    lan = f"http://127.0.0.1:{settings['listening_port']}"
+    with candidate.sync_playwright() as tool:
+        browser = tool.chromium.launch(executable_path='/usr/bin/chromium', args=['--no-sandbox'])
+        try:
+            admin = browser.new_page(viewport={'width':320,'height':780}, extra_http_headers=candidate.HEADERS)
+            admin.goto(origin + '/app/kimicode/#overview')
+            link = admin.get_by_role('link', name=re.compile('^打开原生 Web'))
+            link.wait_for(timeout=10000)
+            assert link.get_attribute('href') == lan + '/app/kimicode/web/'
+            assert not admin.get_by_role('link', name='进入工作台').count()
+            assert admin.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
+            page = browser.new_page(viewport={'width':390,'height':844})
+            errors, sockets = [], []
+            page.on('response', lambda res: errors.append(res.status) if res.status >= 400 else None)
+            page.on('websocket', lambda ws: sockets.append(urlsplit(ws.url).path))
+            page.goto(lan + '/')
+            page.locator('#password').fill(password)
+            with page.expect_response(lambda r: r.url.endswith('/api/v1/meta'), timeout=15000) as result:
+                page.get_by_role('button', name='登录工作台').click()
+            assert result.value.json()['data']['server_version'] == '2.10.0'
+            page.locator('body').get_by_text(project.name, exact=True).first.wait_for(timeout=15000)
+            assert not page.locator('meta[name=fnos-instance], script[src*="plugins/fnos"]').count()
+            api = result.value.url.removesuffix('/meta')
+            assert re.fullmatch(re.escape(lan) + r'/app/kimicode/web/instance/[a-f0-9-]+/api/v1', api)
+            assert urlsplit(api).path + '/ws' in sockets and not errors, errors
+            assert page.request.get(lan + '/app/kimicode/api/status').status == 404
+            assert page.request.get(lan + '/api/v1/meta').status == 404
+            assert page.request.get(lan + '/app/kimicode/web/api/v1/meta').status == 409
+            headers = {'Origin':lan}
+            workspaces = page.request.get(api + '/workspaces').json()['data']['items']
+            ws = next(item for item in workspaces if item['root'] == str(project))
+            created = page.request.post(api + '/sessions', headers=headers, data={'workspace_id':ws['id'], 'metadata':{'cwd':str(project)}})
+            session = created.json()['data']
+            assert session['environment_id'] == 'fnos' and session['environment_cwd'] == str(project)
+            detail = api + '/sessions/' + session['id']
+            assert page.request.post(detail + '/profile', headers=headers, data={}).json()['data']['agent']['permission_mode'] == 'manual'
+            assert page.request.post(api + '/sessions', headers=headers, data={'workspace_id':ws['id'], 'worktree':{}}).status == 403
+            with page.expect_response(lambda r: r.url.endswith('/api/v1/meta'), timeout=15000):
+                page.goto(lan + '/sessions/' + session['id'])
+            assert urlsplit(page.url).path == '/sessions/' + session['id']
+            assert page.request.post(lan + '/app/kimicode/web/_logout', headers=headers).status == 204
+            assert page.request.get(api + '/meta').status == 401
+        finally:
+            browser.close()
+
+
 def check(root, target, scenario):
     original = subprocess.Popen
     helper = root / 'audit-helper.py'
     helper.write_text(HELPER)
+    tools = root / 'switch-test-tools'
+    if scenario == 'switch':
+        tools.mkdir()
 
     def launch(*args, **kwargs):
         env = kwargs.get('env')
-        if env and 'KIMICODE_ENGINE_HELPER' in env and scenario in ('cancel', 'errors'):
-            kwargs['env'] = {**env, 'KIMICODE_ENGINE_HELPER': str(helper)}
+        if env and 'KIMICODE_ENGINE_HELPER' in env:
+            if scenario in ('cancel', 'errors'):
+                kwargs['env'] = {**env, 'KIMICODE_ENGINE_HELPER': str(helper)}
+            elif scenario == 'switch':
+                kwargs['env'] = {**env, 'PATH': f"{tools}:{env['PATH']}"}
         return original(*args, **kwargs)
 
     # Production supervisor remains unchanged. Replace only the external
@@ -73,14 +128,46 @@ def check(root, target, scenario):
                 assert state['service'] != 'error' and time.monotonic() < deadline, state.get('error')
                 time.sleep(.1)
             assert state['kimi_version'] == version
+            assert not state['native_web']
             instance = re.search(r'name="fnos-instance" content="([a-f0-9-]+)"', request('/web/').decode())[1]
             api = f'/web/instance/{instance}/api/v1'
             assert json.loads(request(api + '/meta'))['data']['server_version'] == version
             candidate.check_config_warnings(json.loads(request(api + '/config')))
             return api
 
+        def check_startup_ui(installed):
+            shots = candidate.SCREENSHOTS
+            shots.mkdir(parents=True, exist_ok=True)
+            with candidate.sync_playwright() as playwright:
+                browser = playwright.chromium.launch(executable_path='/usr/bin/chromium', args=['--no-sandbox'])
+                try:
+                    page = browser.new_page(viewport={'width': 320, 'height': 780}, extra_http_headers=candidate.HEADERS)
+                    page.goto(origin + '/app/kimicode/#providers')
+                    modes = page.get_by_role('group', name='Kimi 服务启动方式')
+                    follow = modes.get_by_role('button', name='跟随应用启动')
+                    manual = modes.get_by_role('button', name='手动启动')
+                    follow.wait_for()
+                    assert follow.is_disabled() == manual.is_disabled() == (not installed)
+                    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
+                    assert follow.get_attribute('aria-pressed') == 'true'
+                    page.screenshot(path=str(shots / ('startup-active.png' if installed else 'startup-empty.png')))
+                    if installed:
+                        for button, mode in [(manual, 'manual'), (follow, 'follow')]:
+                            with page.expect_response(lambda r: r.url.endswith('/api/service/startup')) as response:
+                                button.click()
+                            assert response.value.status == 204
+                            page.reload()
+                            assert button.get_attribute('aria-pressed') == 'true'
+                            assert json.loads(request('/api/status'))['startup'] == mode
+                    else:
+                        assert '请先在「服务版本」' in page.locator('#startup-help').inner_text()
+                        request('/api/service/startup', {'startup': 'manual'}, 409)
+                finally:
+                    browser.close()
+
         if scenario == 'environment':
-            shots = BASE / 'scripts/out/screenshots'
+            check_startup_ui(False)
+            shots = candidate.SCREENSHOTS
             shots.mkdir(parents=True, exist_ok=True)
             result = json.loads(request('/api/engines/environment'))
             assert result['node_installer']['available'], result['node_installer']
@@ -111,13 +198,35 @@ def check(root, target, scenario):
             for engine in (old, new):
                 result = json.loads(request('/api/engines/download', {'id': engine, 'download_source': 'npmmirror'}))
                 assert result['id'] == engine and result['adaptation'] == 'fnos-worktree-v1'
+            check_startup_ui(False)
             request('/api/engines/select', {'id': old}, 204)
+            check_startup_ui(True)
+            assert json.loads(request('/api/status'))['service'] == 'stopped'
+            print('PASS startup mode disabled before selection, persisted manual/follow after selection at 320px')
             project = root / 'switch-project'
             project.mkdir()
             request('/api/project', {'path': str(project)}, 204)
             markers = [project / 'sentinel', root / 'private/kimi/sentinel']
             for marker in markers:
                 marker.write_text('preserved')
+            # Simulate free space on the copy destination without filling the NAS.
+            # A failed probe must never even start cp or modify the saved selection.
+            df, cp = tools / 'df', tools / 'cp'
+            df.write_text('#!/bin/sh\n[ "$4" = "$HOME/private" ] || exit 1\nprintf "Avail\\n  1\\n"\n')
+            cp.write_text('#!/bin/sh\ntouch "$HOME/copy-started"\nexit 1\n')
+            df.chmod(0o700)
+            cp.chmod(0o700)
+            try:
+                failure = json.loads(request('/api/engines/select', {'id': new}, 503))
+                assert '预检空间不足' in failure['error'], failure
+                assert not (root / 'copy-started').exists()
+                assert not list((root / 'private').glob('.home-copy-*'))
+                assert json.loads(request('/api/engines'))['current'] == old
+                assert all(marker.read_text() == 'preserved' for marker in markers)
+            finally:
+                df.unlink()
+                cp.unlink()
+            print('PASS actual FPK: low destination space stops selection before cp and preserves the old engine')
             binary = root / 'private/engines' / new / 'kimi'
             saved = binary.rename(binary.with_name('kimi.missing'))
             try:
@@ -182,11 +291,49 @@ def check(root, target, scenario):
                     assert result['binary_sha256'] == lock['KIMI_BINARY_SHA256']
                 request('/api/engines/select', {'id': engine_id}, 204)
                 request('/api/project', {'path':str(project)}, 204)
-                start_engine(version)
+                if scenario == 'native':
+                    assert not (root / 'private/engines' / engine_id / 'web').exists()
+                    state = json.loads(request('/api/status'))
+                    assert state['native_web'] and not state['workspace_available'] and '内网访问' in state['workspace_message']
+                    request('/api/service/start', {}, 409)
+                    assert not json.loads(request('/api/web-access'))['enabled']
+                    npm = '2.10.1-o1-node'
+                    request('/api/engines/download', {'id':npm, 'download_source':'npmmirror'})
+                    request('/api/engines/select', {'id':npm}, 204)
+                    api = start_engine('2.10.1')
+                    failure = json.loads(request('/api/engines/select', {'id':engine_id,'restart_from':npm}, 409))
+                    assert '内网访问' in failure['error']
+                    assert json.loads(request(api + '/meta'))['data']['server_version'] == '2.10.1'
+                    assert not json.loads(request('/api/status'))['native_web']
+                    assert not json.loads(request('/api/web-access'))['enabled']
+                    request('/api/service/stop', {}, 204)
+                    password = secrets.token_hex(16)
+                    request('/api/web-access', {'enabled':True,'port':5494,'auth_enabled':True,'password':password}, 204)
+                    api = start_engine('2.10.1')
+                    request('/api/engines/select', {'id':engine_id,'restart_from':npm}, 204)
+                    state = json.loads(request('/api/status'))
+                    assert state['service'] == 'running' and state['native_web'] and state['workspace_available']
+                    request('/web/', expected=403)
+                    request(api + '/meta', expected=403)
+                    native_web(origin, request, project, password)
+                else:
+                    start_engine(version)
                 request('/api/service/stop', {}, 204)
                 assert (project / 'sentinel').read_text() == 'preserved'
             if scenario == 'native':
                 print('PASS actual FPK: 2.10.0 native verified against lock, selected, started and stopped without Worktree')
+                # The 2.10.1 binary downloads successfully but cannot bind new sessions to fnos.
+                native = '2.10.1-o1-native'
+                lock = dict(line.split('=', 1) for line in (BASE / 'scripts/kimi-2.10.1.lock').read_text().splitlines() if line.startswith('KIMI_'))
+                result = json.loads(request('/api/engines/download', {'id': native, 'download_source': 'official'}))
+                assert result['id'] == native and result['binary_sha256'] == lock['KIMI_BINARY_SHA256']
+                assert 'adaptation' not in result
+                failure = json.loads(request('/api/engines/select', {'id': native}, 503))
+                assert '项目隔离' in failure['error'] and 'npm' in failure['error'], failure
+                assert json.loads(request('/api/engines'))['current'] == '2.10.0-o1-native'
+                assert (project / 'sentinel').read_text() == 'preserved'
+                assert not list((root / 'private').glob('.home-copy-*'))
+                print('PASS actual FPK: native 2.10.1 verified, blocked at session precheck, 2.10.0 preserved')
                 return
             failure = request('/api/engines/download', {'id':'2.7.3-o1-node','download_source':'npmmirror'}, 503)
             assert b'npm_dependencies_required' in failure
@@ -301,6 +448,26 @@ def main():
             with tarfile.open(root / 'app.tgz') as inner:
                 inner.extractall(target)
             check(root, target, scenario)
+            if scenario == 'native':
+                # A legacy install may still have the old copied Web directory.
+                old_web = root / 'private/engines/2.10.0-o1-native/web'
+                old_web.mkdir()
+                (old_web / 'index.html').write_text('unused')
+                with candidate.server(root, target) as origin:
+                    with candidate.sync_playwright() as tool:
+                        client = tool.request.new_context(extra_http_headers=candidate.HEADERS)
+                        deadline = time.monotonic() + 20
+                        while True:
+                            state = client.get(origin + '/app/kimicode/api/status').json()
+                            if state['service'] == 'running':
+                                break
+                            assert state['service'] == 'starting' and time.monotonic() < deadline, state['service']
+                            time.sleep(.1)
+                        assert state['native_web'] and state['workspace_available']
+                        assert client.get(origin + '/app/kimicode/web/').status == 403
+                        assert (old_web / 'index.html').read_text() == 'unused'
+                        client.dispose()
+                print('PASS actual FPK: native follows startup with saved proxy settings')
 
 
 if __name__ == '__main__':

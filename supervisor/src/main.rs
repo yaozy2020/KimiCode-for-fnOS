@@ -1,9 +1,11 @@
 mod api;
+mod compatibility;
 mod config;
 mod device;
 mod discovery;
 mod engines;
 mod gateway_socket;
+mod npm_web;
 mod offline_providers;
 mod policy;
 mod process;
@@ -48,6 +50,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Listen::Gateway(path) => {
             let (listener, _cleanup) = gateway_socket::bind(path)?;
             app.web_access.start(app.clone()).await;
+            app.start_on_boot().await;
             let result = axum::serve(RootListener(listener), gateway);
             tokio::select! {
                 result = result => result?,
@@ -59,6 +62,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let listener = TcpListener::bind(address).await?;
             report_tcp(listener.local_addr()?);
             app.web_access.start(app.clone()).await;
+            app.start_on_boot().await;
             let result = axum::serve(listener, gateway);
             tokio::select! {
                 result = result => result?,

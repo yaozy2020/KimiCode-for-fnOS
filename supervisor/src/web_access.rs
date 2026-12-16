@@ -195,6 +195,15 @@ impl Access {
         }))
     }
 
+    pub async fn listening(&self) -> bool {
+        let state = self.0.lock().await;
+        state.settings.enabled
+            && state
+                .server
+                .as_ref()
+                .is_some_and(|server| !server.task.is_finished())
+    }
+
     pub async fn view(&self) -> serde_json::Value {
         let state = self.0.lock().await;
         let stopped = state
@@ -321,6 +330,23 @@ pub fn router(app: App) -> Router {
         .with_state(app)
 }
 
+// Root-relative workers and client history only redirect. Content and API
+// access still require the grant scoped to /app/kimicode/web/.
+fn native_redirect(path: &str) -> bool {
+    path == "/admin/sessions"
+        || path == "/favicon.ico"
+        || ["/assets/", "/sessions/"].iter().any(|prefix| {
+            path.strip_prefix(prefix).is_some_and(|name| {
+                !name.is_empty()
+                    && name.len() <= 255
+                    && !name.starts_with('.')
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+        })
+}
+
 fn private_address(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
@@ -415,6 +441,24 @@ async fn gate(State(app): State<App>, mut request: Request, next: Next) -> Respo
             .map_or(state.settings.port, |server| server.port);
         request_origin(request.headers(), port)?;
         let path = request.uri().path();
+        if native_redirect(path)
+            && matches!(*request.method(), Method::GET | Method::HEAD)
+            && !request.headers().contains_key(header::UPGRADE)
+            && !matches!(
+                unique(request.headers(), "sec-fetch-site"),
+                Ok(Some("cross-site"))
+            )
+        {
+            drop(state);
+            if app
+                .upstream()
+                .await
+                .is_ok_and(|upstream| upstream.native_web)
+            {
+                return Ok(Redirect::temporary(&format!("{PREFIX}{path}")).into_response());
+            }
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
         if path != "/" && path != PREFIX && !path.starts_with("/app/kimicode/web/") {
             return Ok(StatusCode::NOT_FOUND.into_response());
         }
@@ -434,6 +478,14 @@ async fn gate(State(app): State<App>, mut request: Request, next: Next) -> Respo
             return Err(ApiError::new(StatusCode::FORBIDDEN, "不接受跨站工作台请求"));
         }
         state.expire();
+        // A cookie scoped to the workspace is absent on a root reload.
+        // Only redirect here. The destination always checks its own grant.
+        if matches!(path, "/" | PREFIX)
+            && !upgrade
+            && matches!(*request.method(), Method::GET | Method::HEAD)
+        {
+            return Ok(Redirect::temporary("/app/kimicode/web/").into_response());
+        }
         if path != LOGIN && path != "/app/kimicode/web/_logout" {
             let grant = if state.settings.auth_enabled {
                 session_cookie(request.headers())

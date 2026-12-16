@@ -16,3 +16,39 @@ diff --git a/apps/desktop/src/renderer/api/config.ts b/apps/desktop/src/renderer
  }
  
  function defaultServerOrigin(): string {
+diff --git a/packages/app-client/src/client/useKimiWebClient.ts b/packages/app-client/src/client/useKimiWebClient.ts
+--- a/packages/app-client/src/client/useKimiWebClient.ts
++++ b/packages/app-client/src/client/useKimiWebClient.ts
+@@ -501,4 +501,14 @@
+-function recoverStaleConnection(): void {
++const fnosInstance = typeof document !== 'undefined' ? document.querySelector('meta[name="fnos-instance"]') : null;
++function fnosInstanceExpired(): boolean {
++  return fnosInstance?.hasAttribute('data-expired') === true;
++}
++fnosInstance?.addEventListener('fnos-instance-changed', () => {
++  if (!fnosInstanceExpired()) return;
++  getEventConn()?.close();
++  warningsStore().dismissWsError();
++}, { once: true });
++
++function recoverStaleConnection(): void {
+   const conn = getEventConn();
+   if (conn !== null && conn.health().stale) {
+     traceKeyEvent('ws:stale-reconnect', {
+@@ -1518,6 +1528,7 @@ function createOnErrorHandler(): KimiEventHandlers['onError'] {
+       errorCode: code,
+       fatal,
+     });
++    if (fnosInstanceExpired() && msg === 'WebSocket error') return;
+     warningsStore().pushWarning({
+       severity: 'error',
+       title: t('warnings.wsTitle'),
+@@ -1586,6 +1597,7 @@ function createOnConversationHandler(): NonNullable<KimiEventHandlers['onConversation']> {
+ export function connectEventsIfNeeded(): void {
+   if (getEventConn() !== null) return;
+   if (typeof WebSocket === 'undefined') return;
+-
++  if (fnosInstanceExpired()) return;
++
+   traceKeyEvent('ws:connection', { status: 'connecting' });
+   connectionStore().markConnecting();

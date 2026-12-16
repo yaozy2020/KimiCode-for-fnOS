@@ -29,6 +29,15 @@ def feed_version(data, field):
     return value
 
 
+def kimi_version(data):
+    if not isinstance(data, dict) or type(data.get('schemaVersion')) is not int or data['schemaVersion'] != 1:
+        raise ValueError('unsupported official feed schema')
+    version = feed_version(data, 'version')
+    if not re.fullmatch(r'[0-9]{1,5}(?:\.[0-9]{1,5}){2}', version):
+        raise ValueError('invalid Kimi stable version')
+    return version
+
+
 def current_version(path, key=None):
     text = path.read_text(encoding="utf-8").strip()
     if key is None:
@@ -79,14 +88,17 @@ def main():
     parser = argparse.ArgumentParser(description="Report whether an upstream stable version needs adaptation.")
     parser.add_argument("--project", required=True)
     parser.add_argument("--feed", required=True)
-    parser.add_argument("--field", required=True)
+    field = parser.add_mutually_exclusive_group(required=True)
+    field.add_argument("--field")
+    field.add_argument("--kimi-stable", action="store_true", help="Require the Kimi schema and installer version format")
     parser.add_argument("--current-file", type=Path, required=True)
     parser.add_argument("--current-key")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--github-output", type=Path)
     args = parser.parse_args()
-    report = evaluate(args.project, current_version(args.current_file, args.current_key),
-                      feed_version(fetch(args.feed), args.field), args.feed)
+    data = fetch(args.feed)
+    latest = kimi_version(data) if args.kimi_stable else feed_version(data, args.field)
+    report = evaluate(args.project, current_version(args.current_file, args.current_key), latest, args.feed)
     rendered = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     print(rendered, end="")
     if args.output:

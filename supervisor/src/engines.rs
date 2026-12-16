@@ -39,6 +39,10 @@ pub struct Release {
 }
 
 impl Release {
+    pub fn native_web(&self) -> bool {
+        self.runtime.as_deref() == Some("native")
+    }
+
     pub fn worktrees_supported(&self) -> bool {
         self.runtime.as_deref() == Some("node")
             && self.adaptation.as_deref() == Some("fnos-worktree-v1")
@@ -67,12 +71,13 @@ fn numeric(value: &str) -> bool {
 
 // Engine ids are `<numeric version>-r<revision>` for legacy entries, including
 // engines preserved from earlier bundled candidates. Official entries use
-// `<version>-o1-node` or `<version>-o1-native`; the old `<version>-o1` remains valid.
+// -o1-node, -o1-node-basic or -o1-native. Legacy -o1 remains valid.
+// The basic identity is an installer result, never a download request.
 fn split_id(id: &str) -> Option<(&str, Kind)> {
     let (version, suffix) = id.split_once('-')?;
     let kind = match suffix.strip_prefix('r') {
         Some(revision) if numeric(revision) && !revision.starts_with('0') => Kind::Release,
-        _ if matches!(suffix, "o1" | "o1-node" | "o1-native") => Kind::Official,
+        _ if matches!(suffix, "o1" | "o1-node" | "o1-node-basic" | "o1-native") => Kind::Official,
         _ => return None,
     };
     (version.split('.').count() == 3 && version.split('.').all(numeric)).then_some((version, kind))
@@ -97,7 +102,15 @@ pub fn installed(base: &Config, bundled: Option<&Release>) -> io::Result<Vec<Rel
             items.push(release(&entry.path(), id)?);
         }
     }
-    items.sort_by(|a, b| a.id.cmp(&b.id));
+    // Sort before the API takes a page. The suffix identifies a build, not a version component.
+    fn parts(version: &str) -> impl Iterator<Item = u32> + '_ {
+        version.split('.').map(|s| s.parse().unwrap_or_default())
+    }
+    items.sort_by(|a, b| {
+        parts(&b.version)
+            .cmp(parts(&a.version))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     Ok(items)
 }
 
@@ -112,6 +125,8 @@ pub(crate) fn release(dir: &Path, id: &str) -> io::Result<Release> {
         || official != matches!(item.source, Source::Official)
         || (official && item.device_login)
         || (id.ends_with("-o1-node") && item.runtime.as_deref() != Some("node"))
+        || (id.ends_with("-o1-node-basic")
+            && (item.runtime.as_deref() != Some("node") || item.adaptation.is_some()))
         || (id.ends_with("-o1-native") && item.runtime.as_deref() != Some("native"))
     {
         return Err(io::Error::other("invalid installed release"));
@@ -137,7 +152,14 @@ pub fn resolve(base: &Config, bundled: Option<&Release>, id: &str) -> io::Result
         let item = release(&dir, id)?;
         config.binary = Some(dir.join("kimi"));
         config.executor = config.binary.clone();
-        config.workspace_root = Some(dir.join("web"));
+        // Older native installs may still contain a copied, patched npm UI.
+        config.workspace_root = match (item.source, item.runtime.as_deref()) {
+            (_, Some("native")) => None,
+            (Source::Official, Some("node")) => Some(
+                crate::npm_web::resolve(&dir, &item.version).unwrap_or_else(|| dir.join("web")),
+            ),
+            _ => Some(dir.join("web")),
+        };
         item
     };
     Ok(Engine {
@@ -146,10 +168,45 @@ pub fn resolve(base: &Config, bundled: Option<&Release>, id: &str) -> io::Result
     })
 }
 
+// Measure the logical size on one filesystem. Do not rely on cp being able to
+// reflink files, and leave space for metadata and the precheck's own writes.
+async fn check_home_space(source: &Path, destination: &Path) -> io::Result<()> {
+    let usage = Command::new("du")
+        .args(["-sbx", "--"])
+        .arg(source)
+        .output()
+        .await?;
+    let capacity = Command::new("df")
+        .args(["-B1", "--output=avail", "--"])
+        .arg(destination)
+        .output()
+        .await?;
+    if !usage.status.success() || !capacity.status.success() {
+        return Err(io::Error::other("failed to measure home copy space"));
+    }
+    let size = String::from_utf8_lossy(&usage.stdout);
+    let free = String::from_utf8_lossy(&capacity.stdout);
+    let bytes = |value: Option<&str>| {
+        value
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or_else(|| io::Error::other("invalid home copy space measurement"))
+    };
+    let size = bytes(size.split_once('\t').map(|(size, _)| size))?;
+    let available = bytes(free.lines().nth(1))?;
+    let needed = size
+        .saturating_add(size / 20)
+        .saturating_add(64 * 1024 * 1024);
+    if available < needed {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    Ok(())
+}
+
 // Copy of the shared home used to precheck a target engine version. Dropping
 // the guard deletes the copy; the shared home and the saved selection stay
 // unchanged when the precheck fails.
 pub async fn precheck_home(config: &Config) -> io::Result<TempDir> {
+    check_home_space(&config.kimi_home, &config.data).await?;
     let temp = tempfile::Builder::new()
         .prefix(".home-copy-")
         .tempdir_in(&config.data)?;
@@ -429,7 +486,7 @@ pub async fn helper_cancellable(
         .arg(action)
         .arg(root(base)?);
     cmd.args(args);
-    // Official engine installs copy the adapted baseline web shipped in the
+    // npm engine installs copy the adapted baseline web shipped in the
     // package. The path always comes from this process's own configuration,
     // never from the caller's environment.
     let baseline = base.package_root.as_ref().map(|root| root.join("kimi-web"));
@@ -958,6 +1015,36 @@ else:
     }
 
     #[test]
+    fn basic_npm_is_distinct_and_cannot_claim_worktree_support() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        let node = r#","source":"official","runtime":"node""#;
+        let basic = "2.10.0-o1-node-basic";
+        let complete = "2.10.0-o1-node";
+        let marked = format!(r#"{node},"adaptation":"fnos-worktree-v1""#);
+        let dir = install_entry(&config, basic, node)?;
+        install_entry(&config, complete, &marked)?;
+        assert_eq!(installed(&config, None)?.len(), 2);
+        assert!(!resolve(&config, None, basic)?.release.worktrees_supported());
+        assert!(
+            resolve(&config, None, complete)?
+                .release
+                .worktrees_supported()
+        );
+        for extra in [
+            marked.as_str(),
+            r#","source":"official","runtime":"native""#,
+        ] {
+            write(
+                &dir.join("engine.json"),
+                &release_json(basic, "2.10.0", false, extra),
+            );
+            assert!(release(&dir, basic).is_err());
+        }
+        assert!(!valid_id("2.10.0-o1-native-basic"));
+        Ok(())
+    }
+
+    #[test]
     fn valid_ids_cover_release_and_official_suffixes() {
         for id in ["2.7.3-r1", "2.8.1-r12", "10.20.30-r999", "2.8.1-o1"] {
             assert!(valid_id(id), "{id}");
@@ -1042,6 +1129,9 @@ else:
         let (_root, config) = fixture()?;
         install_entry(&config, "2.8.1-o1", r#","source":"official""#)?;
         install_entry(&config, "2.7.3-r1", "")?;
+        install_entry(&config, "2.10.0-o1", r#","source":"official""#)?;
+        install_entry(&config, "2.9.11-r1", "")?;
+        install_entry(&config, "2.9.2-r1", "")?;
 
         let items = installed(&config, None)?;
 
@@ -1050,10 +1140,10 @@ else:
                 .iter()
                 .map(|item| item.id.as_str())
                 .collect::<Vec<_>>(),
-            ["2.7.3-r1", "2.8.1-o1"]
+            ["2.10.0-o1", "2.9.11-r1", "2.9.2-r1", "2.8.1-o1", "2.7.3-r1"]
         );
-        assert_eq!(items[0].source, Source::Release);
-        assert_eq!(items[1].source, Source::Official);
+        assert_eq!(items[0].source, Source::Official);
+        assert_eq!(items[1].source, Source::Release);
         Ok(())
     }
 

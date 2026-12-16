@@ -7,7 +7,10 @@ on:
 
 permissions:
   contents: read
-  issues: write
+
+defaults:
+  run:
+    shell: bash
 
 concurrency:
   group: upstream-kimicode-fnos
@@ -15,10 +18,19 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # The packaged executor uses unprivileged user namespaces. Use a fresh VM
+    # with user namespaces enabled, with no issue token or checkout credentials.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    outputs:
+      latest: ${{ steps.upstream.outputs.latest }}
+      baseline: ${{ steps.upstream.outputs.current }}
+      newer: ${{ steps.upstream.outputs.update_available }}
+      result: ${{ steps.report.outputs.result }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
@@ -26,38 +38,109 @@ jobs:
         id: upstream
         run: |
           python3 -B scripts/check-upstream.py \
-            --project "Kimi Code" \
+            --project "Kimi Code" --kimi-stable \
             --feed https://code.kimi.com/kimi-code/latest.json \
-            --field version \
-            --current-file scripts/kimi-2.10.0.lock \
-            --current-key KIMI_VERSION \
-            --output upstream.json \
-            --github-output "$GITHUB_OUTPUT"
-      - name: Preserve check report
+            --current-file scripts/kimi-2.10.1.lock --current-key KIMI_VERSION \
+            --output upstream.json --github-output "$GITHUB_OUTPUT"
+      - name: Reuse only the same source and engine pair
+        if: github.event_name == 'schedule'
+        id: cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: compatibility.json
+          key: npm-stable-${{ github.sha }}-${{ steps.upstream.outputs.latest }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          node-version: "24"
+      - name: Prepare build tools and run the packaged sandbox check
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          corepack enable
+          mkdir -p "$RUNNER_TEMP/fnpack"
+          python3 tools/resolve-fnpack.py "$RUNNER_TEMP/fnpack"
+          python3 -m pip install playwright websocket-client
+          # The service's clean PATH and executor both need a real Node binary under /usr.
+          sudo install -m 755 "$(command -v node)" /usr/local/bin/node
+          command -v google-chrome
+          python3 -B scripts/test-sandbox.py SandboxTest.test_proc_root_cannot_reach_unmounted_host_files
+      - name: Build the locked Web and test the detected npm release
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          LATEST: ${{ steps.upstream.outputs.latest }}
+          BASELINE: ${{ steps.upstream.outputs.current }}
+        run: |
+          export PATH="$RUNNER_TEMP/fnpack:$PATH" FPK_OUT="$RUNNER_TEMP/unsigned"
+          bash scripts/build.sh
+          status=0
+          python3 -B scripts/test-engine-compatibility.py "$FPK_OUT"/kimicode-*-x86.fpk \
+            --version "$LATEST" --baseline "$BASELINE" --chromium "$(command -v google-chrome)" \
+            --output compatibility.json || status=$?
+          if [[ $status == 2 ]]; then
+            jq -e '.result == "incompatible"' compatibility.json
+          elif [[ $status != 0 ]]; then
+            exit "$status"
+          fi
+      - name: Summarize the verified result
+        id: report
+        env:
+          LATEST: ${{ steps.upstream.outputs.latest }}
+        run: |
+          result=$(jq -er --arg version "$LATEST" 'select(.version == $version and .runtimes == ["node"]) | .result' compatibility.json)
+          case "$result" in
+            compatible|basic|incompatible) ;;
+            *) exit 1 ;;
+          esac
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          echo "Kimi Code $LATEST · $result" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.engines[]? | "- \(.id) · Worktree \(.worktree) · Global search \(.global_search)"' compatibility.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Cache passing compatibility reports only
+        if: steps.cache.outputs.cache-hit != 'true' && steps.report.outputs.result != 'incompatible'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: compatibility.json
+          key: npm-stable-${{ github.sha }}-${{ steps.upstream.outputs.latest }}
+      - name: Preserve reports only
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: kimicode-fnos-upstream-${{ github.run_id }}
-          path: upstream.json
+          path: |
+            upstream.json
+            compatibility.json
           if-no-files-found: error
           retention-days: 30
-      - name: Open one adaptation issue per upstream version
-        if: steps.upstream.outputs.update_available == 'true'
+
+  report-breakage:
+    needs: check
+    if: needs.check.outputs.result == 'incompatible'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Report a repeated core failure once per stable version
+        if: needs.check.outputs.newer == 'true' && github.ref_name == github.event.repository.default_branch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CURRENT: ${{ steps.upstream.outputs.current }}
-          LATEST: ${{ steps.upstream.outputs.latest }}
+          GH_REPO: ${{ github.repository }}
+          BASELINE: ${{ needs.check.outputs.baseline }}
+          LATEST: ${{ needs.check.outputs.latest }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          [[ $LATEST =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$ ]]
           title="适配 Kimi Code ${LATEST}"
-          existing=$(gh issue list --state open --limit 200 --json number,title | jq --arg title "$title" '[.[] | select(.title == $title)] | length')
-          if [ "$existing" != 0 ]; then
-            echo "Adaptation issue already exists"
-            exit 0
-          fi
-          gh issue create --title "$title" --body-file - <<EOF
-          官方 stable 已从当前适配基线 ${CURRENT} 前进到 ${LATEST}。
+          existing=$(gh issue list --state all --search "\"$title\" in:title" --limit 200 --json title | jq --arg title "$title" '[.[] | select(.title == $title)] | length')
+          if [[ $existing == 0 ]]; then
+            gh issue create --title "$title" --body-file - <<EOF
+          使用 Web 基线 ${BASELINE} 验证 npm 官方稳定版 ${LATEST} 时，两次独立测试在对照引擎通过后复现了相同的核心兼容问题。请查看 compatibility.json 和测试记录，定位受影响的 npm 接口。验证修复后再评估是否需要更新应用包。
 
-          这只是版本监测，不代表新版已经兼容。请按 docs/development.md 更新制品校验、源码提交、Web 补丁和设备登录基线。GitHub 只发布源码，CI 仅验证构建；正式安装包经 fnOS 实机安装与升级验收后通过飞牛应用中心分发。
-
-          监测记录：${RUN_URL}
+          ${RUN_URL}
           EOF
+          fi
+      - name: Mark a reproducible core regression as failed
+        run: |
+          echo '::error::Engine compatibility checks failed twice. See compatibility.json.'
+          exit 1

@@ -7,6 +7,11 @@ type Section = keyof typeof labels;
 const sectionOrder = Object.keys(labels) as Section[];
 defineProps<{ active: string }>();
 const emit = defineEmits<{ navigate: [section: Section] }>();
+function navigate(event: MouseEvent, section: Section) {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  emit('navigate', section);
+}
 </script>
 
 <template>
@@ -17,7 +22,7 @@ const emit = defineEmits<{ navigate: [section: Section] }>();
       </span>
       <span class="rail-brand-name">Kimi Code</span>
     </div>
-    <a v-for="id in sectionOrder" :key="id" :href="`#${id}`" :data-section="id" :aria-label="labels[id]" :aria-current="active === id ? 'page' : undefined" @click="emit('navigate', id)">
+    <a v-for="id in sectionOrder" :key="id" :href="`#${id}`" :data-section="id" :aria-label="labels[id]" :aria-current="active === id ? 'page' : undefined" @click="navigate($event, id)">
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <template v-if="id === 'overview'"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></template>
         <template v-else-if="id === 'configuration'"><path d="M4 7h5m4 0h7M4 17h10m4 0h2"/><circle cx="11" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></template>

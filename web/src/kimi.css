@@ -30,6 +30,12 @@ button, .btn {
 /* 与参考一致：挂载容器不参与布局，SectionNav/main-content 直接成为 body 网格项 */
 #consoleRoot { display: contents; }
 
+.startup-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-2); margin-block: var(--sp-3); max-width: 28rem; }
+.startup-options button { min-height: 44px; padding-inline: 6px; font-size: var(--fs-sm); }
+.startup-options button:disabled { filter: grayscale(1); opacity: .6; cursor: not-allowed; }
+.startup-options button[aria-pressed="true"]:enabled { font-weight: 700; }
+@media (forced-colors: active) { .startup-options button[aria-pressed="true"] { outline: 2px solid Highlight; } }
+
 /* 页头（参考 PanelHeader 的信息层级，Kimi 无独立 header 组件） */
 .page-header {
   display: flex;
@@ -57,29 +63,7 @@ h1 {
   text-wrap: pretty;
 }
 h2 { margin: 0; }
-.page-brand {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  margin-bottom: var(--sp-1);
-  color: var(--text-main);
-  font-size: var(--fs-md);
-  font-weight: 700;
-  letter-spacing: -0.02em;
-}
-.page-brand-icon {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 30px;
-  height: 30px;
-  border-radius: var(--r-xs);
-  border: 1px solid var(--brand-icon-border);
-  background: var(--brand-icon-bg);
-  color: var(--primary-text);
-  font-size: var(--fs-md);
-  font-weight: 700;
-}
+.page-brand-icon { display: block; }
 @media (min-width: 769px) { .page-brand { display: none; } }
 
 /* 无障碍：跳转链接与屏幕阅读器文本 */
@@ -123,6 +107,35 @@ h2 { margin: 0; }
 }
 .info-val.is-text {
   font-family: var(--font-sans);
+}
+
+.workspace-list { margin: 0; padding: 0; list-style: none; }
+.workspace-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 6em 12em;
+  gap: 4px 16px;
+  scroll-margin-block: 12px 96px;
+}
+.workspace-row code { min-width: 0; white-space: pre-wrap; user-select: text; }
+.workspace-state { font-size: var(--fs-sm); color: var(--text-sub); }
+.workspace-state.is-invalid { color: var(--danger-text); }
+.workspace-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+html[data-ui-style="miuix"] .workspace-actions .btn-outline {
+  padding-inline: 8px;
+  min-height: 44px;
+  background: transparent;
+  color: var(--text-sub);
+  font-size: var(--fs-sm);
+  border-radius: var(--r-sm);
+}
+html[data-ui-style="miuix"] .workspace-actions .renew { color: var(--primary-text); }
+html[data-ui-style="miuix"] .workspace-actions button:hover:enabled { background: var(--token-bg); }
+@media (max-width: 900px) {
+  .workspace-row { grid-template-columns: minmax(5em, 1fr) auto; gap: 2px 6px; }
+  .workspace-row code { grid-column: 1 / -1; }
+  html[data-ui-style="miuix"] .workspace-row { padding-block: 12px 4px; }
+  .workspace-actions { margin-inline-end: -6px; }
+  html[data-ui-style="miuix"] .workspace-actions .btn-outline { padding-inline: 6px; }
 }
 
 /* 空状态（内联 SVG，非 emoji） */
@@ -176,6 +189,7 @@ h2 { margin: 0; }
   background: var(--token-bg);
 }
 .engine-row-info { display: grid; flex: 1 1 14rem; gap: 4px; min-width: 0; }
+.engine-row-error { flex: 1 0 100%; min-width: 0; margin: 0; color: var(--danger-text); font-size: var(--fs-sm); line-height: 1.6; overflow-wrap: anywhere; }
 .engine-version {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
@@ -184,8 +198,47 @@ h2 { margin: 0; }
   color: var(--text-main);
   overflow-wrap: anywhere;
 }
-.engine-tags { display: flex; flex-wrap: wrap; gap: 4px; }
-.release-meta { color: var(--text-muted); font-size: var(--fs-xs); }
+.engine-list { scroll-margin-top: 1rem; }
+.engine-heading, .engine-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.engine-actions { justify-content: space-between; }
+.engine-row.is-current { border-color: var(--primary-border); background: var(--primary-soft); }
+.engine-tags, .release-meta { color: var(--text-sub); font-size: var(--fs-xs); line-height: 1.6; overflow-wrap: anywhere; }
+.engine-tags.is-active { color: var(--primary-text); font-weight: 600; }
+.release-meta > span { display: inline-block; }
+@media (max-width: 580px) {
+  .engine-actions { flex: 1 0 100%; }
+  .engine-row:has(> button) .engine-row-info { flex-basis: 9rem; }
+}
+.engine-feedback {
+  position: fixed;
+  z-index: 1000;
+  inset: calc(12px + env(safe-area-inset-top, 0px)) 0 auto;
+  width: min(30rem, calc(100% - 24px));
+  margin-inline: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 16px;
+  border: 1px solid var(--primary-border);
+  border-radius: var(--r-md);
+  background: var(--card-bg);
+  color: var(--text-main);
+  box-shadow: var(--shadow-pop);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.engine-feedback.is-error { border-color: var(--danger-border); color: var(--danger-text); }
+.engine-feedback .busy-state { flex: 1; min-width: 0; padding-block: 6px; max-height: 35dvh; overflow-y: auto; }
+.engine-feedback .busy-state:only-child { margin-inline-end: 10px; }
+.engine-feedback .btn-outline { padding: 0; width: 44px; height: 44px; flex: none; }
+.engine-feedback svg { display: block; width: 18px; height: 18px; margin: auto; }
+.engine-target { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; padding: 12px; background: var(--token-bg); border-radius: var(--r-sm); font-size: var(--fs-sm); }
+.engine-target span { color: var(--text-sub); }
+.engine-target code { overflow-wrap: anywhere; font-weight: 600; }
+.engine-confirm .modal-msg + .modal-msg { margin-top: 8px; }
+.engine-confirm .modal-actions button { min-width: 0; padding-inline: 6px; white-space: normal; min-height: 44px; }
+@media (max-width: 360px) { .dialog-confirm.engine-confirm { padding: 16px; } }
 .engine-row button { flex: none; }
 html[data-ui-style="miuix"] .engine-row .btn-outline { background: var(--card-bg); border-color: var(--line-strong); color: var(--text-main); }
 html[data-ui-style="miuix"] .engine-row .btn-outline:hover:not(:disabled) { border-color: var(--primary-border); }
@@ -305,13 +358,88 @@ pre {
   line-height: 1.55;
 }
 
-/* FPK 真机验收（2026-11-30）：移动端触控区域 ≥44px，必要时加 min-width。
-   仅提高触控目标尺寸；颜色、圆角、字体仍全部来自 Miuix 令牌。
-   选择器带 data-ui-style 前缀以覆盖 miuix.css 的 38/34/30px 按钮档。 */
+/* Miuix 移动布局。悬浮栏和页面共用安全区，系统底部留白较大时只收紧额外间距。 */
 @media (max-width: 768px) {
   html[data-ui-style="miuix"] {
-    scroll-padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+    --miuix-card-radius: 16px;
+    --miuix-card-padding-block: var(--sp-3);
+    --miuix-card-padding-inline: clamp(12px, 3.75vw, 16px);
+    --miuix-nav-radius: var(--r-full);
+    --miuix-nav-item-height: 44px;
+    --miuix-nav-bottom: max(10px, env(safe-area-inset-bottom, 0px));
+    --miuix-nav-space: calc(var(--miuix-nav-bottom) + var(--miuix-nav-item-height) + 2 * var(--miuix-nav-padding) + 2px + var(--sp-4));
+    scroll-padding-bottom: var(--miuix-nav-space);
   }
+  /* 切换外观时，页面、导航文字与卡片同帧换色，保留按压反馈。 */
+  html[data-ui-style="miuix"], html[data-ui-style="miuix"] body { transition: none; }
+  .section-nav a, button, .btn { transition-property: transform; }
+  html[data-ui-style="miuix"] body { padding-bottom: var(--miuix-nav-space); }
+  html[data-ui-style="miuix"] .section-nav { bottom: var(--miuix-nav-bottom); }
+  html[data-ui-style="miuix"] .section-nav a {
+    min-height: var(--miuix-nav-item-height);
+    gap: 2px;
+    padding: 3px 2px;
+    border-radius: var(--r-full);
+  }
+  html[data-ui-style="miuix"] .section-nav a svg { width: 19px; height: 19px; }
+  html[data-ui-style="miuix"] .section-nav a[aria-current="page"] { box-shadow: none; }
+  .desktop-nav-label { display: none; }
+  .section-nav .mobile-nav-label { display: inline; }
+
+  /* 分段选择沿用原生单选和按钮语义，未安装时没有选中高亮。 */
+  html[data-ui-style="miuix"] .startup-options,
+  html[data-ui-style="miuix"] .theme-options {
+    margin: 0;
+    gap: var(--sp-1);
+    padding: var(--sp-1);
+    background: var(--token-bg);
+    border-radius: 16px;
+  }
+  html[data-ui-style="miuix"] .startup-options button,
+  html[data-ui-style="miuix"] .theme-option {
+    padding: var(--sp-1);
+    border: 0;
+    border-radius: var(--r-xs);
+    background: transparent;
+    color: var(--text-sub);
+    font-size: var(--fs-sm);
+    box-shadow: none;
+    white-space: normal;
+  }
+  html[data-ui-style="miuix"][data-theme="dark"] {
+    --miuix-selected-bg: #3a3d44;
+  }
+  html[data-ui-style="miuix"] .startup-options button[aria-pressed="true"]:enabled,
+  html[data-ui-style="miuix"] .theme-option.is-selected {
+    background: var(--miuix-selected-bg, var(--card-bg));
+    color: var(--text-main);
+    font-weight: 600;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, .08);
+  }
+  .main-content, .grid { gap: 10px; }
+  .page-header, .page-header > div { align-items: center; }
+  .page-header > div { display: flex; flex-wrap: wrap; gap: 2px 6px; min-width: 0; }
+  .page-header h1 { font-size: var(--fs-xl); }
+  .page-header > div > p { flex-basis: 100%; margin: 0; line-height: 1.5; }
+  /* 版本卡片已经说明了下载、校验与启用顺序。 */
+  .page-header .engine-intro { display: none; }
+  html[data-ui-style="miuix"] .card, .card-body { gap: var(--sp-2); }
+  html[data-ui-style="miuix"] .card-title, #startup-title { font-size: var(--fs-lg); line-height: 1.4; font-weight: 600; }
+  .card-title { flex-wrap: wrap; row-gap: var(--sp-1); }
+  .card-title-left { gap: 6px; }
+  .card-title-left > svg { width: 16px; height: 16px; }
+  .card-note { color: var(--text-sub); line-height: 1.5; }
+  html[data-ui-style="miuix"] .info-row { min-height: 36px; padding-block: 6px; }
+  .section-label { margin-top: 0; padding-top: var(--sp-2); }
+  .workspace-row { row-gap: 0; scroll-margin-bottom: 0; }
+  html[data-ui-style="miuix"] .workspace-row { padding-block: var(--sp-2) 0; }
+  .engine-list { gap: 6px; }
+  .engine-row { padding: 8px 10px; row-gap: 6px; border-radius: var(--r-xs); }
+  .engine-row-info { gap: 2px; }
+  .dialog-confirm { padding: var(--sp-4); border-radius: 20px; }
+  .dialog-confirm > * + * { margin-block-start: var(--sp-3); }
+
+  /* 按钮保持 44px 热区，次要操作减少色块。 */
   html[data-ui-style="miuix"] button,
   html[data-ui-style="miuix"] .btn,
   html[data-ui-style="miuix"] .btn-sm,
@@ -320,9 +448,24 @@ pre {
     min-height: 44px;
     min-width: 44px;
   }
+  html[data-ui-style="miuix"] .btn-sm {
+    padding-inline: 10px;
+    border-block: 3px solid transparent;
+    border-radius: 16px;
+    background-clip: padding-box;
+  }
+  html[data-ui-style="miuix"] .btn-xs {
+    padding-inline: var(--sp-2);
+    border-block: 6px solid transparent;
+    background-clip: padding-box;
+    border-radius: 16px;
+  }
+  html[data-ui-style="miuix"] .card-title .btn-xs { margin-block: -6px; }
+  html[data-ui-style="miuix"] .btn-outline.btn-xs { color: var(--text-sub); }
   html[data-ui-style="miuix"] .engine-row .btn-sm,
   html[data-ui-style="miuix"] .engine-row .btn-xs {
-    min-width: 0;
+    min-width: 44px;
+    border-width: 1px;
     min-height: 36px;
     padding-inline: 10px;
     border-radius: 10px;
@@ -332,6 +475,8 @@ pre {
     content: "";
     position: absolute;
     inset: -4px 0;
+    /* 绝对定位从内边缘起算，补回按钮的 1px 边框。 */
+    margin: -1px;
   }
   .field input, .field select { min-height: 44px; font-size: var(--fs-lg); }
 }
@@ -339,6 +484,8 @@ pre {
 .mobile-nav-label { display: none; }
 
 /* 实时日志：与 <pre> 同款边框底色，但按级别着色、逐行排列并支持自动滚动。 */
+.log-panel .card-title { flex-wrap: wrap; }
+.log-panel .card-title-actions { min-width: 0; }
 .log-list {
   max-height: 28rem;
   overflow-y: auto;
@@ -357,7 +504,7 @@ pre {
   overflow-wrap: anywhere;
 }
 .log-time { flex: none; color: var(--text-dim); }
-.log-text { color: var(--text-main); overflow-wrap: anywhere; }
+.log-text { flex: 1; min-width: 0; color: var(--text-main); overflow-wrap: anywhere; }
 .log-line.error .log-text { color: var(--danger, #c53030); }
 .log-repeat { flex: none; color: var(--text-dim); }
 .log-autoscroll {
@@ -409,11 +556,12 @@ pre {
 }
 
 @media (max-width: 768px) {
-  .desktop-nav-label { display: none; }
-  .mobile-nav-label { display: inline; }
-  .page-header > div > p { max-width: 46rem; }
-  .card-title { align-items: flex-start; }
-  .engine-row { align-items: center; }
+  .log-panel .card-title-actions { gap: var(--sp-1); }
+  .log-list { padding: var(--sp-2); }
+  .log-line { display: block; padding-block: 3px; }
+  .log-time { margin-inline-end: var(--sp-2); font-size: var(--fs-xs); white-space: nowrap; }
+  .log-repeat { margin-inline-start: var(--sp-2); }
+  .log-autoscroll { margin-inline-start: 0; min-height: 44px; }
 }
 
 /* 官方 Kimi UI 令牌覆盖（来源 packages/app-ui/src/style.css，Kimi 2.8.1 锁定源）：

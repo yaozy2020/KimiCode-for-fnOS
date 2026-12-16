@@ -17,7 +17,7 @@ export function authorizeProject(path?: string): void {
   location.assign(url.href)
 }
 
-export function readProjectAuthorization(): { paths: string[]; error: string } | null {
+export function readProjectAuthorization(): { paths: string[]; error: string; renewPath?: string } | null {
   const url = new URL(location.href)
   const method = url.searchParams.get('method')
   if (method !== 'pickSharedFile' && method !== 'authorizeSharedFile') return null
@@ -29,7 +29,8 @@ export function readProjectAuthorization(): { paths: string[]; error: string } |
     const raw = sessionStorage.getItem(stateKey)
     sessionStorage.removeItem(stateKey)
     const pending = raw ? JSON.parse(raw) : null
-    if (!pending || Date.now() - pending.time > 10 * 60_000 || !pending.state || pending.state !== params.get('state')
+    if (!pending || !Number.isFinite(pending.time) || Date.now() - pending.time > 10 * 60_000
+      || !pending.state || pending.state !== params.get('state')
       || pending.method !== method || params.get('appName') !== 'kimicode') {
       throw new Error('无法校验飞牛目录授权结果，请重新选择目录或手动输入路径。')
     }
@@ -38,7 +39,17 @@ export function readProjectAuthorization(): { paths: string[]; error: string } |
         ? '目录授权被拒绝，请确认飞牛管理员身份与应用目录访问权限。'
         : '目录授权未完成，请重新选择目录或手动输入路径。')
     }
-    const result: unknown = JSON.parse(params.get('path') || JSON.stringify(pending.path ? [pending.path] : []))
+    const rawPath = params.get('path')
+    if (method === 'authorizeSharedFile') {
+      const path = pending.path
+      const returned: unknown = rawPath && rawPath !== path ? JSON.parse(rawPath) : path
+      if (typeof path !== 'string' || !path.startsWith('/') || (returned !== path
+        && !(Array.isArray(returned) && returned.length === 1 && returned[0] === path))) {
+        throw new Error('飞牛返回的目录与原工作区不一致，未更新授权。')
+      }
+      return { paths: [], error: '', renewPath: path }
+    }
+    const result: unknown = JSON.parse(rawPath || '[]')
     const paths = Array.isArray(result) ? result.filter((path): path is string => typeof path === 'string' && path.startsWith('/')) : []
     if (!paths.length) throw new Error('未获取到有效目录路径，请手动输入 NAS 绝对路径。')
     return { paths, error: '' }

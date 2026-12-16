@@ -4,14 +4,17 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 
-# Keep these package families aligned with kimi-code-sandbox. Never enumerate
-# unrelated app data, containers or user-managed version-manager directories.
-FAMILIES = ('nodejs_v*', 'python3*', 'git', 'go', 'golang', 'rust', 'jdk*', 'java*', 'php8*')
+# Only these fnOS suites can be mounted by kimi-code-sandbox.
+FAMILIES = ('python3*', 'nodejs_v*', 'git', 'go', 'golang', 'rust', 'jdk*', 'java*', 'php8*')
+RUNTIME_ROOT = re.compile(r'vol[1-9][0-9]*/@appcenter/'
+                          r'(nodejs_v[0-9]+|python3[0-9]*|git|go|golang|rust|jdk[0-9]*|java[0-9]*|php8[0-9]*)')
+SYSTEM_BINS = (Path('/usr/local/bin'), Path('/usr/bin'), Path('/bin'))
+SYSTEM_LIBS = tuple(map(Path, ('/lib/x86_64-linux-gnu', '/usr/lib/x86_64-linux-gnu',
+                               '/lib64', '/usr/lib64', '/lib', '/usr/lib')))
 TOOLS = (
     ('node', 'Node.js', ('node',), ('--version',)),
     ('npm', 'npm', ('npm',), ('--version',)),
@@ -26,26 +29,66 @@ TOOLS = (
 )
 
 
-def package_bins():
-    paths = []
+def package_roots(root=Path('/')):
+    # Prefer the registered target when a suite is present on several volumes.
+    roots = {}
     for family in FAMILIES:
-        for prefix in ('/var/apps',):
-            paths.extend(path / 'target/bin' for path in sorted(Path(prefix).glob(family)))
-        for path in sorted(Path('/').glob('vol*/@appcenter/' + family)):
-            paths.append(path / 'bin')
-    # Prefer the highest fnOS Node/Python suite for project commands.
-    return sorted(set(paths), key=lambda path: str(path), reverse=True)
+        registered = sorted((root / 'var/apps').glob(family + '/target'))
+        volumes = sorted(root.glob('vol*/@appcenter/' + family))
+        for path in registered + volumes:
+            try:
+                suite = path.resolve(strict=True)
+                if RUNTIME_ROOT.fullmatch(str(suite.relative_to(root))) and (suite / 'bin').is_dir():
+                    roots.setdefault(suite.name, suite)
+            except (OSError, RuntimeError, ValueError):
+                continue
+    return list(roots.values())
 
 
-def probe_tool(spec, bins):
+def unique_dirs(paths):
+    seen = set()
+    for path in paths:
+        try:
+            real = path.resolve(strict=True)
+            if real.is_dir() and real not in seen:
+                seen.add(real)
+                yield path
+        except (OSError, RuntimeError):
+            continue
+
+
+def package_bins(roots=None):
+    # Keep older suites mounted for explicit paths and shebangs, but inject
+    # only one version per family. Compare 312 vs 39 and v24 vs v9 numerically.
+    selected = {}
+    if roots is None:
+        roots = package_roots()
+    for suite in roots:
+        family = suite.name.rstrip('0123456789')
+        version = int(suite.name[len(family):] or 0)
+        program = {'nodejs_v': 'node', 'python': 'python3'}.get(family)
+        folder = suite / 'bin'
+        if program and (not (folder / program).is_file() or not os.access(folder / program, os.X_OK)):
+            continue
+        if family not in selected or version > selected[family][0]:
+            selected[family] = (version, folder)
+    return list(unique_dirs(folder for _, folder in selected.values()))
+
+
+def runtime_paths(roots=None):
+    bins = package_bins(roots)
+    libs = [folder.parent / 'lib' for folder in bins if (folder.parent / 'lib').is_dir()]
+    # LD_LIBRARY_PATH precedes the loader cache. Keep system OpenSSL and other
+    # system libraries ahead of the suites, and leave the default alone without suites.
+    path = os.pathsep.join(map(str, unique_dirs([*bins, *SYSTEM_BINS])))
+    library_path = os.pathsep.join(map(str, unique_dirs([*SYSTEM_LIBS, *libs]))) if libs else ''
+    return path, library_path
+
+
+def probe_tool(spec, env):
     key, label, programs, arguments = spec
-    candidates = []
-    for program in programs:
-        candidates.extend(folder / program for folder in bins)
-        candidates.extend(Path(folder) / program for folder in ('/usr/local/bin', '/usr/bin', '/bin'))
-        selected = shutil.which(program)
-        if selected:
-            candidates.append(Path(selected))
+    folders = [Path(folder) for folder in env['PATH'].split(os.pathsep) if folder]
+    candidates = (folder / program for program in programs for folder in folders)
     seen = set()
     reason = 'missing'
     for candidate in candidates:
@@ -58,10 +101,7 @@ def probe_tool(spec, bins):
                 reason = 'permission'
                 continue
             result = subprocess.run([candidate, *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    env={'PATH': ':'.join(map(str, bins)) + ':/usr/local/bin:/usr/bin:/bin',
-                                         'HOME': '/tmp', 'LANG': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1',
-                                         'LD_LIBRARY_PATH': ':'.join(str(folder.parent / 'lib') for folder in bins if (folder.parent / 'lib').is_dir())},
-                                    timeout=5, check=False)
+                                    env=env, timeout=5, check=False)
             # Return only a numeric version, never arbitrary command output.
             match = re.search(rb'\b(?:v)?([0-9]+(?:\.[0-9]+){1,3})\b', result.stdout[:4096])
             if result.returncode != 0 or match is None:
@@ -79,10 +119,12 @@ def probe_tool(spec, bins):
     return {'id': key, 'name': label, 'available': False, 'path': None, 'version': None, 'reason': reason}
 
 
-def probe():
-    bins = package_bins()
+def probe(paths=None):
+    path, library_path = paths if paths is not None else runtime_paths()
+    env = {'PATH': path, 'LD_LIBRARY_PATH': library_path, 'HOME': '/tmp',
+           'LANG': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1'}
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-        return list(pool.map(lambda spec: probe_tool(spec, bins), TOOLS))
+        return list(pool.map(lambda spec: probe_tool(spec, env), TOOLS))
 
 
 def report(sandbox, parent):
@@ -93,8 +135,8 @@ def report(sandbox, parent):
         with tempfile.TemporaryDirectory(prefix='.environment-', dir=parent) as folder:
             # The script itself is sent as code, no project or runtime file is
             # executed from a user-supplied location.
-            code = Path(__file__).read_text() + '\nprint(json.dumps(probe()))\n'
-            result = subprocess.run([sandbox, '--project', folder, '--', '/usr/bin/python3', '-I', '-B', '-c', code],
+            code = Path(__file__).read_text()
+            result = subprocess.run([sandbox, '--project', folder, '--', '/usr/bin/python3', '-I', '-B', '-c', code, '--probe'],
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25,
                                     env={'PATH': '/usr/bin:/bin', 'KIMI_CODE_CACHE_DIR': folder})
             if result.returncode == 0:
@@ -106,3 +148,13 @@ def report(sandbox, parent):
             else:
                 sandbox_status = 'probe_failed'
     return {'host': host, 'sandbox': sandbox_tools, 'sandbox_status': sandbox_status}
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--sandbox-paths']:
+        roots = package_roots()
+        # Fixed system paths and validated suite names contain no newlines.
+        print(*runtime_paths(roots), *roots, sep='\n')
+    elif sys.argv[1:] == ['--probe']:
+        # Measure the paths actually injected after pivot_root.
+        print(json.dumps(probe((os.environ['PATH'], os.environ['LD_LIBRARY_PATH']))))

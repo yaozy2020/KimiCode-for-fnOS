@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 import http.client
 import http.server
 import json
+import os
 from pathlib import Path
 import re
 import selectors
@@ -16,12 +17,13 @@ import threading
 import time
 from getpass import getpass
 import sys
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from playwright.sync_api import sync_playwright
 import websocket
 
 HEADERS = {'X-Trim-Userid':'1000','X-Trim-Isadmin':'true','X-Trim-Username':'candidate'}
 HOLD_SECONDS = 40
+SCREENSHOTS = Path(os.environ.get('FPK_SCREENSHOTS', Path(__file__).resolve().parent / 'out/screenshots'))
 
 # The welcome-page hold mirrors the device-reported failure: after opening the
 # workbench the page must keep exactly one persistent daemon WebSocket alive
@@ -210,13 +212,32 @@ def check_config_warnings(response):
     return warnings
 
 
+def search_available(request, api):
+    paths = request(api.removesuffix('/api/v1') + '/openapi.json')['paths']
+    assert isinstance(paths, dict) and '/api/v1/sessions' in paths
+    return 'post' in paths.get('/api/v1/search', {})
+
+
 def accept_test_project(page):
-    overlay = page.locator('.ui-dialog__overlay')
-    text = overlay.inner_text()
+    # An already trusted workspace may dismiss its prompt during startup. Keep
+    # the original node so a different dialog cannot inherit the acceptance.
+    node = page.query_selector('.ui-dialog__overlay')
+    if not node:
+        return
+    text = node.inner_text()
     assert 'Trust this project' in text or '信任此项目' in text, 'unexpected workbench dialog: ' + sanitize(text)[:120]
-    with page.expect_response(lambda resp: '/api/v1/workspaces/' in resp.url and resp.url.endswith('/trust') and resp.request.method == 'POST' and resp.status == 200, timeout=15000):
-        page.keyboard.press('Control+Enter')
-    overlay.wait_for(state='detached', timeout=15000)
+    button = node.query_selector('button.trust-opt.primary')
+    assert button
+    try:
+        button.click(trial=True, timeout=5000)
+    except Exception:
+        if not node.evaluate('el => el.isConnected'):
+            return
+        raise
+    with page.expect_response(lambda resp: '/api/v1/workspaces/' in resp.url and resp.url.endswith('/trust') and resp.request.method == 'POST', timeout=15000) as trust:
+        button.click(timeout=10000)
+    assert trust.value.status == 200, ('project trust', trust.value.status)
+    page.wait_for_function('el => !el.isConnected', arg=node, timeout=15000)
 
 
 def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
@@ -257,13 +278,19 @@ def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
         assert evaluation['result'].get('value')=='blocked','WebAssembly support must not enable JavaScript unsafe-eval'
     finally:cdp.detach()
     overlay=page.locator('.ui-dialog__overlay')
-    page.add_locator_handler(overlay, lambda: accept_test_project(page))
+    # Another project can prompt immediately after the first one. The handler
+    # waits for its own node and verifies each new dialog before interacting.
+    page.add_locator_handler(overlay, lambda: accept_test_project(page), no_wait_after=True)
     skip=page.get_by_role('button',name=re.compile('^(Skip|跳过)$'))
     if skip.count() and skip.is_visible():
         skip.click()
     page.wait_for_function("() => !document.body.innerText.includes('No project')",timeout=15000)
-    workspace=page.locator('.fnos-workspace code')
-    assert workspace.all_inner_texts()==[str(item) for item in projects],'all fnOS workspace paths must be visible'
+    workspace=page.locator('.fnos-workspace')
+    summary=workspace.locator('summary')
+    summary.wait_for()
+    assert summary.locator('span').inner_text()==str(len(projects))
+    assert not workspace.locator('ul').is_visible(),'workspace paths must start collapsed'
+    assert workspace.locator('code').all_text_contents()==[str(item) for item in projects]
     for item in projects:
         page.get_by_text(item.name,exact=True).first.wait_for(state='visible',timeout=15000)
     nas_button=page.get_by_role('button',name='从 NAS 选择',exact=True)
@@ -335,6 +362,13 @@ def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
     if skip.count() and skip.is_visible():
         skip.click()
         page.locator('.wizard').wait_for(state='detached',timeout=15000)
+    # Interact after onboarding, on the same page as the restored attachment.
+    summary.click()
+    workspace.locator('ul').wait_for()
+    assert workspace.locator('code').all_inner_texts()==[str(item) for item in projects]
+    summary.press('Space')
+    workspace.locator('ul').wait_for(state='hidden')
+    assert attachment.is_visible()
     page.locator('.side-footer-settings').click()
     page.get_by_role('tab',name=re.compile('^(Lab|实验室)$')).click()
     progress=page.get_by_role('switch',name=re.compile('^(Progress updates|进展更新)$'))
@@ -405,18 +439,355 @@ def check_lan_workbench_entry(page, lan):
         popup.close()
 
 
-# The single main scenario: from the empty panel, the official stable entry is
-# discovered through the helper catalog, downloaded from the official precise
-# manifest and verified locally (digest, checksum, real --version), then
-# selected, authorized on a temporary project and opened in the real Web.
-# There is no offline package path.
-def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False, download_source='npmjs'):
+def check_project_picker(origin, project, request):
+    child = project / 'picker-child'
+    fresh = project.with_name(project.name + '-new')
+    for directory in (child, fresh):
+        directory.mkdir(exist_ok=True)
+    with sync_playwright() as tool, InjectProxy(urlsplit(origin).netloc) as proxy:
+        browser = tool.chromium.launch(executable_path='/usr/bin/chromium', args=['--no-sandbox'])
+        page = browser.new_page()
+        page.set_default_timeout(10000)
+        trust = page.get_by_role('dialog').filter(has_text=re.compile('Trust this project|信任此项目'))
+        page.add_locator_handler(trust, lambda: accept_test_project(page))
+        skip = page.get_by_role('button', name=re.compile('^(Skip|跳过)$'))
+        page.add_locator_handler(skip, lambda: skip.click())
+        page.goto(proxy.origin() + '/app/kimicode/web/')
+        page.locator('.fnos-workspace summary').wait_for()
+        instance = page.locator('meta[name="fnos-instance"]').get_attribute('content')
+        endpoint = '/api/plugin/fnos/projects'
+        before = request('/api/plugin/fnos/state')['paths']
+        request(endpoint, {'instance': 'stale', 'paths': [str(fresh)]}, expected=409)
+        request(endpoint, {'instance': instance, 'paths': [str(fresh), str(fresh / 'missing')]}, expected=400)
+        request(endpoint, {'instance': instance, 'paths': [str(child)]}, expected=204)
+        assert before == request('/api/plugin/fnos/state')['paths']
+        def open_dialog():
+            page.get_by_role('button', name=re.compile('^(New Project|新建项目)$')).first.click()
+            page.locator('.fnos-project-picker option').nth(1).wait_for(state='attached')
+
+        def picker(route):
+            params = parse_qs(urlsplit(route.request.url).query)
+            query = urlencode(dict(method='pickSharedFile', state=params['state'][0], appName='kimicode', **result))
+            route.fulfill(content_type='text/html', body='<script>location.replace(' + json.dumps(params['redirectUri'][0] + '?' + query) + ')</script>')
+
+        page.context.route('**/app-auth/pick-shared-file?*', picker)
+        choose = page.get_by_role('button', name='从飞牛新增授权')
+        submit = page.locator('.we-panel').get_by_role('button', name=re.compile('^(Create|创建)$'))
+        status = page.locator('.fnos-dir-status')
+        open_dialog()
+        page.locator('.fnos-project-picker select').select_option(str(project))
+        status.filter(has_text='控制面板已授权').wait_for()
+        page.locator('.we-dir-rm').click()
+        result = {'status': 'success', 'path': json.dumps([str(child)])}
+        choose.click()
+        status.filter(has_text='控制面板已授权').wait_for()
+        submit.click()
+        page.locator('.we-panel').wait_for(state='hidden')
+        assert before == request('/api/plugin/fnos/state')['paths']
+        assert request('/web/instance/' + instance + '/api/v1/meta')['code'] == 0
+        open_dialog()
+        name = page.locator('.we-panel input').first
+        name.fill('Picker project')
+        result = {'status': 'error', 'error': 'access_denied'}
+        choose.click()
+        page.get_by_text('飞牛未授予目录权限', exact=False).wait_for()
+        assert name.input_value() == 'Picker project' and status.count() == 0
+        result = {'status': 'success', 'path': json.dumps([str(fresh)])}
+        choose.click()
+        status.filter(has_text='新授权 · 待加入控制面板').wait_for()
+        assert name.input_value() == 'Picker project'
+        page.locator('.fnos-project-picker select').select_option(str(project))
+        status.filter(has_text='控制面板已授权').wait_for()
+        assert status.count() == 2
+        page.set_viewport_size({'width': 375, 'height': 812})
+        assert page.locator('.we-panel').evaluate('el => el.scrollWidth <= el.clientWidth + 1')
+        page.set_viewport_size({'width': 1280, 'height': 720})
+        confirmations = []
+        def confirm_restart(dialog):
+            confirmations.append(dialog.message)
+            if len(confirmations) == 1:
+                dialog.dismiss()
+            else:
+                dialog.accept()
+        page.on('dialog', confirm_restart)
+        with page.expect_event('dialog'):
+            submit.click()
+        assert str(fresh) in confirmations[0] and '重启' in confirmations[0]
+        assert before == request('/api/plugin/fnos/state')['paths']
+        with page.expect_navigation(wait_until='domcontentloaded', timeout=45000):
+            submit.click()
+        current = page.locator('meta[name="fnos-instance"]').get_attribute('content')
+        assert current and current != instance
+        page.get_by_text('Picker project', exact=True).first.wait_for()
+        assert request('/api/plugin/fnos/state')['paths'] == before + [str(fresh)]
+        items = request('/web/instance/' + current + '/api/v1/workspaces')['data']['items']
+        assert [(item['name'], item['additional_dirs']) for item in items if item['root'] == str(fresh)] == [('Picker project', [str(project)])]
+        browser.close()
+    request('/api/project', {'path': str(fresh)}, method='DELETE', expected=204)
+    print('Project picker passed panel reuse, nested paths, refusal, restart confirmation and project recovery.', flush=True)
+
+
+def check_workspace_renewal(root, target):
+    # Simulate only the fnOS redirect. Use the packaged panel, real project API
+    # and a replacement directory at the original path to exercise inode changes.
+    data = root / 'renewal'
+    project, other = data / '项目 A', data / 'other'
+    for directory in (project, other, data / 'cache'):
+        directory.mkdir(parents=True)
+    with server(root, target, data_root=data) as origin, sync_playwright() as tool:
+        browser = tool.chromium.launch(executable_path='/usr/bin/chromium', args=['--no-sandbox'])
+        page = browser.new_page(extra_http_headers=HEADERS)
+        panel = origin + '/app/kimicode/'
+        api = panel + 'api/project'
+        headers = {'Origin': origin}
+        for path in (project, other):
+            assert page.request.post(api, headers=headers, data={'path': str(path)}).status == 204
+        project.rename(data / 'previous')
+        project.mkdir()
+        page.goto(panel + '#authorization')
+        renew = page.get_by_role('button', name='重新授权 ' + str(project), exact=True)
+        posts = []
+        page.on('request', lambda req: posts.append(req.post_data_json)
+                if req.url == api and req.method == 'POST' else None)
+
+        def redirect(route):
+            query = parse_qs(urlsplit(route.request.url).query)
+            if 'path' in query:
+                assert query['path'] == [str(project)]
+            result = dict(method='authorizeSharedFile' if 'path' in query else 'pickSharedFile',
+                          appName='kimicode', state=query['state'][0], status='success',
+                          path=json.dumps(query.get('path', [str(data / 'previous')])))
+            result.update(changes)
+            callback = query['redirectUri'][0] + '?' + urlencode(result)
+            route.fulfill(content_type='text/html', body='<script>location.replace(' + json.dumps(callback) + ')</script>')
+
+        page.route('**/app-auth/authorize-shared-file?*', redirect)
+        for changes, reason in [({'status': 'error', 'error': 'access_denied'}, '目录授权被拒绝'),
+                                ({'state': 'mismatch'}, '无法校验'),
+                                ({'path': json.dumps([str(other)])}, '与原工作区不一致')]:
+            renew.click()
+            page.locator('#path-error').filter(has_text=reason).wait_for(timeout=5000)
+            assert posts == []
+        changes = {}
+        # ACLs on the NAS can keep a chmod 0555 directory writable even in tests.
+        # Exercise the panel's handling of a failed write probe explicitly.
+        def read_only(route):
+            route.fulfill(status=403, json={'error': '项目目录不可写或已发生变化'})
+
+        page.route(api, read_only)
+        renew.click()
+        page.get_by_role('alert').filter(has_text='项目目录不可写').wait_for(timeout=5000)
+        assert not page.get_by_text('工作区已恢复读写权限', exact=False).is_visible()
+        page.unroute(api, read_only)
+        posts.clear()
+        project.rmdir()
+        renew.click()
+        page.get_by_role('alert').filter(has_text='无法访问项目目录').wait_for(timeout=5000)
+        assert posts == [{'path': str(project), 'renew_only': True}]
+        posts.clear()
+        project.mkdir()
+        renew.click()
+        page.get_by_text('工作区已恢复读写权限：' + str(project), exact=True).wait_for(timeout=5000)
+        assert not renew.is_visible()
+        page.reload()
+        page.get_by_text('已授权工作区', exact=True).wait_for()
+        assert posts == [{'path': str(project), 'renew_only': True}]
+        assert page.request.get(panel + 'api/status').json()['projects'] == [
+            {'path': str(path), 'authorized': True, 'writable': True} for path in (project, other)]
+        page.route('**/app-auth/pick-shared-file?*', redirect)
+        page.get_by_role('button', name='从飞牛选择目录').click()
+        page.wait_for_function('path => document.querySelector("#project-path")?.value === path',
+                               arg=str(data / 'previous'), timeout=5000)
+        assert len(posts) == 1
+        project.rename(data / 'replacement')
+        project.symlink_to(other, target_is_directory=True)
+        assert page.request.post(api, headers=headers, data=posts[0]).status == 409
+        project.unlink()
+        (data / 'replacement').rename(project)
+        assert page.request.delete(api, headers=headers, data={'path': str(project)}).status == 204
+        assert page.request.post(api, headers=headers, data=posts[0]).status == 409
+        browser.close()
+
+
+def check_plugin_reconnect(page, plugin):
+    # Isolated page, deterministic outage. No service traffic or user data.
+    page.evaluate('''() => {
+        document.head.insertAdjacentHTML('beforeend', '<meta name="fnos-instance" content="abcd"><meta name="fnos-web" content="npm">')
+        window.WebSocket = class extends EventTarget { close() {} }
+    }''')
+    page.add_script_tag(path=str(plugin))
+    calls = []
+    def archived(route):
+        calls.append(route.request.method)
+        route.fulfill(status=200 if len(calls) == 2 else 503, body='{}')
+    page.route('**/instance/abcd/api/v1/sessions?*', archived)
+    result = page.evaluate('''async () => {
+        const prefix = '/app/kimicode/web/instance/abcd/api/v1/'
+        const list = prefix + 'sessions?archived=true&page_size=50&include=git'
+        const read = async (url, options) => (await fetch(url, options)).status
+        const results = [await read(list), await read(list), await read(list, {method:'POST'}),
+          await read(prefix+'sessions?archived=false')]
+        const controller = new AbortController()
+        const pending = read(list, {signal:controller.signal}).catch(error => error.name)
+        setTimeout(() => controller.abort(), 100)
+        results.push(await pending)
+        return results
+    }''')
+    assert result == [200, 503, 503, 503, 'AbortError'], result
+    assert calls == ['GET','GET','GET','GET','POST','GET','GET'], calls
+    page.evaluate('''() => {
+        window.genericErrors = 0
+        window.disconnect = () => {
+            const socket = new WebSocket('/app/kimicode/web/instance/abcd/api/v1/ws')
+            socket.addEventListener('error', () => window.genericErrors++)
+            socket.dispatchEvent(new Event('error'))
+            socket.dispatchEvent(new Event('close'))
+        }
+        disconnect(); disconnect(); disconnect()
+    }''')
+    notice = page.locator('.fnos-notice[data-connection="offline"]')
+    notice.wait_for(timeout=4000)
+    page.evaluate('disconnect()')
+    assert notice.count() == 1 and page.evaluate('window.genericErrors') == 0
+    page.evaluate("new WebSocket('/app/kimicode/web/instance/abcd/api/v1/ws').dispatchEvent(new Event('open'))")
+    assert not notice.count()
+    print('Archived list retries once on 503, stops on abort, never replays writes. One offline notice clears on reconnect.', flush=True)
+
+
+def check_plugin_entry(page, mobile):
+    if mobile:
+        page.locator('.topbar > button:last-child').click()
+        sheet = page.locator('.sheet-body')
+        sheet.locator('.srow.pref').first.wait_for()
+        assert not sheet.locator('[class*="fnos-"]').count(), 'fnOS must not add controls to mobile settings'
+        assert not sheet.get_by_text('飞牛适配增强', exact=True).count()
+        page.keyboard.press('Escape')
+        sheet.wait_for(state='hidden')
+        return
+
+    page.locator('.side-footer-settings').click()
+    page.get_by_role('tab', name=re.compile('^(Plugins|插件)$')).click()
+    panel = page.locator('.plugins-panel')
+    panel.locator('.pp-toolbar').wait_for()
+    card = panel.locator('.fnos-plugin-card')
+    assert not card.count()
+    installed = panel.get_by_role('tab', name=re.compile('^(My plugins|我的插件)$', re.I))
+    installed.click()
+    card.get_by_text('飞牛适配增强', exact=True).wait_for()
+    card.get_by_text('v0.2.0', exact=True).wait_for()
+    setting = card.get_by_role('combobox')
+    assert setting.input_value() == 'collapsed'
+    setting.select_option('hidden')
+    assert page.locator('.fnos-workspace').is_hidden() and page.locator('.fnos-nas-button').is_visible()
+    panel.get_by_role('tab', name=re.compile('^(Marketplace|Plugin marketplace|插件市场)$', re.I)).click()
+    card.wait_for(state='detached')
+    installed.click()
+    assert setting.input_value() == 'hidden'
+    setting.select_option('collapsed')
+    page.locator('.fnos-workspace summary').wait_for()
+    page.keyboard.press('Escape')
+    panel.wait_for(state='hidden')
+
+
+def check_mobile_resume(origin, project, sid, api, restart):
+    """Keep a phone tab open while the desktop changes a file and restarts Kimi."""
+    with InjectProxy(urlsplit(origin).netloc) as proxy, sync_playwright() as tool:
+        browser = tool.chromium.launch(executable_path='/usr/bin/chromium', args=['--no-sandbox'])
+        desktop = browser.new_page()
+        desktop.set_default_timeout(12000)
+        desktop_trust = desktop.get_by_role('dialog').filter(has_text=re.compile('Trust this project|信任此项目'))
+        desktop.add_locator_handler(desktop_trust, lambda: accept_test_project(desktop))
+        phone = browser.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
+        url = proxy.origin() + '/app/kimicode/web/sessions/' + sid
+        marker = project / 'resume-test.txt'
+        marker.write_text('original')
+        draft = '手机未发送的草稿'
+        phone.set_default_timeout(12000)
+        trust = phone.get_by_role('dialog').filter(has_text=re.compile('Trust this project|信任此项目'))
+        phone.add_locator_handler(trust, lambda: accept_test_project(phone))
+        skip = phone.get_by_role('button', name=re.compile('^(Skip|跳过)$'))
+        phone.add_locator_handler(skip, lambda: skip.click())
+        editor = phone.locator('[contenteditable=true]').first
+        def snapshot(page, endpoint, content):
+            assert page.url == url, page.url
+            tag = page.locator('meta[name="fnos-instance"]').get_attribute('content')
+            assert endpoint == f'/web/instance/{tag}/api/v1'
+            reply = page.evaluate('''async path => {
+                const read = async suffix => (await fetch(path + suffix, {cache: 'no-store'}))
+                const {data} = await (await read('')).json()
+                const state = await (await fetch('/app/kimicode/api/plugin/fnos/state')).json()
+                return [data.id, data.environment_id, data.environment_cwd, state.paths,
+                        await (await read('/fs/resume-test.txt:download')).text()]
+            }''', '/app/kimicode' + endpoint + '/sessions/' + sid)
+            assert reply[:3] == [sid, 'fnos', str(project)] and str(project) in reply[3] and reply[4] == content, reply
+        try:
+            for page in (desktop, phone):
+                with page.expect_response(lambda r: r.url.endswith(api + '/sessions/' + sid) and r.ok):
+                    page.goto(url)
+                page.locator('[contenteditable=true]').first.wait_for()
+                snapshot(page, api, 'original')
+            check_plugin_entry(desktop, False)
+            check_plugin_entry(phone, True)
+            marker.write_text('desktop change')
+            snapshot(desktop, api, 'desktop change')
+            snapshot(phone, api, 'desktop change')
+            editor.click()
+            phone.keyboard.insert_text(draft)
+            phone.get_by_text(draft, exact=True).first.wait_for()
+            phone.evaluate("window.dispatchEvent(new Event('online'))")
+            action = phone.get_by_role('button', name='重新打开当前会话', exact=True)
+            assert not action.count()
+            new_api = restart()
+            assert new_api != api
+            stale = '/app/kimicode' + api + '/sessions/' + sid
+            writes = []
+            phone.on('request', lambda r: writes.append(r.url) if r.method == 'POST' and r.url.endswith('/sessions') else None)
+            assert phone.evaluate('async url => (await fetch(url)).status', stale) == 409
+            assert phone.evaluate("async url => (await fetch(url, {method:'POST',body:'{}'})).status",
+                                  '/app/kimicode' + api + '/sessions') == 409
+            print('Both tabs read the same session and updated file. Old instance returned 409.', flush=True)
+            phone.evaluate('''() => {
+                document.dispatchEvent(new Event('visibilitychange'))
+                window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))
+                window.dispatchEvent(new Event('online'))
+            }''')
+            action.wait_for(timeout=6000)
+            assert action.count() == 1 and draft in editor.inner_text()
+            assert not phone.evaluate(WELCOME_WARNING_JS), 'stale instance must have only the recovery notice'
+            assert phone.locator('.fnos-nas-button,.fnos-workspace').count() == 0
+            assert phone.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
+            SCREENSHOTS.mkdir(parents=True, exist_ok=True)
+            phone.screenshot(path=str(SCREENSHOTS / 'mobile-session-resume.png'))
+            with phone.expect_response(lambda r: r.url.endswith(new_api + '/sessions/' + sid) and r.ok):
+                action.click()
+            phone.get_by_text(draft, exact=True).first.wait_for()
+            snapshot(phone, new_api, 'desktop change')
+            assert draft in editor.inner_text() and not action.count()
+            assert writes == [proxy.origin() + '/app/kimicode' + api + '/sessions'], writes
+            print('Mobile session, file and unsent draft restored without replaying stale requests.', flush=True)
+            return new_api
+        finally:
+            browser.close()
+            marker.unlink(missing_ok=True)
+
+
+def test_project(root):
     project=root/'project';project.mkdir();(project/'sentinel').write_text('untouched');(project/'native.txt').write_text('native picker')
     subprocess.run(['git','init','-b','main',str(project)],check=True,capture_output=True)
     subprocess.run(['git','-C',str(project),'config','user.name','Candidate'],check=True)
     subprocess.run(['git','-C',str(project),'config','user.email','candidate@example.test'],check=True)
     subprocess.run(['git','-C',str(project),'add','sentinel','native.txt'],check=True)
     subprocess.run(['git','-C',str(project),'commit','-m','initial'],check=True,capture_output=True)
+    return project
+
+
+# The single main scenario: from the empty panel, the official stable entry is
+# discovered through the helper catalog, downloaded from the official precise
+# manifest and verified locally (digest, checksum, real --version), then
+# selected, authorized on a temporary project and opened in the real Web.
+# There is no offline package path.
+def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False, download_source='npmjs'):
+    project=test_project(root)
     second=root/'project-two';second.mkdir();(second/'sentinel-two').write_text('second workspace')
     projects=[project,second]
     (root/'outside.txt').write_text('outside')
@@ -442,7 +813,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             result=data if raw else json.loads(data) if data else None
             return (result,response_headers) if with_headers else result
 
-        def start(expected_version,hold=True):
+        def boot(expected_version):
             request('/api/service/start',{},expected=202)
             deadline=time.monotonic()+15
             while time.monotonic()<deadline:
@@ -454,8 +825,13 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             api='/web/instance/'+tag+'/api/v1'
             assert request(api+'/meta')['data']['server_version']==expected_version
             check_config_warnings(request(api+'/config'))
+            return api
+
+        def start(expected_version, hold=True, *, started_api=None):
+            api = started_api or boot(expected_version)
             boundary(api)
             plugin=request('/api/plugin/fnos/state')
+            assert plugin['instance'] == api.split('/')[3]
             assert plugin['authorized'] is True and plugin['paths']==[str(item) for item in projects],plugin
             assert request('/api/plugin/fnos/file',{'path':str(project/'sentinel')},raw=True)==b'untouched'
             assert request('/api/plugin/fnos/file',{'path':str(second/'sentinel-two')},raw=True)==b'second workspace'
@@ -939,7 +1315,8 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 page=browser.new_page()
                 html='<!doctype html><html><head><title>fnOS plugin focus probe</title></head><body><div class="sidebar-actions"></div><div class="toolbar-left"><input class="file-input-hidden" type="file"></div></body></html>'
                 page.route('**/__plugin-focus',lambda route:route.fulfill(status=200,content_type='text/html',body=html))
-                page.route('**/api/plugin/fnos/state',lambda route:route.fulfill(status=200,content_type='application/json',body=json.dumps({'authorized':True,'paths':[str(project)]})))
+                paths=['/示例/'+('长目录名'*16)+str(i) for i in range(7)]
+                page.route('**/api/plugin/fnos/state',lambda route:route.fulfill(json={'authorized':bool(paths),'paths':paths}))
                 page.goto(origin+'/__plugin-focus')
                 page.add_script_tag(path=str(target/'www/plugins/fnos/client.js'))
                 button=page.get_by_role('button',name='从 NAS 选择',exact=True)
@@ -953,6 +1330,29 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 }''')
                 page.wait_for_timeout(150)
                 assert page.evaluate("document.activeElement === window.__pluginButton && document.querySelector('.fnos-nas-button') === window.__pluginButton"),'plugin must retain the same focused button node'
+                page.set_viewport_size({'width':320,'height':568})
+                summary=page.locator('.fnos-workspace summary')
+                listing=page.locator('.fnos-workspace ul')
+                assert summary.locator('span').inner_text()=='7' and not listing.is_visible()
+                summary.press('Enter')
+                listing.wait_for()
+                assert listing.locator('code').all_text_contents()==paths
+                assert listing.evaluate('el=>el.scrollWidth<=el.clientWidth+1 && el.scrollHeight>el.clientHeight && el.clientHeight<=innerHeight/4+1')
+                page.evaluate("document.querySelector('.sidebar-actions').remove()")
+                summary.wait_for(state='detached')
+                page.evaluate("document.body.insertAdjacentHTML('afterbegin','<div class=sidebar-actions></div>')")
+                listing.wait_for()
+                summary.focus()
+                paths.pop()
+                page.evaluate("window.dispatchEvent(new Event('online'))")
+                summary.get_by_text('6',exact=True).wait_for()
+                assert summary.evaluate('el=>document.activeElement===el') and listing.locator('code').all_text_contents()==paths
+                paths.clear()
+                page.evaluate("window.dispatchEvent(new Event('online'))")
+                summary.wait_for(state='detached')
+                assert not button.count() and not listing.count()
+                page.reload()
+                check_plugin_reconnect(page, target/'www/plugins/fnos/client.js')
                 browser.close()
             print('Packaged fnOS plugin preserves keyboard focus across unrelated DOM mutations.',flush=True)
 
@@ -1081,11 +1481,9 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             print('Real Kimi prompt persisted a Markdown attachment and a fresh fnOS executor read its exact body from the same path.',flush=True)
 
         def native_management_roundtrip(api, sessions, ids):
-            if request(api+'/meta')['data']['server_version']=='2.10.0':
-                # Upstream removed global search; the 2.9.1 positive case runs in the switch regression.
-                removed=request(api+'/search',{'query':'candidate'},expected=404)
-                assert removed['message']=='Route POST:/api/v1/search not found',removed
-                print('2.10.0: upstream global search route removed; not a supported capability.',flush=True)
+            if not search_available(request, api):
+                request(api+'/search',{'query':'candidate'},expected=404,raw=True)
+                print('Global search absent from OpenAPI and confirmed by HTTP 404.',flush=True)
             else:
                 search=request(api+'/search',{'query':'candidate'})
                 assert search['code']==0,search
@@ -1415,7 +1813,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             third=request('/api/engines?offset=20&limit=10')
             assert first['total']==second['total']==third['total']==24
             assert len(first['items'])==len(second['items'])==10 and len(third['items'])==4,(first,second,third)
-            assert first['items'][0]['id']=='0.0.01-o1' and second['items'][0]['id']=='0.0.11-o1' and third['items'][-1]['id']==entry['id']
+            assert first['items'][0]['id']==installed_meta['id'] and second['items'][0]['id']=='0.0.14-o1' and third['items'][-1]['id']=='0.0.01-o1'
             with sync_playwright() as tool:
                 browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1280,'height':800})
@@ -1499,7 +1897,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             {'id':f"{entry['version']}-o1-native",'download_source':'npmmirror'},
         ]:
             request('/api/engines/download',invalid,expected=400)
-        shots=Path(__file__).resolve().parent/'out'/'screenshots'
+        shots=SCREENSHOTS
         shots.mkdir(parents=True,exist_ok=True)
 
         # Empty-panel acceptance over the four shipped viewport/theme
@@ -1611,9 +2009,17 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             response=completed.value
             assert response.status==200,(response.status,response.text())
             installed_meta=response.json()
-            assert installed_meta['id']==entry['id'] and installed_meta['runtime']=='node' and installed_meta['download_source']==download_source,installed_meta
-            page.get_by_text('版本已下载并校验完成，请点击「启用此版本」继续。',exact=True).wait_for()
-            page.get_by_text('npm / Node.js · '+('npmmirror 国内镜像' if download_source=='npmmirror' else 'npm 官方仓库'),exact=True).wait_for()
+            assert installed_meta['version']==entry['version'] and installed_meta['runtime']=='node' and installed_meta['download_source']==download_source,installed_meta
+            supports_worktree=installed_meta.get('adaptation')=='fnos-worktree-v1'
+            basic=installed_meta['id']==entry['id']+'-basic'
+            if basic:
+                assert 'adaptation' not in installed_meta
+                page.get_by_text('已安装基础模式',exact=False).wait_for()
+            else:
+                assert installed_meta['id']==entry['id'] and supports_worktree
+                page.get_by_text('版本已下载并校验完成，请点击「启用此版本」继续。',exact=True).wait_for()
+            page.get_by_text('已适配 Worktree' if supports_worktree else '基础模式 · 无 Worktree',exact=True).wait_for()
+            page.locator('.engine-row').filter(has=page.locator('.engine-tags')).get_by_text('npm / Node.js · '+('npmmirror 国内镜像' if download_source=='npmmirror' else 'npm 官方仓库'),exact=True).wait_for()
             page.screenshot(path=str(shots/'engine-install-source-desktop.png'),full_page=True)
             page.set_viewport_size({'width':390,'height':844})
             overflow=page.evaluate('() => document.documentElement.scrollWidth > innerWidth')
@@ -1632,12 +2038,12 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 light=(shots/f'panel-0.5.0-light-{size}.png').read_bytes()
                 assert light!=(shots/f'panel-0.5.0-dark-{size}.png').read_bytes(),f'light and dark panel screenshots must differ for {size}'
             browser.close()
-        print('Empty panel passed desktop/mobile light/dark acceptance; four screenshots saved to scripts/out/screenshots for review.',flush=True)
+        print(f'Empty panel passed desktop/mobile light/dark acceptance; four screenshots saved to {shots} for review.',flush=True)
         print(f'Official stable {entry["id"]} is listed as official; content is verified locally after download.',flush=True)
-        assert installed_meta['id']==entry['id'],installed_meta
-        assert {entry['id']}<={item['id'] for item in request('/api/engines')['items']}
+        assert request('/api/engines')['current']==installed_meta['id']
+        assert {installed_meta['id']}<={item['id'] for item in request('/api/engines')['items']}
         assert request('/api/status')['kimi_version']==entry['version']
-        assert request('/api/engines/catalog?runtime=node')['items'][0]['installed'] is True
+        assert request('/api/engines/catalog?runtime=node')['items'][0]['installed']==(not basic)
         request('/api/project',{'path':str(project)},expected=204)
         request('/api/project',{'path':str(second)},expected=204)
         state=request('/api/status')
@@ -1702,8 +2108,11 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
         meta=request(api+'/meta')['data'];profile=meta.get('experimental_beta',{}).get('profile')
         experimental={'tower':True} if profile is None else {profile:{'tower':True}}
         assert request(api+'/config',{'experimental':experimental})['code']==0
-        request('/api/service/stop',{},expected=204)
-        api=start(entry['version'],hold=False)
+        def restart():
+            request('/api/service/stop', {}, expected=204)
+            return boot(entry['version'])
+        api = check_mobile_resume(origin, project, sessions[0], api, restart)
+        start(entry['version'], hold=False, started_api=api)
         tower=request(api+f'/sessions/{sessions[0]}/profile',{'agent_config':{'tower_mode':True}})
         assert tower['code']==0 and tower['data']['agent']['tower_mode'] is True,tower
         tower=request(api+f'/sessions/{sessions[0]}/profile',{'agent_config':{'tower_mode':False}})
@@ -1718,8 +2127,13 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
         assert (project/'sentinel').read_text()=='untouched'
         native_management_roundtrip(api,sessions,ids)
         gateway_protocol_roundtrip(api,sessions)
-        worktree_roundtrip(api,ids)
+        if supports_worktree:
+            worktree_roundtrip(api,ids)
+        else:
+            request(api+'/sessions',{'workspace_id':ids[str(project)],'metadata':{'cwd':str(project)},
+                'worktree':{'source_branch':'main','include_local_changes':False}},expected=403)
         if a2a_prompt_key:request('/api/providers/a2a-probe-provider',method='DELETE',expected=204)
+        check_project_picker(origin, project, request)
         request('/api/service/stop',{},expected=204)
         pagination_boundary()
         offline_provider_boundary()
@@ -1746,6 +2160,7 @@ def main():
         with tarfile.open(args.fpk) as outer:
             outer.extractall(root);
         with tarfile.open(root/'app.tgz') as inner: inner.extractall(target)
+        check_workspace_renewal(root, target)
         official_flow(root,target,args.oauth_probe,args.a2a_url,args.a2a_prompt_key,args.download_source)
 
 
