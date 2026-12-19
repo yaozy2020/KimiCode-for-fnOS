@@ -1,0 +1,34 @@
+KimiCode-for-fnOS
+Copyright 2026 KimiCode-for-fnOS contributors
+
+本项目以 Apache License 2.0 发布，见同目录 LICENSE。
+
+## 第三方来源
+
+本项目包含或派生自下列第三方代码，各自保留其原始许可：
+
+### QwenPaw-for-fnOS（Apache-2.0）
+
+以下文件派生自 QwenPaw-for-fnOS 的管理控制台，保留了其结构与样式规则，
+本地按 Kimi 品牌与布局做了调整：
+
+  * `web/src/qwenpaw.css` — 派生自 `QwenPaw-for-fnOS/web/src/style.css`，
+    本地移除了未使用的 `.toggle-row` 规则
+  * `web/src/miuix.css` — 派生自 `QwenPaw-for-fnOS/web/src/styles/miuix.css`，
+    本地调整了尺寸变量与窄屏安全区
+  * `web/src/views/SectionNav.vue` — 改编自 QwenPaw-for-fnOS 提交 `0b2e865f`
+
+来源仓库：https://github.com/yaozy2020/QwenPaw-for-fnOS
+
+### fnos-console-ui（Apache-2.0）
+
+管理页通过 npm 依赖引入 `fnos-console-ui`，使用其主题模块与飞牛原生风格层。
+该库本身又派生自 QwenPaw 与 KimiCode 两个控制台的共享样式，详见其 NOTICE。
+
+来源仓库：https://github.com/yaozy2020/fnos-console-ui
+
+### Kimi Code 上游（各自许可）
+
+随包分发的 Kimi Code 服务程序、Web 资源与许可声明来自 Kimi 官方发布渠道，
+按其原始许可使用，许可文本见 `app/LICENSE.kimi-code`，锁定信息见
+`scripts/kimi-2.10.1.lock`。
