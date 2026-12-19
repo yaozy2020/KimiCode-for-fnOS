@@ -7,6 +7,7 @@ import {
 } from '../api'
 import { resolvedTheme, setThemePreference, setUiStyle, themePreference, uiStyle, type ThemePreference } from '../theme'
 import type { UiStyle } from 'fnos-console-ui/theme'
+import { t, type MessageKey } from '../i18n'
 
 interface ModelForm {
   key: number
@@ -37,25 +38,26 @@ const props = defineProps<{
   engineSelected: boolean
 }>()
 const engineReady = computed(() => props.engineInstalled && props.engineSelected)
-const themeChoices: { value: ThemePreference; label: string; description: string }[] = [
-  { value: 'system', label: '跟随系统', description: '随手机或电脑的系统外观自动切换。' },
-  { value: 'light', label: '浅色', description: '始终使用浅色管理页。' },
-  { value: 'dark', label: '暗色', description: '始终使用暗色管理页。' },
-]
-const styleChoices: { value: UiStyle; label: string; description: string }[] = [
-  { value: 'miuix', label: 'Miuix', description: '大圆角卡片与悬浮胶囊导航，默认风格。' },
-  { value: 'fnos', label: '飞牛原生', description: '贴合飞牛系统应用的紧凑布局。' },
-]
+// 带文案的选项表用 computed，切换语言后标签跟着更新。
+const themeChoices = computed(() => ([
+  { value: 'system' as const, label: t('appearance.theme.system'), description: t('appearance.theme.systemDesc') },
+  { value: 'light' as const, label: t('appearance.theme.light'), description: t('appearance.theme.lightDesc') },
+  { value: 'dark' as const, label: t('appearance.theme.dark'), description: t('appearance.theme.darkDesc') },
+]))
+const styleChoices = computed(() => ([
+  { value: 'miuix' as const, label: t('appearance.style.miuix'), description: t('appearance.style.miuixDesc') },
+  { value: 'fnos' as const, label: t('appearance.style.fnos'), description: t('appearance.style.fnosDesc') },
+]))
 const themeNotice = ref('')
-const resolvedThemeLabel = computed(() => resolvedTheme.value === 'dark' ? '暗色' : '浅色')
+const resolvedThemeLabel = computed(() => t(resolvedTheme.value === 'dark' ? 'appearance.resolved.dark' : 'appearance.resolved.light'))
 function chooseStyle(value: UiStyle): void {
   setUiStyle(value)
-  themeNotice.value = '界面风格已切换，并保存在此浏览器。'
+  themeNotice.value = t('appearance.notice.styleSaved')
 }
 function chooseTheme(value: ThemePreference): void {
   themeNotice.value = setThemePreference(value)
-    ? `已切换为${resolvedThemeLabel.value}，并保存在此浏览器。`
-    : `已切换为${resolvedThemeLabel.value}；浏览器禁止保存，刷新后会恢复跟随系统。`
+    ? t('appearance.notice.themeSaved', { theme: resolvedThemeLabel.value })
+    : t('appearance.notice.themeUnsaved', { theme: resolvedThemeLabel.value })
 }
 const types = [
   ['openai', 'OpenAI Chat Completions'],
@@ -74,24 +76,20 @@ const defaultBaseUrls: Record<string, string> = {
   vertexai: '',
 }
 const providerPresets = [
-  { key: 'custom', label: '自定义', id: '', type: 'openai', baseUrl: 'https://api.openai.com/v1' },
+  { key: 'custom', labelKey: 'providers.preset.custom' as const, id: '', type: 'openai', baseUrl: 'https://api.openai.com/v1' },
   { key: 'kimi', label: 'Kimi For Coding', id: 'kimi-for-coding', type: 'kimi', baseUrl: 'https://api.kimi.com/coding/v1' },
   { key: 'deepseek', label: 'DeepSeek', id: 'deepseek', type: 'openai', baseUrl: 'https://api.deepseek.com/v1' },
   { key: 'openrouter', label: 'OpenRouter', id: 'openrouter', type: 'openai', baseUrl: 'https://openrouter.ai/api/v1' },
   { key: 'anthropic', label: 'Anthropic', id: 'anthropic', type: 'anthropic', baseUrl: 'https://api.anthropic.com' },
 ] as const
-const capabilities = [
-  ['tool_use', '工具调用', '允许模型调用工作区及扩展工具。'],
-  ['dynamically_loaded_tools', '动态加载工具', '支持按需加载工具定义，需同时启用工具调用。'],
-  ['thinking', '思考', '支持在对话中开关深度思考模式。'],
-  ['always_thinking', '始终思考', '模型在每次回复时始终保持思考模式。'],
-  ['image_in', '图片输入', '支持理解并处理图片内容输入。'],
-  ['video_in', '视频输入', '支持理解并处理视频内容输入。'],
-  ['audio_in', '音频输入', '支持理解并处理音频内容输入。'],
-] as const
-const efforts = [
-  ['low', '低'], ['medium', '中'], ['high', '高'], ['xhigh', '更高'], ['max', '最高'],
-] as const
+const capabilityKeys = ['tool_use', 'dynamically_loaded_tools', 'thinking', 'always_thinking', 'image_in', 'video_in', 'audio_in'] as const
+const capabilities = computed(() => capabilityKeys.map((value) => [
+  value,
+  t(`capability.${value}` as MessageKey),
+  t(`capability.${value}Desc` as MessageKey),
+] as const))
+const effortKeys = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+const efforts = computed(() => effortKeys.map((value) => [value, t(`effort.${value}` as MessageKey)] as const))
 const providers = ref<Provider[]>([])
 const models = ref<ProviderModel[]>([])
 const loading = ref(false)
@@ -281,8 +279,8 @@ async function discoverModels(): Promise<void> {
     } catch {
       discoverError.value = {
         category: 'validation',
-        label: '连接地址有误',
-        message: 'Base URL 须为有效的 HTTP 或 HTTPS 地址，且不能包含用户名或密码；您仍可在下方手动填写模型。',
+        label: t('providers.discover.badUrl'),
+        message: t('providers.discover.badUrlMessage'),
       }
       invalidField.value = 'provider-base-url'
       return
@@ -310,7 +308,7 @@ async function discoverModels(): Promise<void> {
     }
 
     if (!deduped.length) {
-      discoverNotice.value = '供应商未返回可用模型，请在下方手动填写模型。'
+      discoverNotice.value = t('providers.discover.noModels')
       return
     }
 
@@ -319,7 +317,7 @@ async function discoverModels(): Promise<void> {
     discoverFilteredCount.value = result.items.length - fresh.length
 
     if (!fresh.length) {
-      discoverNotice.value = `已拉取 ${deduped.length} 个模型，均已存在于当前配置中，没有可新增的新模型。`
+      discoverNotice.value = t('providers.discover.allExisting', { count: deduped.length })
       return
     }
 
@@ -362,7 +360,7 @@ function addSelectedDiscoveredModels(): void {
   discoveredModels.value = discoveredModels.value.filter(item => !chosenIds.has(item.id))
   selectedDiscoveredIds.value = selectedDiscoveredIds.value.filter(id => !chosenIds.has(id))
   if (!availableDiscoveredModels.value.length) discoverPanelOpen.value = false
-  discoverNotice.value = `已添加 ${addedRows.length} 个模型（默认上下文 256000，能力留空），已保留原有模型及能力配置。`
+  discoverNotice.value = t('providers.discover.added', { count: addedRows.length })
 }
 
 function applyPreset(key: string): void {
@@ -396,60 +394,73 @@ async function showError(message: string, field = ''): Promise<void> {
   else errorSummary.value?.focus()
 }
 
-function validate(): string | null {
+// 校验结果带键与模型键，出错字段由键直接决定。
+// 早先靠匹配提示文案里的中文片段反推字段，改语言后会失效。
+interface ValidationError {
+  key: MessageKey
+  params?: Record<string, string | number>
+  modelKey?: number
+}
+
+function validate(): ValidationError | null {
   const current = form.value
-  if (!current.id.trim()) return '请填写供应商 ID。'
-  if (!/^[\p{L}\p{N}][\p{L}\p{N}\-_ ]*$/u.test(current.id.trim())) return '供应商 ID 仅支持文字、数字、空格、短横线（-）和下划线（_），且须以文字或数字开头。'
-  if (!editingId.value && current.type !== 'vertexai' && !current.apiKey.trim()) return '请填写 API Key。'
+  if (!current.id.trim()) return { key: 'providers.error.idRequired' }
+  if (!/^[\p{L}\p{N}][\p{L}\p{N}\-_ ]*$/u.test(current.id.trim())) return { key: 'providers.error.idFormat' }
+  if (!editingId.value && current.type !== 'vertexai' && !current.apiKey.trim()) return { key: 'providers.error.apiKeyRequired' }
   if (current.baseUrl.trim()) {
     try {
       const url = new URL(current.baseUrl.trim())
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error()
     } catch {
-      return 'Base URL 须为有效的 HTTP 或 HTTPS 地址，且不能包含用户名或密码。'
+      return { key: 'providers.error.baseUrl' }
     }
   }
   const ids = new Set<string>()
   for (const model of current.models) {
     const id = model.model.trim()
-    if (!id) return '每个模型都须填写模型 ID。'
-    if (ids.has(id)) return `模型 ID“${id}”存在重复，请修改或移除重复项。`
+    if (!id) return { key: 'providers.error.modelIdRequired', modelKey: model.key }
+    if (ids.has(id)) return { key: 'providers.error.modelDuplicate', params: { id }, modelKey: model.key }
     ids.add(id)
     if (!/^\d+$/.test(model.maxContextSize.trim()) || Number(model.maxContextSize) < 1 || !Number.isSafeInteger(Number(model.maxContextSize))) {
-      return `模型“${id}”的上下文长度须为正整数。`
+      return { key: 'providers.error.contextPositive', params: { id }, modelKey: model.key }
     }
     if (model.supportEfforts.length && !model.capabilities.some(item => item === 'thinking' || item === 'always_thinking')) {
-      return `模型“${id}”已选择思考档位，请同时声明“思考”或“始终思考”。`
+      return { key: 'providers.error.effortNeedsThinking', params: { id }, modelKey: model.key }
     }
     if (model.capabilities.includes('dynamically_loaded_tools') && !model.capabilities.includes('tool_use')) {
-      return `模型“${id}”启用动态加载工具前，请先声明“工具调用”。`
+      return { key: 'providers.error.dynamicNeedsToolUse', params: { id }, modelKey: model.key }
     }
   }
   return null
 }
 
-function invalidFieldFor(message: string): string {
-  if (message.includes('供应商 ID')) return 'provider-id'
-  if (message.includes('API Key')) return 'provider-api-key'
-  if (message.includes('Base URL')) return 'provider-base-url'
-  if (message.includes('模型 ID') || message.includes('重复')) {
-    const model = form.value.models.find(item => !item.model.trim() || message.includes(`“${item.model.trim()}”`))
-    return model ? `model-${model.key}-id` : ''
+function invalidFieldFor(error: ValidationError): string {
+  const openAdvanced = () => {
+    const model = form.value.models.find(item => item.key === error.modelKey)
+    if (model) model.advancedOpen = true
   }
-  if (message.includes('已选择思考档位') || message.includes('动态加载工具')) {
-    const model = form.value.models.find(item => message.includes(`“${item.model.trim()}”`))
-    if (model) {
-      model.advancedOpen = true
-      return message.includes('动态加载工具')
-        ? `model-${model.key}-dynamically_loaded_tools`
-        : `model-${model.key}-thinking`
-    }
+  switch (error.key) {
+    case 'providers.error.idRequired':
+    case 'providers.error.idFormat':
+      return 'provider-id'
+    case 'providers.error.apiKeyRequired':
+      return 'provider-api-key'
+    case 'providers.error.baseUrl':
+      return 'provider-base-url'
+    case 'providers.error.modelIdRequired':
+    case 'providers.error.modelDuplicate':
+      return error.modelKey === undefined ? '' : `model-${error.modelKey}-id`
+    case 'providers.error.effortNeedsThinking':
+      openAdvanced()
+      return `model-${error.modelKey}-thinking`
+    case 'providers.error.dynamicNeedsToolUse':
+      openAdvanced()
+      return `model-${error.modelKey}-dynamically_loaded_tools`
+    case 'providers.error.contextPositive':
+      return `model-${error.modelKey}-context`
+    default:
+      return ''
   }
-  if (message.includes('上下文长度')) {
-    const index = form.value.models.findIndex(item => message.includes(`“${item.model.trim()}”`))
-    return index >= 0 ? `model-${form.value.models[index]?.key}-context` : ''
-  }
-  return ''
 }
 
 function input(): ProviderInput {
@@ -482,14 +493,14 @@ async function save(): Promise<void> {
   invalidField.value = ''
   const invalid = validate()
   if (invalid) {
-    await showError(invalid, invalidFieldFor(invalid))
+    await showError(t(invalid.key, invalid.params), invalidFieldFor(invalid))
     return
   }
   saving.value = true
   try {
     if (editingId.value) await updateProvider(editingId.value, input())
     else await createProvider(input())
-    const message = editingId.value ? `供应商“${form.value.id}”已保存。` : `供应商“${form.value.id}”已新增。`
+    const message = t(editingId.value ? 'providers.notice.saved' : 'providers.notice.created', { id: form.value.id })
     resetDiscoverState()
     editing.value = false
     await load()
@@ -514,7 +525,7 @@ async function remove(): Promise<void> {
     editing.value = false
     confirmingDelete.value = false
     await load()
-    notice.value = `供应商“${id}”及其模型别名已删除。`
+    notice.value = t('providers.notice.deleted', { id })
     await nextTick()
     listHeading.value?.focus()
   } catch (error) {
@@ -548,25 +559,25 @@ onMounted(load)
       <div class="card-title">
         <h2 class="card-title-left" id="appearance-title">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4"/></svg>
-          外观
+          {{ t('appearance.title') }}
         </h2>
       </div>
       <div class="card-body">
         <fieldset class="theme-options">
-          <legend>管理页外观</legend>
+          <legend>{{ t('appearance.theme.legend') }}</legend>
           <label v-for="choice in themeChoices" :key="choice.value" class="theme-option" :class="{ 'is-selected': themePreference === choice.value }">
             <input type="radio" name="theme" :value="choice.value" :checked="themePreference === choice.value" @change="chooseTheme(choice.value)" />
             <span><strong>{{ choice.label }}</strong><small>{{ choice.description }}</small></span>
           </label>
         </fieldset>
         <fieldset class="theme-options">
-          <legend>界面风格</legend>
+          <legend>{{ t('appearance.style.legend') }}</legend>
           <label v-for="choice in styleChoices" :key="choice.value" class="theme-option" :class="{ 'is-selected': uiStyle === choice.value }">
             <input type="radio" name="ui-style" :value="choice.value" :checked="uiStyle === choice.value" @change="chooseStyle(choice.value)" />
             <span><strong>{{ choice.label }}</strong><small>{{ choice.description }}</small></span>
           </label>
         </fieldset>
-        <p class="card-note" role="status">当前显示：{{ resolvedThemeLabel }}。选择保存在当前浏览器，不会改变 Kimi 工作台主题。</p>
+        <p class="card-note" role="status">{{ t('appearance.current', { theme: resolvedThemeLabel }) }}</p>
         <p v-if="themeNotice" class="notice notice-info" role="status">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
           <span>{{ themeNotice }}</span>
@@ -575,7 +586,7 @@ onMounted(load)
     </section>
     <div v-if="!engineReady" class="notice notice-warn" role="status">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
-      <span>{{ !engineInstalled ? '请先在“服务版本”安装并启用 Kimi Code，再读取或修改自定义供应商配置。' : '请先在“服务版本”启用要使用的版本，再读取或修改自定义供应商配置。' }}</span>
+      <span>{{ t(!engineInstalled ? 'providers.needEngineInstalled' : 'providers.needEngineSelected') }}</span>
     </div>
     <div v-if="notice" class="notice notice-info" role="status">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
@@ -584,43 +595,43 @@ onMounted(load)
     <div v-if="loadError" class="notice notice-danger" role="alert">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5m0 3h.01"/></svg>
       <span>{{ loadError }}</span>
-      <button class="btn-outline btn-sm" type="button" :disabled="loading || !engineReady" @click="load">重试</button>
+      <button class="btn-outline btn-sm" type="button" :disabled="loading || !engineReady" @click="load">{{ t('providers.retry') }}</button>
     </div>
 
     <section v-if="!editing" class="card" aria-labelledby="provider-list-title">
       <div class="card-title">
         <h2 ref="listHeading" class="card-title-left" id="provider-list-title" tabindex="-1">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="8" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg>
-          自定义供应商
+          {{ t('providers.title') }}
         </h2>
         <div class="actions">
-          <button class="btn-outline btn-xs" type="button" :disabled="loading || !engineReady" @click="load">{{ loading ? '读取中…' : '刷新' }}</button>
-          <button class="btn-primary btn-xs" type="button" :disabled="loading || !engineReady" @click="addProvider">新增供应商</button>
+          <button class="btn-outline btn-xs" type="button" :disabled="loading || !engineReady" @click="load">{{ t(loading ? 'providers.loading' : 'providers.refresh') }}</button>
+          <button class="btn-primary btn-xs" type="button" :disabled="loading || !engineReady" @click="addProvider">{{ t('providers.add') }}</button>
         </div>
       </div>
       <div class="card-body">
-        <p class="card-note">可按模型配置思考档位与工具调用能力；保存后立即生效，在工作台中可直接使用。</p>
-        <p v-if="loading && !providers.length" class="card-note" role="status">正在加载供应商与模型列表…</p>
+        <p class="card-note">{{ t('providers.note') }}</p>
+        <p v-if="loading && !providers.length" class="card-note" role="status">{{ t('providers.loadingList') }}</p>
         <div v-else-if="!customProviders.length" class="empty provider-empty">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="8" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg>
-          <p class="empty-title">暂未配置自定义供应商</p>
-          <p class="card-note">支持添加 OpenAI 兼容、Kimi、Anthropic 或 Google 服务，并在此统一管理模型能力。</p>
-          <button class="btn-primary btn-sm" type="button" :disabled="!engineReady" @click="addProvider">新增第一个供应商</button>
+          <p class="empty-title">{{ t('providers.empty.title') }}</p>
+          <p class="card-note">{{ t('providers.empty.note') }}</p>
+          <button class="btn-primary btn-sm" type="button" :disabled="!engineReady" @click="addProvider">{{ t('providers.addFirst') }}</button>
         </div>
         <ul v-else class="provider-list">
           <li v-for="provider in customProviders" :key="provider.id" class="provider-row">
             <div class="provider-summary">
               <strong>{{ provider.id }}</strong>
-              <span class="provider-meta">{{ provider.type }} · {{ provider.models?.length ?? models.filter(item => item.provider === provider.id).length }} 个模型</span>
+              <span class="provider-meta">{{ provider.type }} · {{ t('providers.modelCount', { count: provider.models?.length ?? models.filter(item => item.provider === provider.id).length }) }}</span>
               <code v-if="provider.base_url">{{ provider.base_url }}</code>
             </div>
             <div class="provider-row-actions">
-              <span class="provider-status" :data-state="provider.status">{{ provider.status === 'connected' ? '已配置' : provider.status === 'error' ? '连接异常' : '待配置' }}</span>
-              <button class="btn-outline btn-sm" type="button" :disabled="!engineReady || !!rowBusy" @click="editProvider(provider)">{{ rowBusy === provider.id ? '读取中…' : '配置' }}</button>
+              <span class="provider-status" :data-state="provider.status">{{ t(provider.status === 'connected' ? 'providers.status.configured' : provider.status === 'error' ? 'providers.status.error' : 'providers.status.pending') }}</span>
+              <button class="btn-outline btn-sm" type="button" :disabled="!engineReady || !!rowBusy" @click="editProvider(provider)">{{ t(rowBusy === provider.id ? 'providers.loading' : 'providers.edit') }}</button>
             </div>
           </li>
         </ul>
-        <p v-if="managedCount" class="card-note">另有 {{ managedCount }} 个由账号登录托管的内置供应商，可在工作台的账号设置中查看。</p>
+        <p v-if="managedCount" class="card-note">{{ t('providers.managed', { count: managedCount }) }}</p>
       </div>
     </section>
 
@@ -628,9 +639,9 @@ onMounted(load)
       <div class="card-title">
         <h2 class="card-title-left" id="provider-form-title">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="8" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg>
-          {{ editingId ? `配置 ${editingId}` : '新增自定义供应商' }}
+          {{ editingId ? t('providers.editingTitle', { id: editingId }) : t('providers.addingTitle') }}
         </h2>
-        <button class="btn-outline btn-xs" type="button" :disabled="saving || deleting" @click="cancelEdit">返回列表</button>
+        <button class="btn-outline btn-xs" type="button" :disabled="saving || deleting" @click="cancelEdit">{{ t('providers.back') }}</button>
       </div>
       <div class="card-body">
         <div v-if="formError" ref="errorSummary" class="notice notice-danger" role="alert" tabindex="-1">
@@ -639,23 +650,23 @@ onMounted(load)
         </div>
 
         <fieldset v-if="!editingId" class="provider-presets">
-          <legend>接入预设</legend>
+          <legend>{{ t('providers.preset.legend') }}</legend>
           <div class="provider-preset-options">
-            <button v-for="preset in providerPresets" :key="preset.key" type="button" :aria-pressed="selectedPreset === preset.key" @click="applyPreset(preset.key)">{{ preset.label }}</button>
+            <button v-for="preset in providerPresets" :key="preset.key" type="button" :aria-pressed="selectedPreset === preset.key" @click="applyPreset(preset.key)">{{ 'labelKey' in preset ? t(preset.labelKey) : preset.label }}</button>
           </div>
-          <p class="card-note">预设只填写公开协议与端点，不会改动模型能力或密钥；自定义地址仍可直接编辑。</p>
+          <p class="card-note">{{ t('providers.preset.note') }}</p>
         </fieldset>
 
         <fieldset class="provider-section">
-          <legend>连接信息</legend>
+          <legend>{{ t('providers.connection.legend') }}</legend>
           <div class="provider-connection-grid">
             <div class="field">
-              <label class="field-label" for="provider-id">供应商 ID <span aria-hidden="true">*</span></label>
+              <label class="field-label" for="provider-id">{{ t('providers.field.id') }} <span aria-hidden="true">*</span></label>
               <input id="provider-id" v-model="form.id" name="provider_id" type="text" required maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="my-openai" :disabled="!!editingId" :aria-invalid="invalidField === 'provider-id'" @input="formError = ''; invalidField = ''" />
-              <p class="card-note">用于区分不同服务，创建后不可修改。</p>
+              <p class="card-note">{{ t('providers.field.idNote') }}</p>
             </div>
             <div class="field">
-              <label class="field-label" for="provider-type">协议类型 <span aria-hidden="true">*</span></label>
+              <label class="field-label" for="provider-type">{{ t('providers.field.type') }} <span aria-hidden="true">*</span></label>
               <select id="provider-type" v-model="form.type" name="provider_type" required @change="onTypeChange">
                 <option v-for="[value, label] in types" :key="value" :value="value">{{ label }}</option>
               </select>
@@ -664,50 +675,50 @@ onMounted(load)
           <div class="field">
             <label class="field-label" for="provider-base-url">Base URL</label>
             <input id="provider-base-url" v-model="form.baseUrl" name="base_url" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://api.example.com/v1" :aria-invalid="invalidField === 'provider-base-url'" @input="selectedPreset = 'custom'; formError = ''; invalidField = ''; resetDiscoverState()" />
-            <p class="card-note">留空将使用所选协议的默认地址；本地或内网网关支持 HTTP。</p>
+            <p class="card-note">{{ t('providers.field.baseUrlNote') }}</p>
           </div>
           <div class="field">
             <div class="provider-key-heading">
               <label class="field-label" for="provider-api-key">API Key <span v-if="!editingId && form.type !== 'vertexai'" aria-hidden="true">*</span></label>
-              <span v-if="editingId" class="provider-key-state" :data-set="form.hasApiKey">{{ form.hasApiKey ? '已保存密钥' : '未保存密钥' }}</span>
+              <span v-if="editingId" class="provider-key-state" :data-set="form.hasApiKey">{{ t(form.hasApiKey ? 'providers.key.saved' : 'providers.key.missing') }}</span>
             </div>
             <div class="provider-key-row">
-              <input id="provider-api-key" v-model="form.apiKey" name="api_key" :type="showApiKey ? 'text' : 'password'" :required="!editingId && form.type !== 'vertexai' && !form.clearApiKey" autocomplete="new-password" autocapitalize="off" spellcheck="false" :placeholder="form.clearApiKey ? '保存后清除已存密钥' : editingId ? '留空以保留已有密钥' : 'sk-…'" :disabled="form.clearApiKey" :aria-invalid="invalidField === 'provider-api-key'" @input="formError = ''; invalidField = ''; resetDiscoverState()" />
-              <button class="btn-outline btn-sm" type="button" :aria-pressed="showApiKey" :disabled="form.clearApiKey" @click="showApiKey = !showApiKey">{{ showApiKey ? '隐藏' : '显示' }}</button>
+              <input id="provider-api-key" v-model="form.apiKey" name="api_key" :type="showApiKey ? 'text' : 'password'" :required="!editingId && form.type !== 'vertexai' && !form.clearApiKey" autocomplete="new-password" autocapitalize="off" spellcheck="false" :placeholder="form.clearApiKey ? t('providers.key.placeholderClear') : editingId ? t('providers.key.placeholderKeep') : 'sk-…'" :disabled="form.clearApiKey" :aria-invalid="invalidField === 'provider-api-key'" @input="formError = ''; invalidField = ''; resetDiscoverState()" />
+              <button class="btn-outline btn-sm" type="button" :aria-pressed="showApiKey" :disabled="form.clearApiKey" @click="showApiKey = !showApiKey">{{ t(showApiKey ? 'providers.key.hide' : 'providers.key.show') }}</button>
             </div>
             <div v-if="editingId && form.hasApiKey" class="provider-key-actions">
-              <button class="btn-outline btn-sm" type="button" :aria-pressed="form.clearApiKey" @click="form.clearApiKey = !form.clearApiKey; resetDiscoverState()">{{ form.clearApiKey ? '取消清除' : '清除已存密钥' }}</button>
+              <button class="btn-outline btn-sm" type="button" :aria-pressed="form.clearApiKey" @click="form.clearApiKey = !form.clearApiKey; resetDiscoverState()">{{ t(form.clearApiKey ? 'providers.key.clearCancel' : 'providers.key.clearSaved') }}</button>
             </div>
-            <p v-if="form.clearApiKey" class="provider-key-warning" role="status">保存后会删除此供应商已保存的密钥；其他配置和模型保留。</p>
-            <p v-else class="card-note">{{ editingId ? '出于安全考虑，已保存的密钥不会回显；仅在填写新密钥时才会覆盖更新。' : '密钥仅安全保存于受控后台，不会出现在页面列表或日志中。' }}</p>
+            <p v-if="form.clearApiKey" class="provider-key-warning" role="status">{{ t('providers.key.clearWarn') }}</p>
+            <p v-else class="card-note">{{ t(editingId ? 'providers.key.savedNote' : 'providers.key.newNote') }}</p>
           </div>
         </fieldset>
 
         <section class="provider-models" aria-labelledby="provider-models-title">
           <div class="provider-models-heading">
             <div class="provider-models-title-group">
-              <h3 id="provider-models-title">模型与高级能力</h3>
-              <p class="card-note">请确保能力声明与服务商实际支持一致，错误声明可能导致调用异常。</p>
+              <h3 id="provider-models-title">{{ t('providers.models.title') }}</h3>
+              <p class="card-note">{{ t('providers.models.note') }}</p>
             </div>
             <div class="provider-models-actions">
               <button
                 class="btn-outline btn-sm"
                 type="button"
                 :disabled="discovering || saving || deleting || isVertexAi"
-                :title="isVertexAi ? 'Google Vertex AI 暂不支持自动拉取模型' : ''"
+                :title="isVertexAi ? t('providers.discover.vertexUnsupported') : ''"
                 @click="discoverModels"
-              >{{ discovering ? '拉取中…' : '获取模型' }}</button>
-              <button class="btn-outline btn-sm" type="button" @click="addModel">添加模型</button>
+              >{{ t(discovering ? 'providers.discover.fetching' : 'providers.discover.fetch') }}</button>
+              <button class="btn-outline btn-sm" type="button" @click="addModel">{{ t('providers.model.add') }}</button>
             </div>
           </div>
 
-          <p v-if="isVertexAi" class="card-note">Google Vertex AI 暂不支持自动拉取模型，请直接在下方手动填写模型 ID。</p>
+          <p v-if="isVertexAi" class="card-note">{{ t('providers.discover.vertexNote') }}</p>
 
           <div v-if="discovering" class="notice notice-info" role="status">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
             <div class="provider-discover-alert-body">
-              <strong>正在拉取模型列表</strong>
-              <span>正在连接供应商获取可用模型，下方手动配置仍可随时使用。</span>
+              <strong>{{ t('providers.discover.loadingTitle') }}</strong>
+              <span>{{ t('providers.discover.loadingNote') }}</span>
             </div>
           </div>
 
@@ -717,7 +728,7 @@ onMounted(load)
               <strong>{{ discoverError.label }}</strong>
               <span>{{ discoverError.message }}</span>
             </div>
-            <button class="btn-outline btn-xs provider-discover-dismiss" type="button" @click="discoverError = null">关闭</button>
+            <button class="btn-outline btn-xs provider-discover-dismiss" type="button" @click="discoverError = null">{{ t('providers.discover.close') }}</button>
           </div>
 
           <div v-if="discoverNotice" class="notice notice-info" role="status">
@@ -725,24 +736,24 @@ onMounted(load)
             <div class="provider-discover-alert-body">
               <span>{{ discoverNotice }}</span>
             </div>
-            <button class="btn-outline btn-xs provider-discover-dismiss" type="button" @click="discoverNotice = ''">关闭</button>
+            <button class="btn-outline btn-xs provider-discover-dismiss" type="button" @click="discoverNotice = ''">{{ t('providers.discover.close') }}</button>
           </div>
 
-          <div v-if="discoverPanelOpen && availableDiscoveredModels.length" class="provider-discover-panel" role="region" aria-label="可添加的发现模型">
+          <div v-if="discoverPanelOpen && availableDiscoveredModels.length" class="provider-discover-panel" role="region" :aria-label="t('providers.discover.panelAria')">
             <div class="provider-discover-header">
               <div class="provider-discover-summary">
-                <strong>发现 {{ availableDiscoveredModels.length }} 个新模型</strong>
+                <strong>{{ t('providers.discover.found', { count: availableDiscoveredModels.length }) }}</strong>
                 <span class="card-note">
-                  已选 {{ selectedAvailableModels.length }} 项<template v-if="discoverFilteredCount"> · 已过滤 {{ discoverFilteredCount }} 个已有或重复模型</template>
+                  {{ t('providers.discover.selected', { count: selectedAvailableModels.length }) }}<template v-if="discoverFilteredCount"> · {{ t('providers.discover.filteredDup', { count: discoverFilteredCount }) }}</template>
                 </span>
               </div>
               <div class="actions">
-                <button class="btn-outline btn-xs" type="button" :disabled="selectedAvailableModels.length === availableDiscoveredModels.length" @click="selectAllDiscovered">全选</button>
-                <button class="btn-outline btn-xs" type="button" :disabled="selectedAvailableModels.length === 0" @click="clearAllDiscovered">全不选</button>
+                <button class="btn-outline btn-xs" type="button" :disabled="selectedAvailableModels.length === availableDiscoveredModels.length" @click="selectAllDiscovered">{{ t('providers.discover.selectAll') }}</button>
+                <button class="btn-outline btn-xs" type="button" :disabled="selectedAvailableModels.length === 0" @click="clearAllDiscovered">{{ t('providers.discover.clearAll') }}</button>
               </div>
             </div>
 
-            <div class="provider-discover-list" role="group" aria-label="选择要添加的模型">
+            <div class="provider-discover-list" role="group" :aria-label="t('providers.discover.listAria')">
               <label v-for="item in availableDiscoveredModels" :key="item.id" class="provider-discover-item">
                 <input v-model="selectedDiscoveredIds" type="checkbox" :value="item.id" />
                 <span class="provider-discover-item-text">
@@ -753,65 +764,65 @@ onMounted(load)
             </div>
 
             <div class="provider-discover-footer">
-              <span class="card-note">添加后默认上下文 256000，能力留空，并保留已有模型配置。</span>
+              <span class="card-note">{{ t('providers.discover.addNote') }}</span>
               <div class="actions provider-discover-footer-actions">
-                <button class="btn-outline btn-sm" type="button" @click="discoverPanelOpen = false">收起</button>
+                <button class="btn-outline btn-sm" type="button" @click="discoverPanelOpen = false">{{ t('providers.discover.collapse') }}</button>
                 <button class="btn-primary btn-sm" type="button" :disabled="selectedAvailableModels.length === 0" @click="addSelectedDiscoveredModels">
-                  添加所选（{{ selectedAvailableModels.length }}）
+                  {{ t('providers.discover.addSelected', { count: selectedAvailableModels.length }) }}
                 </button>
               </div>
             </div>
           </div>
 
           <fieldset v-for="(model, index) in form.models" :key="model.key" class="provider-model">
-            <legend>模型 {{ index + 1 }}</legend>
+            <legend>{{ t('providers.model.legend', { index: index + 1 }) }}</legend>
             <div class="provider-model-basic">
               <div class="field">
-                <label class="field-label" :for="`model-${model.key}-id`">模型 ID <span aria-hidden="true">*</span></label>
+                <label class="field-label" :for="`model-${model.key}-id`">{{ t('providers.model.id') }} <span aria-hidden="true">*</span></label>
                 <input :id="`model-${model.key}-id`" v-model="model.model" name="model_id" type="text" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="provider-model-id" />
               </div>
               <div class="field">
-                <label class="field-label" :for="`model-${model.key}-context`">上下文长度（tokens） <span aria-hidden="true">*</span></label>
+                <label class="field-label" :for="`model-${model.key}-context`">{{ t('providers.model.context') }} <span aria-hidden="true">*</span></label>
                 <input :id="`model-${model.key}-context`" v-model="model.maxContextSize" name="max_context_size" type="text" inputmode="numeric" pattern="[0-9]+" required autocomplete="off" :aria-invalid="invalidField === `model-${model.key}-context`" />
               </div>
               <div class="field">
-                <label class="field-label" :for="`model-${model.key}-name`">显示名称</label>
-                <input :id="`model-${model.key}-name`" v-model="model.displayName" name="display_name" type="text" autocomplete="off" placeholder="可选" />
+                <label class="field-label" :for="`model-${model.key}-name`">{{ t('providers.model.name') }}</label>
+                <input :id="`model-${model.key}-name`" v-model="model.displayName" name="display_name" type="text" autocomplete="off" :placeholder="t('providers.model.namePlaceholder')" />
               </div>
-              <button class="btn-outline btn-sm provider-remove-model" type="button" :disabled="form.models.length <= 1" @click="removeModel(index)">移除模型</button>
+              <button class="btn-outline btn-sm provider-remove-model" type="button" :disabled="form.models.length <= 1" @click="removeModel(index)">{{ t('providers.model.remove') }}</button>
             </div>
 
             <details class="provider-advanced" :open="model.advancedOpen" @toggle="onAdvancedToggle(model, $event)">
-              <summary>高级能力声明 <span>{{ model.capabilities.length + model.supportEfforts.length ? `${model.capabilities.length + model.supportEfforts.length} 项已选` : '自动推断' }}</span></summary>
+              <summary>{{ t('providers.model.advanced') }} <span>{{ model.capabilities.length + model.supportEfforts.length ? t('providers.model.advancedCount', { count: model.capabilities.length + model.supportEfforts.length }) : t('providers.model.advancedAuto') }}</span></summary>
               <div class="provider-advanced-body">
                 <fieldset class="provider-capabilities">
-                  <legend>推理、工具与输入能力</legend>
+                  <legend>{{ t('providers.model.capabilities') }}</legend>
                   <div class="provider-choice-grid">
                     <label v-for="[value, label, description] in capabilities" :key="value" class="provider-choice" :for="`model-${model.key}-${value}`">
                       <input :id="`model-${model.key}-${value}`" v-model="model.capabilities" type="checkbox" name="capabilities" :value="value" />
                       <span><strong>{{ label }}</strong><small>{{ description }}</small></span>
                     </label>
                   </div>
-                  <p class="card-note">若全部留空，Kimi Code 将按模型名称自动推断；显式勾选仅作能力标识，无法开启服务端本身不支持的功能。</p>
+                  <p class="card-note">{{ t('providers.model.capabilitiesNote') }}</p>
                 </fieldset>
                 <fieldset class="provider-efforts">
-                  <legend>思考强度（工作台可选档位）</legend>
+                  <legend>{{ t('providers.model.efforts') }}</legend>
                   <div class="provider-effort-options">
                     <label v-for="[value, label] in efforts" :key="value" :for="`model-${model.key}-effort-${value}`">
                       <input :id="`model-${model.key}-effort-${value}`" v-model="model.supportEfforts" type="checkbox" name="support_efforts" :value="value" />
                       <span>{{ label }}</span>
                     </label>
                   </div>
-                  <p class="card-note">勾选后可在工作台中切换对应思考强度；留空则沿用模型默认配置，实际生效情况取决于服务商支持。</p>
+                  <p class="card-note">{{ t('providers.model.effortsNote') }}</p>
                 </fieldset>
               </div>
             </details>
           </fieldset>
 
           <div class="field provider-default-model">
-            <label class="field-label" for="provider-default-model">默认模型</label>
+            <label class="field-label" for="provider-default-model">{{ t('providers.field.defaultModel') }}</label>
             <select id="provider-default-model" v-model="form.defaultModel" name="default_model">
-              <option value="">使用第一个模型</option>
+              <option value="">{{ t('providers.field.defaultModelFirst') }}</option>
               <option v-for="id in defaultModels" :key="id" :value="id">{{ id }}</option>
             </select>
           </div>
@@ -819,17 +830,17 @@ onMounted(load)
       </div>
 
       <div v-if="confirmingDelete" class="provider-delete-confirm" role="alert">
-        <div><strong>确认删除“{{ editingId }}”？</strong><p class="card-note">删除后将移除该供应商及其全部模型配置，账号与其他供应商不受影响。</p></div>
+        <div><strong>{{ t('providers.delete.confirmTitle', { id: editingId }) }}</strong><p class="card-note">{{ t('providers.delete.confirmNote') }}</p></div>
         <div class="actions">
-          <button class="btn-outline btn-sm" type="button" :disabled="saving || deleting" @click="confirmingDelete = false">取消删除</button>
-          <button class="btn-danger btn-sm" type="button" :disabled="saving || deleting" @click="remove">{{ deleting ? '正在删除…' : '确认删除' }}</button>
+          <button class="btn-outline btn-sm" type="button" :disabled="saving || deleting" @click="confirmingDelete = false">{{ t('providers.delete.cancel') }}</button>
+          <button class="btn-danger btn-sm" type="button" :disabled="saving || deleting" @click="remove">{{ t(deleting ? 'providers.delete.deleting' : 'providers.delete.confirm') }}</button>
         </div>
       </div>
       <div class="card-actions provider-form-actions">
-        <button v-if="editingId" class="btn-outline btn-sm" type="button" :disabled="saving || deleting" @click="confirmingDelete = true">删除供应商</button>
+        <button v-if="editingId" class="btn-outline btn-sm" type="button" :disabled="saving || deleting" @click="confirmingDelete = true">{{ t('providers.delete.trigger') }}</button>
         <span class="provider-action-spacer"></span>
-        <button class="btn-outline btn-sm" type="button" :disabled="saving || deleting" @click="cancelEdit">取消</button>
-        <button class="btn-primary btn-sm" type="submit" :disabled="saving || deleting">{{ saving ? '正在保存…' : editingId ? '保存更改' : '新增供应商' }}</button>
+        <button class="btn-outline btn-sm" type="button" :disabled="saving || deleting" @click="cancelEdit">{{ t('providers.cancel') }}</button>
+        <button class="btn-primary btn-sm" type="submit" :disabled="saving || deleting">{{ t(saving ? 'providers.saving' : editingId ? 'providers.save' : 'providers.create') }}</button>
       </div>
     </form>
   </div>
