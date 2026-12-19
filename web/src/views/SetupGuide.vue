@@ -88,20 +88,20 @@ const description = computed(() => {
 .setup-kicker {
   margin: 0 0 2px;
   color: var(--primary-text);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-caption);
   font-weight: 600;
 }
 .setup-guide h2 {
   margin: 0;
   color: var(--text-main);
-  font-size: var(--fs-xl);
+  font-size: var(--fs-title3);
   font-weight: 650;
   line-height: 1.4;
   text-wrap: balance;
 }
 .setup-count {
   color: var(--text-sub);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-footnote1);
   font-variant-numeric: tabular-nums;
 }
 .setup-steps {
@@ -137,7 +137,7 @@ const description = computed(() => {
   border-radius: 50%;
   background: var(--token-bg);
   color: var(--text-sub);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-footnote1);
   font-weight: 650;
 }
 .is-current .setup-marker {
@@ -161,8 +161,8 @@ const description = computed(() => {
   stroke-linejoin: round;
 }
 .setup-step-copy { display: grid; min-width: 0; gap: 1px; }
-.setup-step-copy strong { font-size: var(--fs-md); font-weight: 600; }
-.setup-step-copy small { color: var(--text-muted); font-size: var(--fs-xs); }
+.setup-step-copy strong { font-size: var(--fs-subtitle); font-weight: 600; }
+.setup-step-copy small { color: var(--text-muted); font-size: var(--fs-caption); }
 .setup-guide-footer {
   padding-top: 14px;
   border-top: 1px solid var(--divider);
@@ -171,7 +171,7 @@ const description = computed(() => {
   flex: 1 1 320px;
   margin: 0;
   color: var(--text-sub);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-footnote1);
   line-height: 1.6;
   text-wrap: pretty;
 }
@@ -180,12 +180,12 @@ const description = computed(() => {
   .setup-guide { padding: var(--miuix-card-padding-block) var(--miuix-card-padding-inline); border-color: transparent; }
   .setup-guide-head { gap: var(--sp-1); }
   .setup-kicker, .setup-step-copy small { display: none; }
-  .setup-guide h2 { font-size: var(--fs-lg); }
-  .setup-count { font-size: var(--fs-xs); }
+  .setup-guide h2 { font-size: var(--fs-title4); }
+  .setup-count { font-size: var(--fs-caption); }
   .setup-steps { margin-block: var(--sp-2); gap: var(--sp-1); }
   .setup-steps li { min-height: 0; flex-direction: column; gap: var(--sp-1); padding: 6px 0; border-radius: var(--r-xs); text-align: center; }
-  .setup-marker { width: 20px; height: 20px; font-size: var(--fs-xs); }
-  .setup-step-copy strong { font-size: var(--fs-xs); line-height: 1.4; }
+  .setup-marker { width: 20px; height: 20px; font-size: var(--fs-caption); }
+  .setup-step-copy strong { font-size: var(--fs-caption); line-height: 1.4; }
   .setup-guide-footer { padding-top: 0; border: 0; gap: 6px; }
   .setup-guide-footer p { flex-basis: 100%; line-height: 1.5; }
   .setup-guide-footer button { width: 100%; }

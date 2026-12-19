@@ -408,7 +408,7 @@ onMounted(() => {
 .engine-install-options button { justify-self: start; min-height: 48px; }
 @media (max-width: 768px) {
   .runtime-environment { margin: 0; padding: 0; border: 0; border-block: 1px solid var(--divider); border-radius: 0; }
-  .runtime-environment summary { min-height: 44px; padding-block: 12px; font-size: var(--fs-sm); line-height: 1.5; }
+  .runtime-environment summary { min-height: 44px; padding-block: 12px; font-size: var(--fs-footnote1); line-height: 1.5; }
   .runtime-environment[open] { padding-bottom: var(--sp-2); }
   .engine-install-options { margin: 0; gap: var(--sp-2); }
   .engine-install-options select, .engine-install-options button { min-height: 44px; }

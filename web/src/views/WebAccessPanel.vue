@@ -147,7 +147,7 @@ watch(() => props.stopped, () => { void refresh() }, { immediate: true })
 .web-access-details { border-top: 1px solid var(--divider); }
 .web-access-details summary { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; min-height: 44px; cursor: pointer; list-style: none; font-weight: 600; }
 .web-access-details summary::-webkit-details-marker { display: none; }
-.web-access-summary-meta { display: inline-flex; align-items: center; gap: 6px; color: var(--text-sub); font-size: var(--fs-sm); font-weight: 400; }
+.web-access-summary-meta { display: inline-flex; align-items: center; gap: 6px; color: var(--text-sub); font-size: var(--fs-footnote1); font-weight: 400; }
 .web-access-summary-meta svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; }
 .web-access-details[open] .web-access-summary-meta svg { transform: rotate(90deg); }
 .web-access-details form { display: grid; gap: var(--sp-3); padding-top: var(--sp-2); }
