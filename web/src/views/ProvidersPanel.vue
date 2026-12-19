@@ -7,7 +7,7 @@ import {
 } from '../api'
 import { resolvedTheme, setThemePreference, setUiStyle, themePreference, uiStyle, type ThemePreference } from '../theme'
 import type { UiStyle } from 'fnos-console-ui/theme'
-import { t, type MessageKey } from '../i18n'
+import { currentLocale, setLocaleMode, t, type Locale, type MessageKey } from '../i18n'
 
 interface ModelForm {
   key: number
@@ -48,7 +48,15 @@ const styleChoices = computed(() => ([
   { value: 'miuix' as const, label: t('appearance.style.miuix'), description: t('appearance.style.miuixDesc') },
   { value: 'fnos' as const, label: t('appearance.style.fnos'), description: t('appearance.style.fnosDesc') },
 ]))
+const localeChoices = computed(() => ([
+  { value: 'zh-CN' as const, label: t('appearance.lang.zh'), description: t('appearance.lang.zhDesc') },
+  { value: 'en' as const, label: t('appearance.lang.en'), description: t('appearance.lang.enDesc') },
+]))
 const themeNotice = ref('')
+function chooseLocale(value: Locale): void {
+  setLocaleMode(value)
+  themeNotice.value = t('appearance.notice.localeSaved')
+}
 const resolvedThemeLabel = computed(() => t(resolvedTheme.value === 'dark' ? 'appearance.resolved.dark' : 'appearance.resolved.light'))
 function chooseStyle(value: UiStyle): void {
   setUiStyle(value)
@@ -574,6 +582,13 @@ onMounted(load)
           <legend>{{ t('appearance.style.legend') }}</legend>
           <label v-for="choice in styleChoices" :key="choice.value" class="theme-option" :class="{ 'is-selected': uiStyle === choice.value }">
             <input type="radio" name="ui-style" :value="choice.value" :checked="uiStyle === choice.value" @change="chooseStyle(choice.value)" />
+            <span><strong>{{ choice.label }}</strong><small>{{ choice.description }}</small></span>
+          </label>
+        </fieldset>
+        <fieldset class="theme-options">
+          <legend>{{ t('appearance.lang.legend') }}</legend>
+          <label v-for="choice in localeChoices" :key="choice.value" class="theme-option" :class="{ 'is-selected': currentLocale === choice.value }">
+            <input type="radio" name="ui-locale" :value="choice.value" :checked="currentLocale === choice.value" @change="chooseLocale(choice.value)" />
             <span><strong>{{ choice.label }}</strong><small>{{ choice.description }}</small></span>
           </label>
         </fieldset>

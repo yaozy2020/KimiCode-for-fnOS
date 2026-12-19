@@ -29,3 +29,5 @@ export const {
 export function t(key: MessageKey, params?: Record<string, string | number>): string {
   return i18n.t(key, params)
 }
+
+export type { Locale } from 'fnos-console-ui/i18n'

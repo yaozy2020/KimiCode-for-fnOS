@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 withDefaults(defineProps<{
   href: string
   variant?: 'primary' | 'outline'
@@ -18,6 +19,6 @@ withDefaults(defineProps<{
     :rel="newWindow ? 'noopener noreferrer' : undefined"
   >
     <slot />
-    <span v-if="newWindow" class="sr-only">（在新标签页打开）</span>
+    <span v-if="newWindow" class="sr-only">{{ t('link.newWindow') }}</span>
   </a>
 </template>
