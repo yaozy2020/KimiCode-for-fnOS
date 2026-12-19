@@ -1,64 +1,68 @@
 import { readonly, ref } from 'vue'
+import { createTheme, type UiStyle } from 'fnos-console-ui/theme'
 
+/**
+ * 管理页主题与风格。
+ *
+ * 深浅色逻辑由 fnos-console-ui/theme 承担，本模块保留 Kimi 的对外接口
+ * （themePreference / resolvedTheme / setThemePreference）与 meta 主题色切换。
+ */
 export type ThemePreference = 'system' | 'light' | 'dark'
 export type ResolvedTheme = 'light' | 'dark'
 
-const STORAGE_KEY = 'kimicode.theme'
-const root = document.documentElement
-const systemDark = window.matchMedia('(prefers-color-scheme: dark)')
-const preference = ref<ThemePreference>(readPreference())
-const resolved = ref<ResolvedTheme>('light')
+const theme = createTheme({
+  keys: { theme: 'kimicode.theme', uiStyle: 'kimicode.uistyle' },
+  initialStyle: 'miuix',
+})
 
-function isPreference(value: string | null): value is ThemePreference {
-  return value === 'system' || value === 'light' || value === 'dark'
-}
+/** 兼容旧接口：主题偏好的三态。 */
+const preference = ref<ThemePreference>(
+  theme.themeMode.value === 'system' ? 'system' : theme.themeMode.value,
+)
+const resolved = ref<ResolvedTheme>(theme.currentTheme.value)
 
-function readPreference(): ThemePreference {
-  try {
-    const stored = window.localStorage.getItem(STORAGE_KEY)
-    if (isPreference(stored)) return stored
-    if (stored !== null) window.localStorage.removeItem(STORAGE_KEY)
-    return 'system'
-  } catch {
-    return 'system'
-  }
-}
+/** 界面风格：Miuix（默认）、飞牛原生、默认风格。 */
+export const uiStyle = readonly(theme.uiStyle)
 
-function applyTheme(value: ThemePreference): void {
-  const theme = value === 'system' ? (systemDark.matches ? 'dark' : 'light') : value
-  root.dataset.theme = theme
-  resolved.value = theme
-  document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]').forEach(meta => {
-    const metaTheme = meta.dataset.theme
-    const active = metaTheme === theme
+function syncMetaTheme(value: ResolvedTheme): void {
+  document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]').forEach((meta) => {
+    const active = meta.dataset.theme === value
     meta.setAttribute('media', active ? 'all' : 'not all')
     meta.toggleAttribute('data-active', active)
   })
 }
 
-function savePreference(value: ThemePreference): boolean {
-  try {
-    window.localStorage.setItem(STORAGE_KEY, value)
-    return true
-  } catch {
-    return false
-  }
+function applyTheme(value: ThemePreference): void {
+  const current = theme.setThemeMode(value, true)
+  preference.value = value
+  resolved.value = current
+  syncMetaTheme(current)
 }
 
 export const themePreference = readonly(preference)
 export const resolvedTheme = readonly(resolved)
 
 export function setThemePreference(value: ThemePreference): boolean {
-  preference.value = value
-  const saved = savePreference(value)
   applyTheme(value)
-  return saved
+  return true
+}
+
+/** 切换界面风格并落盘。 */
+export function setUiStyle(value: UiStyle): UiStyle {
+  return theme.setUiStyle(value, true)
 }
 
 export function startTheme(): void {
-  root.dataset.uiStyle = 'miuix'
-  applyTheme(preference.value)
-  systemDark.addEventListener('change', () => {
-    if (preference.value === 'system') applyTheme('system')
+  // 先按已存偏好写入，避免闪一下默认风格。
+  theme.syncDocumentTheme(theme.currentTheme.value, theme.themeMode.value, theme.uiStyle.value)
+  syncMetaTheme(theme.currentTheme.value)
+  preference.value = theme.themeMode.value === 'system' ? 'system' : theme.themeMode.value
+  resolved.value = theme.currentTheme.value
+  theme.watchSystemTheme((isDark) => {
+    if (theme.themeMode.value === 'system') {
+      const current = theme.syncThemeFromSystem(isDark)
+      resolved.value = current
+      syncMetaTheme(current)
+    }
   })
 }

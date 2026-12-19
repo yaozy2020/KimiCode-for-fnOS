@@ -5,7 +5,8 @@ import {
   getProvider, getProviderModels, getProviders, updateProvider,
   type DiscoveredModel, type DiscoverErrorInfo, type Provider, type ProviderInput, type ProviderModel,
 } from '../api'
-import { resolvedTheme, setThemePreference, themePreference, type ThemePreference } from '../theme'
+import { resolvedTheme, setThemePreference, setUiStyle, themePreference, uiStyle, type ThemePreference } from '../theme'
+import type { UiStyle } from 'fnos-console-ui/theme'
 
 interface ModelForm {
   key: number
@@ -41,8 +42,16 @@ const themeChoices: { value: ThemePreference; label: string; description: string
   { value: 'light', label: '浅色', description: '始终使用浅色管理页。' },
   { value: 'dark', label: '暗色', description: '始终使用暗色管理页。' },
 ]
+const styleChoices: { value: UiStyle; label: string; description: string }[] = [
+  { value: 'miuix', label: 'Miuix', description: '大圆角卡片与悬浮胶囊导航，默认风格。' },
+  { value: 'fnos', label: '飞牛原生', description: '贴合飞牛系统应用的紧凑布局。' },
+]
 const themeNotice = ref('')
 const resolvedThemeLabel = computed(() => resolvedTheme.value === 'dark' ? '暗色' : '浅色')
+function chooseStyle(value: UiStyle): void {
+  setUiStyle(value)
+  themeNotice.value = '界面风格已切换，并保存在此浏览器。'
+}
 function chooseTheme(value: ThemePreference): void {
   themeNotice.value = setThemePreference(value)
     ? `已切换为${resolvedThemeLabel.value}，并保存在此浏览器。`
@@ -547,6 +556,13 @@ onMounted(load)
           <legend>管理页外观</legend>
           <label v-for="choice in themeChoices" :key="choice.value" class="theme-option" :class="{ 'is-selected': themePreference === choice.value }">
             <input type="radio" name="theme" :value="choice.value" :checked="themePreference === choice.value" @change="chooseTheme(choice.value)" />
+            <span><strong>{{ choice.label }}</strong><small>{{ choice.description }}</small></span>
+          </label>
+        </fieldset>
+        <fieldset class="theme-options">
+          <legend>界面风格</legend>
+          <label v-for="choice in styleChoices" :key="choice.value" class="theme-option" :class="{ 'is-selected': uiStyle === choice.value }">
+            <input type="radio" name="ui-style" :value="choice.value" :checked="uiStyle === choice.value" @change="chooseStyle(choice.value)" />
             <span><strong>{{ choice.label }}</strong><small>{{ choice.description }}</small></span>
           </label>
         </fieldset>

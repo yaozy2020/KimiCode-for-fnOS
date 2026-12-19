@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "fnos-console-ui": "https://codeload.github.com/yaozy2020/fnos-console-ui/tar.gz/9171c1f",
     "vue": "^3.5.0"
   },
   "devDependencies": {
