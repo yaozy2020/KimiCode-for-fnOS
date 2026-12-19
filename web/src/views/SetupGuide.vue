@@ -1,25 +1,33 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { SetupStep } from '../setup'
+import { t, type MessageKey } from '../i18n'
 
 type SetupView = 'engines' | 'project' | 'overview'
 
 const props = defineProps<{ step: SetupStep; activeView: SetupView; serviceRunning: boolean; workspaceAvailable: boolean }>()
 const emit = defineEmits<{ continue: [view: SetupView] }>()
-const steps = [
-  { title: '安装服务版本', summary: '官方版本', description: '下载官方稳定版本并完成本地校验，再点击「启用此版本」；下载不会自动启用。', target: 'engines' as const },
-  { title: '新增工作区', summary: '目录授权', description: '授权一个 NAS 项目目录；原有目录和文件不会被移动或复制。', target: 'project' as const },
-  { title: '启动并使用', summary: '进入工作台', description: '启动 Kimi 服务后即可进入工作台，账号可稍后再登录。', target: 'overview' as const },
-] as const
-const currentStep = computed(() => steps[props.step])
+// 按 SetupStep（0 | 1 | 2）建固定键对象：数组索引在 noUncheckedIndexedAccess 下会带
+// undefined，用字面量键让编译器确认索引不会越界。
+const stepAt = (index: SetupStep) => {
+  const target = (['engines', 'project', 'overview'] as const)[index]
+  return {
+    target,
+    title: t(`setup.step.${target}.title` as MessageKey),
+    summary: t(`setup.step.${target}.summary` as MessageKey),
+    description: t(`setup.step.${target}.description` as MessageKey),
+  }
+}
+const steps = computed(() => ([0, 1, 2] as const).map((index) => stepAt(index)))
+const currentStep = computed(() => stepAt(props.step))
 const target = computed(() => currentStep.value.target)
 const actionLabel = computed(() => {
-  if (props.step === 1) return '继续项目授权'
-  if (props.step === 2) return props.serviceRunning || !props.workspaceAvailable ? '查看服务状态' : '前往启动服务'
-  return '安装服务版本'
+  if (props.step === 1) return t('setup.action.continueProject')
+  if (props.step === 2) return t(props.serviceRunning || !props.workspaceAvailable ? 'setup.action.viewService' : 'setup.action.startService')
+  return t('setup.action.install')
 })
 const description = computed(() => {
-  if (props.step === 2 && !props.workspaceAvailable) return '工作台暂不可用，请查看服务状态与下方提示。'
+  if (props.step === 2 && !props.workspaceAvailable) return t('setup.unavailable')
   return currentStep.value.description
 })
 </script>
@@ -28,10 +36,10 @@ const description = computed(() => {
   <section class="setup-guide" aria-labelledby="setup-guide-title">
     <div class="setup-guide-head">
       <div>
-        <p class="setup-kicker">快速设置</p>
-        <h2 id="setup-guide-title">完成 Kimi Code 设置</h2>
+        <p class="setup-kicker">{{ t('setup.kicker') }}</p>
+        <h2 id="setup-guide-title">{{ t('setup.title') }}</h2>
       </div>
-      <span class="setup-count">第 {{ step + 1 }} 步，共 3 步</span>
+      <span class="setup-count">{{ t('setup.count', { current: step + 1, total: steps.length }) }}</span>
     </div>
     <ol class="setup-steps">
       <li

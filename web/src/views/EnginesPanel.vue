@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import KimiIcon from './KimiIcon.vue'
 import { authorizedFetch, type ServiceState } from '../api'
+import { t, type MessageKey } from '../i18n'
 
 const PAGE_SIZE = 10
 const catalogAction = `${import.meta.env.BASE_URL}api/engines/catalog`
@@ -24,29 +25,38 @@ function supportsWorktree(row: Release) {
 interface Tool { id: string; name: string; available: boolean; path: string | null; version: string | null; reason: string | null }
 interface Environment { host: Tool[]; sandbox: Tool[] | null; sandbox_status: string; node_installer: { available: boolean; path: string | null; version: string | null; reason: string | null } }
 const environment = ref<Environment | null>(null), environmentBusy = ref(false), environmentError = ref('')
-const reasonNames: Record<string, string> = { missing: '未安装或未找到', permission: '无执行权限', probe_failed: '版本探测失败', node_missing: '未找到 Node.js', node_permission: '包账号无执行权限', node_version: '版本低于 24.16', node_probe_failed: '版本探测失败' }
+const REASONS = ['missing', 'permission', 'probe_failed', 'node_missing', 'node_permission', 'node_version', 'node_probe_failed'] as const
+const reasonLabel = (reason: string | null | undefined): string =>
+  reason && (REASONS as readonly string[]).includes(reason)
+    ? t(`engines.reason.${reason}` as MessageKey)
+    : t('engines.env.unverified')
 async function probeEnvironment() {
   if (environmentBusy.value) return
   environmentBusy.value = true; environmentError.value = ''
   try { environment.value = await call('/environment') }
-  catch (reason) { environmentError.value = reason instanceof Error ? reason.message : '环境探测失败' }
+  catch (reason) { environmentError.value = reason instanceof Error ? reason.message : t('engines.env.probeFailed') }
   finally { environmentBusy.value = false }
 }
 function sandboxTool(id: string) { return environment.value?.sandbox?.find(tool => tool.id === id) }
-function toolState(tool: Tool | undefined) { return tool?.available ? `${tool.version} · ${tool.path}` : reasonNames[tool?.reason || ''] || '未验证' }
+function toolState(tool: Tool | undefined) { return tool?.available ? `${tool.version} · ${tool.path}` : reasonLabel(tool?.reason) }
 const runtime = ref<'node' | 'native'>('node')
 const npmSource = ref<'npmjs' | 'npmmirror'>('npmjs')
 const downloadSource = computed(() => runtime.value === 'native' ? 'official' : npmSource.value)
-const sourceNames: Record<string, string> = { npmjs: 'npm 官方仓库', npmmirror: 'npmmirror 国内镜像', official: 'Kimi 官方制品' }
+const sourceLabel = (source: string): string => {
+  if (source === 'npmjs') return t('engines.source.npmjs')
+  if (source === 'npmmirror') return t('engines.source.npmmirror')
+  if (source === 'official') return t('engines.source.official')
+  return t('engines.unknownSource')
+}
 function installLabel(row: Release) {
-  const method = row.runtime === 'node' ? 'npm / Node.js' : row.runtime === 'native' ? '原生二进制' : '旧版安装'
-  return `${method} · ${sourceNames[row.download_source || ''] || '未记录下载源'}`
+  const method = row.runtime === 'node' ? t('engines.method.node') : row.runtime === 'native' ? t('engines.method.native') : t('engines.method.legacy')
+  return `${method} · ${sourceLabel(row.download_source || '')}`
 }
 function changeRuntime() {
-  void run('正在加载版本列表…', async () => {
+  void run(t('engines.stage.loadList'), async () => {
     available.value = []
     adaptationErrors.value = {}
-    notice.value = '安装方式已更改，请点击“检查官方更新”获取对应版本。'
+    notice.value = t('engines.notice.runtimeChanged')
   })
 }
 interface Row extends Release { installed: boolean }
@@ -91,7 +101,7 @@ async function call(path = '', body?: BodyInit) {
     if (path === '/download' && typeof data.error === 'string' && data.error.includes('[adaptation_unsupported]')) {
       throw new EngineAdaptationFailure(data.error)
     }
-    throw new Error(data.error || data.message || `管理请求失败（${response.status}）`)
+    throw new Error(data.error || data.message || t('engines.error.requestFailed', { status: response.status }))
   }
   return response.status === 204 ? null : response.json()
 }
@@ -102,7 +112,7 @@ async function refresh(target = page.value): Promise<void> {
   for (let offset = PAGE_SIZE; offset < data.total; offset += PAGE_SIZE) {
     const next = await call(`?offset=${offset}&limit=${PAGE_SIZE}`)
     if (next.total !== data.total || next.current !== data.current || !next.items.length) {
-      throw new Error('版本列表已变更，请刷新后再试。')
+      throw new Error(t('engines.error.listChanged'))
     }
     installed.push(...next.items)
   }
@@ -119,15 +129,15 @@ async function run(stageText: string, fn: () => Promise<void>, refreshAfter = tr
     await fn()
     if (refreshAfter) await refresh()
   } catch (reason) {
-    error.value = reason instanceof Error ? reason.message : '操作失败'
+    error.value = reason instanceof Error ? reason.message : t('engines.error.operationFailed')
   } finally {
     busy.value = false; stage.value = ''
   }
 }
 
-function reload() { void run('正在加载版本列表…', async () => {}) }
+function reload() { void run(t('engines.stage.loadList'), async () => {}) }
 function check() {
-  void run('正在获取官方版本目录…', async () => {
+  void run(t('engines.stage.fetchCatalog'), async () => {
     adaptationErrors.value = {}
     try {
       const data = await call(`/catalog?offset=0&limit=10&runtime=${runtime.value}`)
@@ -136,9 +146,9 @@ function check() {
     } catch {
       // 官方目录不可用时仍展示本地版本，保留离线管理入口。
       await refresh()
-      throw new Error('暂时无法获取官方版本目录，请检查网络后重试。')
+      throw new Error(t('engines.error.catalogUnavailable'))
     }
-    notice.value = '已获取最新官方版本列表。'
+    notice.value = t('engines.notice.catalogFetched')
   })
 }
 const pendingDownload = ref<string | null>(null)
@@ -147,16 +157,16 @@ let cancelRequested = false
 function download(id: string) {
   pendingDownload.value = id
   delete adaptationErrors.value[id]
-  void run(`正在下载并校验版本 ${id}…`, async () => {
+  void run(t('engines.stage.download', { id }), async () => {
     try {
       const installed: Release = await call('/download', JSON.stringify({id, download_source: downloadSource.value}))
       if (cancelRequested) return
       if (installed.id !== id) available.value = available.value.filter(item => item.id !== id)
       emit('changed')
       if (installed.id === `${id}-basic`) {
-        notice.value = `${installed.version} 的 Worktree 适配暂不可用，已安装基础模式。启用前将预检普通会话。后续可重新检查并下载完整适配版。`
+        notice.value = t('engines.notice.basicInstalled', { version: installed.version })
       } else {
-        notice.value = current.value ? '版本已下载并校验完成，可点击「切换到此版本」。' : '版本已下载并校验完成，请点击「启用此版本」继续。'
+        notice.value = t(current.value ? 'engines.notice.downloadedSwitch' : 'engines.notice.downloadedEnable')
       }
     } catch (reason) {
       if (reason instanceof EngineAdaptationFailure && !cancelRequested) {
@@ -177,10 +187,10 @@ async function cancelDownload() {
   try {
     await call('/cancel', JSON.stringify({ id }))
     emit('changed')
-    notice.value = `已取消下载 ${id}：安装器已停止，临时目录已清理；已安装版本不受影响。`
+    notice.value = t('engines.notice.cancelled', { id })
   } catch (reason) {
     cancelRequested = false
-    error.value = reason instanceof Error ? reason.message : '取消下载失败'
+    error.value = reason instanceof Error ? reason.message : t('engines.error.cancelFailed')
   } finally {
     cancellingDownload.value = false
   }
@@ -201,7 +211,7 @@ function confirmSwitch() {
   if (target) submitSwitch(target)
 }
 function submitSwitch({ id, from, impact }: SwitchTarget) {
-  const progress = from ? `正在停止服务、预检 ${id} 并重新启动…` : `正在预检并启用 ${id}…`
+  const progress = t(from ? 'engines.stage.switchFrom' : 'engines.stage.switchTo', { id })
   void run(progress, async () => {
     try {
       await call('/select', JSON.stringify({ id, restart_from: from, confirm_worktree_loss: impact?.count }))
@@ -214,11 +224,11 @@ function submitSwitch({ id, from, impact }: SwitchTarget) {
     } finally {
       emit('changed')
     }
-    notice.value = from ? `已切换至 ${id}，服务已通过自检并启动。`
-      : rows.value.some(row => row.id === id && row.runtime === 'native') ? '原生版已启用。请在概览开启内网访问，完成项目授权后启动服务。'
-      : props.hasProjects ? '版本已启用。服务保持停止，可在概览中启动。' : '版本已启用。完成项目授权并启动服务后，即可打开工作台。'
+    notice.value = from ? t('engines.notice.switched', { id })
+      : rows.value.some(row => row.id === id && row.runtime === 'native') ? t('engines.notice.nativeEnabled')
+      : props.hasProjects ? t('engines.notice.enabledStopped') : t('engines.notice.enabledNeedProject')
     try { await refresh() }
-    catch { throw new Error(`${notice.value} 列表刷新失败，请重试。`) }
+    catch { throw new Error(t('engines.notice.refreshFailed', { notice: notice.value })) }
   }, false)
 }
 const pendingRemove = ref<string | null>(null)
@@ -226,11 +236,11 @@ function askRemove(id: string) {
   pendingRemove.value = pendingRemove.value === id ? null : id
 }
 function remove(id: string) {
-  void run(`正在删除版本 ${id}…`, async () => {
+  void run(t('engines.stage.remove', { id }), async () => {
     await call('/remove', JSON.stringify({ id }))
     pendingRemove.value = null
     emit('changed')
-    notice.value = `已删除版本 ${id}：只移除了引擎目录，账号、会话与项目数据保留。`
+    notice.value = t('engines.notice.removed', { id })
   })
 }
 async function goPage(target: number) {
@@ -254,105 +264,105 @@ onMounted(() => {
     <div class="card-title">
       <h2 class="card-title-left" id="engine-panel-title">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09zM12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/></svg>
-        服务版本
+        {{ t('engines.title') }}
       </h2>
       <div class="card-title-actions">
-        <button class="btn-outline btn-xs" type="button" :disabled="busy" @click="reload">刷新</button>
+        <button class="btn-outline btn-xs" type="button" :disabled="busy" @click="reload">{{ t('engines.refresh') }}</button>
       </div>
     </div>
     <div class="card-body">
-      <p class="card-note">官方稳定版下载后会在本机校验。启用前会在临时副本中预检普通会话和手动审批。</p>
+      <p class="card-note">{{ t('engines.intro') }}</p>
       <details class="runtime-environment">
-        <summary>本机环境 <span v-if="environment?.node_installer.available">· Node.js {{ environment.node_installer.version }}</span><span v-else-if="environmentBusy">· 探测中…</span></summary>
-        <p class="card-note">复用系统和飞牛已安装工具，不额外安装运行时。项目工具以沙箱内实测结果为准。</p>
-        <button class="btn-outline btn-xs" type="button" :disabled="environmentBusy" @click="probeEnvironment">{{ environmentBusy ? '正在探测…' : '重新探测' }}</button>
+        <summary>{{ t('engines.env.summary') }} <span v-if="environment?.node_installer.available">· Node.js {{ environment.node_installer.version }}</span><span v-else-if="environmentBusy">· {{ t('engines.env.probing') }}</span></summary>
+        <p class="card-note">{{ t('engines.env.note') }}</p>
+        <button class="btn-outline btn-xs" type="button" :disabled="environmentBusy" @click="probeEnvironment">{{ t(environmentBusy ? 'engines.env.probing' : 'engines.env.reprobe') }}</button>
         <p v-if="environmentError" class="card-note" role="alert">{{ environmentError }}</p>
         <template v-if="environment">
-          <p class="card-note">服务安装使用：{{ environment.node_installer.available ? `${environment.node_installer.version} · ${environment.node_installer.path}` : reasonNames[environment.node_installer.reason || ''] || '未找到可用 Node.js' }}</p>
-          <p v-if="environment.sandbox_status !== 'verified'" class="card-note" role="status">项目沙箱探测未通过，暂不能确认工具在项目中可用。</p>
+          <p class="card-note">{{ t('engines.env.installUses') }}{{ environment.node_installer.available ? `${environment.node_installer.version} · ${environment.node_installer.path}` : reasonLabel(environment.node_installer.reason) }}</p>
+          <p v-if="environment.sandbox_status !== 'verified'" class="card-note" role="status">{{ t('engines.env.sandboxUnverified') }}</p>
           <dl class="runtime-tools">
             <div v-for="tool in environment.host" :key="tool.id">
               <dt>{{ tool.name }}</dt>
-              <dd>后台：{{ toolState(tool) }}</dd>
-              <dd>项目：{{ toolState(sandboxTool(tool.id)) }}</dd>
+              <dd>{{ t('engines.env.host') }}{{ toolState(tool) }}</dd>
+              <dd>{{ t('engines.env.project') }}{{ toolState(sandboxTool(tool.id)) }}</dd>
             </div>
           </dl>
         </template>
       </details>
-      <form class="engine-install-options" :action="catalogAction" method="get" aria-label="版本安装选项" @submit.prevent="check">
+      <form class="engine-install-options" :action="catalogAction" method="get" :aria-label="t('engines.form.aria')" @submit.prevent="check">
         <div class="field">
-          <label class="field-label" for="engine-runtime">安装方式</label>
+          <label class="field-label" for="engine-runtime">{{ t('engines.form.runtime') }}</label>
           <select id="engine-runtime" v-model="runtime" name="runtime" :disabled="busy" aria-describedby="engine-install-help" @change="changeRuntime">
-            <option value="node">npm 包 / Node.js（推荐）</option>
-            <option value="native">原生二进制</option>
+            <option value="node">{{ t('engines.form.runtimeNode') }}</option>
+            <option value="native">{{ t('engines.form.runtimeNative') }}</option>
           </select>
         </div>
         <div class="field">
-          <label class="field-label" for="engine-download-source">下载源</label>
+          <label class="field-label" for="engine-download-source">{{ t('engines.form.source') }}</label>
           <select v-if="runtime === 'node'" id="engine-download-source" v-model="npmSource" name="download_source" :disabled="busy" aria-describedby="engine-install-help">
-            <option value="npmjs">npm 官方仓库</option>
-            <option value="npmmirror">npmmirror 国内镜像</option>
+            <option value="npmjs">{{ t('engines.source.npmjs') }}</option>
+            <option value="npmmirror">{{ t('engines.source.npmmirror') }}</option>
           </select>
           <select v-else id="engine-download-source" name="download_source" disabled aria-describedby="engine-install-help">
-            <option value="official">Kimi 官方制品</option>
+            <option value="official">{{ t('engines.source.official') }}</option>
           </select>
         </div>
-        <button class="btn-sm" :class="firstActivation ? 'btn-outline' : 'btn-primary'" type="submit" :disabled="busy">检查官方更新</button>
+        <button class="btn-sm" :class="firstActivation ? 'btn-outline' : 'btn-primary'" type="submit" :disabled="busy">{{ t('engines.form.check') }}</button>
       </form>
-      <p id="engine-install-help" class="card-note" role="status">{{ runtime === 'node' ? 'npm 提供完整飞牛适配，需要 Node.js 24.16+。Worktree 支持以版本标记为准。国内镜像只提供包下载，校验摘要仍从 npm 官方仓库获取；切换下载源不会更改已安装的版本。' : '原生二进制仅通过「概览」中的独立反代打开自带 Web，不保证兼容。此安装方式暂不支持 Worktree 和 NAS 文件选择。2.10.1 原生版未通过隔离检查，请选 npm。' }}</p>
+      <p id="engine-install-help" class="card-note" role="status">{{ t(runtime === 'node' ? 'engines.form.helpNode' : 'engines.form.helpNative') }}</p>
       <template v-if="!loaded && !error">
         <div v-if="busy" class="busy-state">
           <span class="progress-track" aria-hidden="true"><span class="progress-bar"></span></span>
           <p class="card-note" role="status">{{ stage }}</p>
         </div>
-        <p v-else class="card-note" role="status">正在加载版本列表…</p>
+        <p v-else class="card-note" role="status">{{ t('engines.loading') }}</p>
       </template>
       <template v-else-if="!loaded">
         <div class="notice notice-danger" role="alert">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5m0 3h.01"/></svg>
           <span>{{ error }}</span>
         </div>
-        <div class="actions"><button class="btn-outline btn-sm" type="button" :disabled="busy" @click="reload">重新加载</button></div>
+        <div class="actions"><button class="btn-outline btn-sm" type="button" :disabled="busy" @click="reload">{{ t('engines.reload') }}</button></div>
       </template>
       <template v-else>
         <div v-if="!rows.length" class="empty">
           <KimiIcon :size="34" />
-          <p class="empty-title">尚未下载版本</p>
-          <p class="card-note">使用上方“检查官方更新”，在此查看并选择官方稳定版本。</p>
+          <p class="empty-title">{{ t('engines.empty.title') }}</p>
+          <p class="card-note">{{ t('engines.empty.note') }}</p>
         </div>
         <template v-else>
-          <p v-if="current && !currentOnPage" class="card-note">当前正在使用 {{ current }}（位于其他分页）。</p>
-          <ul ref="list" class="engine-list" tabindex="-1" aria-label="服务版本列表">
+          <p v-if="current && !currentOnPage" class="card-note">{{ t('engines.currentElsewhere', { id: current }) }}</p>
+          <ul ref="list" class="engine-list" tabindex="-1" :aria-label="t('engines.list.aria')">
             <li v-for="row in rows" :key="row.id" class="engine-row" :class="{ 'is-current': row.id === current }">
               <div class="engine-row-info">
                 <div class="engine-heading">
                   <span class="engine-version">{{ row.id }}</span>
-                  <span v-if="row.installed" class="engine-tags" :class="{ 'is-active': row.id === current }">{{ row.id === current ? '使用中' : '已安装' }}</span>
+                  <span v-if="row.installed" class="engine-tags" :class="{ 'is-active': row.id === current }">{{ t(row.id === current ? 'engines.tag.active' : 'engines.tag.installed') }}</span>
                 </div>
-                <span v-if="row.installed" class="release-meta"><span>{{ installLabel(row) }}</span> · <span>{{ row.runtime === 'native' ? '仅反代 · 不保证兼容' : supportsWorktree(row) ? '已适配 Worktree' : '基础模式 · 无 Worktree' }}</span></span>
-                <span v-else-if="row.source === 'official'" class="release-meta">{{ row.runtime === 'native' ? '原生二进制' : 'npm / Node.js' }} · {{ sourceNames[downloadSource] }}</span>
+                <span v-if="row.installed" class="release-meta"><span>{{ installLabel(row) }}</span> · <span>{{ t(row.runtime === 'native' ? 'engines.meta.nativeOnly' : supportsWorktree(row) ? 'engines.meta.worktree' : 'engines.meta.basic') }}</span></span>
+                <span v-else-if="row.source === 'official'" class="release-meta">{{ t(row.runtime === 'native' ? 'engines.method.native' : 'engines.method.node') }} · {{ sourceLabel(downloadSource) }}</span>
               </div>
-              <button v-if="!row.installed" class="btn-outline btn-sm" type="button" :disabled="busy" :aria-label="`下载 ${row.id}`" :aria-describedby="adaptationErrors[row.id] ? `engine-download-error-${row.id}` : undefined" @click="download(row.id)">下载</button>
+              <button v-if="!row.installed" class="btn-outline btn-sm" type="button" :disabled="busy" :aria-label="t('engines.downloadAria', { id: row.id })" :aria-describedby="adaptationErrors[row.id] ? `engine-download-error-${row.id}` : undefined" @click="download(row.id)">{{ t('engines.download') }}</button>
               <div v-else-if="row.id !== current" class="engine-actions">
-                <button class="btn-sm" :class="firstActivation ? 'btn-primary' : 'btn-outline'" type="button" :disabled="!canChoose" :aria-haspopup="service === 'running' ? 'dialog' : undefined" @click="choose(row.id)">{{ current ? '切换到此版本' : '启用此版本' }}</button>
-                <button class="btn-outline btn-sm" type="button" :disabled="busy" @click="pendingRemove === row.id ? remove(row.id) : askRemove(row.id)">{{ pendingRemove === row.id ? '确认删除' : '删除' }}</button>
+                <button class="btn-sm" :class="firstActivation ? 'btn-primary' : 'btn-outline'" type="button" :disabled="!canChoose" :aria-haspopup="service === 'running' ? 'dialog' : undefined" @click="choose(row.id)">{{ t(current ? 'engines.switchTo' : 'engines.enable') }}</button>
+                <button class="btn-outline btn-sm" type="button" :disabled="busy" @click="pendingRemove === row.id ? remove(row.id) : askRemove(row.id)">{{ t(pendingRemove === row.id ? 'engines.removeConfirm' : 'engines.remove') }}</button>
               </div>
               <p v-if="adaptationErrors[row.id]" class="engine-row-error" role="alert" :id="`engine-download-error-${row.id}`">{{ adaptationErrors[row.id] }}</p>
               <div v-if="pendingDownload === row.id" class="engine-download-progress">
                 <div class="engine-download-heading">
-                  <span class="card-note" role="status">{{ cancellingDownload ? `正在取消下载 ${row.id}…` : `正在下载并校验 ${row.id}…` }}</span>
-                  <button class="btn-outline btn-sm" type="button" :disabled="cancellingDownload" @click="cancelDownload">{{ cancellingDownload ? '正在取消…' : '取消下载' }}</button>
+                  <span class="card-note" role="status">{{ t(cancellingDownload ? 'engines.cancelling' : 'engines.downloading', { id: row.id }) }}</span>
+                  <button class="btn-outline btn-sm" type="button" :disabled="cancellingDownload" @click="cancelDownload">{{ t(cancellingDownload ? 'engines.cancellingShort' : 'engines.cancelDownload') }}</button>
                 </div>
                 <span class="progress-track" aria-hidden="true"><span class="progress-bar"></span></span>
               </div>
             </li>
           </ul>
-          <nav v-if="totalRows > PAGE_SIZE" class="engine-pagination" aria-label="版本分页">
-            <button class="btn-outline btn-sm" type="button" :disabled="busy || page === 0" @click="goPage(page - 1)">上一页</button>
-            <span class="engine-page-label" role="status">第 {{ page + 1 }} / {{ pageCount }} 页 · 共 {{ totalRows }} 个版本</span>
-            <button class="btn-outline btn-sm" type="button" :disabled="busy || page >= pageCount - 1" @click="goPage(page + 1)">下一页</button>
+          <nav v-if="totalRows > PAGE_SIZE" class="engine-pagination" :aria-label="t('engines.pagination.aria')">
+            <button class="btn-outline btn-sm" type="button" :disabled="busy || page === 0" @click="goPage(page - 1)">{{ t('engines.pagination.prev') }}</button>
+            <span class="engine-page-label" role="status">{{ t('engines.pagination.label', { page: page + 1, pages: pageCount, total: totalRows }) }}</span>
+            <button class="btn-outline btn-sm" type="button" :disabled="busy || page >= pageCount - 1" @click="goPage(page + 1)">{{ t('engines.pagination.next') }}</button>
           </nav>
-          <p class="card-note">各版本共享账号、设置、会话和工作区文件。预检失败时保留原版本。</p>
+          <p class="card-note">{{ t('engines.shareNote') }}</p>
         </template>
       </template>
     </div>
@@ -363,24 +373,24 @@ onMounted(() => {
           <span v-else role="status" aria-live="polite" aria-atomic="true">{{ feedback }}</span>
           <span v-if="busy && !error" class="progress-track" aria-hidden="true"><span class="progress-bar"></span></span>
         </div>
-        <button v-if="!busy || error" type="button" class="btn-outline" aria-label="关闭提示" @click="notice = ''; error = ''">
+        <button v-if="!busy || error" type="button" class="btn-outline" :aria-label="t('engines.closeNotice')" @click="notice = ''; error = ''">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
         </button>
       </div>
     </Teleport>
     <dialog ref="switchDialog" class="dialog-confirm engine-confirm" aria-labelledby="impact-title" aria-describedby="impact-message" @close="!switchDialog?.open && (pendingSwitch = null)">
-      <div class="modal-title" id="impact-title">{{ pendingSwitch?.impact ? '切换到基础模式' : '停止服务并切换版本？' }}</div>
+      <div class="modal-title" id="impact-title">{{ t(pendingSwitch?.impact ? 'engines.dialog.basicTitle' : 'engines.dialog.switchTitle') }}</div>
       <div class="engine-target">
-        <template v-if="pendingSwitch?.from"><span>当前</span><code>{{ pendingSwitch.from }}</code></template>
-        <span>目标</span><code>{{ pendingSwitch?.id }}</code>
+        <template v-if="pendingSwitch?.from"><span>{{ t('engines.dialog.current') }}</span><code>{{ pendingSwitch.from }}</code></template>
+        <span>{{ t('engines.dialog.target') }}</span><code>{{ pendingSwitch?.id }}</code>
       </div>
       <div id="impact-message">
         <p v-if="pendingSwitch?.impact" class="modal-msg">{{ pendingSwitch.impact.message }}</p>
-        <p v-if="pendingSwitch?.from" class="modal-msg">{{ pendingSwitch.impact ? '原服务已恢复。继续切换会再次中断任务。' : '停止服务会中断正在运行的任务，请先保存工作。' }}切换后将自检并启动服务。</p>
+        <p v-if="pendingSwitch?.from" class="modal-msg">{{ t(pendingSwitch.impact ? 'engines.dialog.restored' : 'engines.dialog.interrupt') }}{{ t('engines.dialog.afterSwitch') }}</p>
       </div>
       <div class="modal-actions">
-        <form method="dialog"><button autofocus class="btn-outline" type="submit">{{ pendingSwitch?.impact ? '保留当前版本' : '取消' }}</button></form>
-        <button type="button" class="btn-danger" :disabled="busy" @click="confirmSwitch">{{ pendingSwitch?.impact ? '仍然切换' : '停止并切换' }}</button>
+        <form method="dialog"><button autofocus class="btn-outline" type="submit">{{ t(pendingSwitch?.impact ? 'engines.dialog.keep' : 'engines.dialog.cancel') }}</button></form>
+        <button type="button" class="btn-danger" :disabled="busy" @click="confirmSwitch">{{ t(pendingSwitch?.impact ? 'engines.dialog.switchAnyway' : 'engines.dialog.stopAndSwitch') }}</button>
       </div>
     </dialog>
   </section>
