@@ -31,6 +31,24 @@ python3 -B scripts/test-engine-compatibility.py "$fpk" --version 2.10.1 --baseli
 - 查看一个实际 FPK 的入口、最低 fnOS 版本、权限/共享目录、向导字段、组件和签名验证结果，可运行 `python3 -B scripts/audit.py --capabilities <FPK>`。该命令先执行完整成品审计，再从两层归档生成 JSON 与 SHA-256。报告描述包内声明和文件是否存在，不能替代对应 fnOS 设备上的安装、授权或运行验收。
 - 成品回归需要支持 Linux namespace 的环境、Chromium、Python Playwright 与 websocket-client。截图默认写入 `scripts/out/screenshots/`，可通过 `FPK_SCREENSHOTS` 指定独立目录。成品回归使用两个独立浏览器上下文打开同一会话，核对项目文件变更、服务重启后旧请求被拒绝、恢复入口与重新打开后的本机草稿。真实 OAuth 与模型调用默认关闭；可选模型探测仅在显式指定 `--a2a-url` 和 `--a2a-prompt-key` 时交互输入专用测试密钥，不读取个人配置。
 
+## 控制台样式与共享层
+
+管理页的样式分三层：`web/src/styles/theme.css` 是配色与组件几何 token，
+`web/src/styles/local.css` 是本项目独有的结构差异，骨架与两套风格层来自
+[`fnos-console-ui`](https://github.com/yaozy2020/fnos-console-ui)（依赖钉在 tarball 上）。
+
+- 加载顺序不能改：`local.css` → 共享层 → `theme.css`。共享层收编了
+  `.card-title` / `.btn-sm` / `.btn-xs` 等双方共用的类，本地层必须排在共享层之后，
+  否则这些类的取值会被共享层盖掉；主题层最后，它提供颜色与组件几何 token。
+- 改样式后的验收标准是**计算样式对比为零差异**：12 个「风格 × 深浅主题 × 视口」
+  组合下逐元素比对全部计算样式与盒模型，改造前后必须 0 处差异。工具是共享层的
+  `tools/compare-computed-styles.mjs`，用法见它的 README。
+- 抽取本地层时，参照版本必须是**改造前钉住的那个共享层版本**，不能用最新版：
+  共享层后来新增的同名选择器在改造前并不存在，拿最新版做参照会把原本生效的
+  本地声明当成死规则删掉。
+- `fnos-console-ui` 里的 `Mx*` 组件按第三版设计稿写成，与当前界面不同构，
+  本项目不使用；统一的是骨架类名与几何 token。
+
 ## 验收边界
 
 - 管理入口只接受飞牛统一网关并验证管理员；独立内网入口默认关闭，不提供管理和授权接口。会话、审批与事件按工作区校验，新增或撤销授权时关闭旧连接并重载，禁止回退为 `local`。详见[当前接口安全约束](../KimiCode-for-fnOS-设计方案.md#当前接口安全约束)。
