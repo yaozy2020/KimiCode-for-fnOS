@@ -64,6 +64,12 @@ html[data-ui-style="fnos"][data-theme][data-theme] {
   --card-title-gap: var(--sp-2);
   --card-title-row-gap: var(--sp-2);
   --card-title-left-gap: var(--sp-2);
+  /* 侧栏品牌区：本项目左对齐排布（QwenPaw 居中），几何走共享层的 token。 */
+  --rail-brand-direction: row;
+  --rail-brand-justify: flex-start;
+  --rail-brand-gap: 10px;
+  --rail-brand-padding: 6px 8px 18px;
+  --rail-brand-margin: 8px;
 }
 
 html[data-ui-style="fnos"][data-theme="dark"] {
@@ -345,6 +351,12 @@ html[data-ui-style="miuix"][data-theme][data-theme] {
   --card-title-gap: var(--sp-2);
   --card-title-row-gap: var(--sp-2);
   --card-title-left-gap: var(--sp-2);
+  /* 侧栏品牌区：本项目左对齐排布（QwenPaw 居中），几何走共享层的 token。 */
+  --rail-brand-direction: row;
+  --rail-brand-justify: flex-start;
+  --rail-brand-gap: 10px;
+  --rail-brand-padding: 6px 8px 18px;
+  --rail-brand-margin: 8px;
   /* 按钮尺寸档沿用本项目原值：KimiCode 的 .btn-sm / .btn-xs 自己定义过，
      共享层的 Miuix 默认值会盖掉它们。 */
   --miuix-btn-sm-h: 44px;
