@@ -37,7 +37,7 @@ printf '%s\n' '检查 Rust supervisor'
 )
 
 printf '%s\n' '检查 Vue 安装引导状态'
-node --test web/test/setup.test.mjs
+node --test web/test/*.test.mjs
 
 printf '%s\n' '构建 Vue 管理页'
 npm run build --prefix web

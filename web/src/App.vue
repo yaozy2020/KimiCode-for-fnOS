@@ -13,13 +13,13 @@ import ActionLink from './components/ActionLink.vue'
 import KimiIcon from './views/KimiIcon.vue'
 import { authorizeProject, readProjectAuthorization } from './projectPicker'
 import { getSetupStep } from './setup'
+import { resolveConsoleView } from './viewRouting'
+import type { ConsoleRequestedView as RequestedView, ConsoleView as View } from './viewRouting'
 import { t } from './i18n'
 
-type View = 'engines' | 'overview' | 'device' | 'project' | 'providers' | 'logs' | 'waiting' | 'unavailable'
 type Action = 'device' | 'project' | 'remove' | 'start' | 'stop' | 'startup'
 type EngineIntent = 'check' | 'manage'
 type NavSection = 'overview' | 'configuration' | 'providers' | 'authorization' | 'logs'
-type RequestedView = 'overview' | 'device' | 'project' | 'providers' | 'logs' | 'engines'
 
 function viewFromHash(hash: string): RequestedView | null {
   if (hash === '#configuration') return 'engines'
@@ -148,14 +148,13 @@ let nextDeviceCheck = 0
 let timer: number | undefined
 
 const setupStep = computed(() => status.value ? getSetupStep(status.value) : null)
-const view = computed<View>(() => {
-  if (!status.value) return statusError.value ? 'unavailable' : 'waiting'
-  if (!navigated.value) {
-    if (setupStep.value === 0) return 'engines'
-    if (setupStep.value === 1) return 'project'
-  }
-  return requestedView.value
-})
+const view = computed<View>(() => resolveConsoleView({
+  hasStatus: !!status.value,
+  hasStatusError: !!statusError.value,
+  requestedView: requestedView.value,
+  navigated: navigated.value,
+  setupStep: setupStep.value,
+}))
 const service = computed(() => status.value?.service)
 const existingWorkspace = computed(() => status.value?.projects.find(project => project.path === confirmedPath.value))
 const needsRenewal = computed(() => existingWorkspace.value && (!existingWorkspace.value.authorized || !existingWorkspace.value.writable))
