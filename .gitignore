@@ -19,6 +19,9 @@
 !.env.example
 
 # Generated files
+build/
+dist/
+web/dist/
 __pycache__/
 *.py[cod]
 .pytest_cache/
