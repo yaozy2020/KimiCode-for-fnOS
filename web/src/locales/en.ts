@@ -33,10 +33,10 @@ export const en = {
   // LAN access
   'webAccess.title': 'Kimi Web LAN access',
   'webAccess.refresh': 'Refresh',
-  'webAccess.intro': 'This LAN entry only exposes the workbench, not the admin page. The Kimi Code service itself listens on localhost only.',
+  'webAccess.intro': 'This LAN entry only exposes the workbench (not the admin page) and listens on IPv4 only; IPv6 addresses are not supported. The Kimi Code service itself listens on localhost only.',
   'webAccess.openNative': 'Open native Web',
   'webAccess.openLan': 'Open LAN workbench',
-  'webAccess.lanAddressSample': 'http://NAS-LAN-IP:{port}/app/kimicode/web/',
+  'webAccess.lanAddressSample': 'http://NAS-IPv4:{port}/app/kimicode/web/',
   'webAccess.lanAddress': 'LAN address: ',
   'webAccess.notListening': 'This runtime has not started a separate reverse proxy listener.',
   'webAccess.closed': 'LAN access is off. The port is only listened on after you enable and save.',

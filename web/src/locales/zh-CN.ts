@@ -33,10 +33,10 @@ export const zhCN = {
   // 内网访问
   'webAccess.title': 'Kimi Web 内网访问',
   'webAccess.refresh': '刷新',
-  'webAccess.intro': '此内网入口只开放工作台，不开放管理页；Kimi Code 服务本身仅监听本机。',
+  'webAccess.intro': '此内网入口只开放工作台，不开放管理页；仅监听 IPv4，不支持 IPv6 地址访问。Kimi Code 服务本身仅监听本机。',
   'webAccess.openNative': '打开原生 Web',
   'webAccess.openLan': '打开内网工作台',
-  'webAccess.lanAddressSample': 'http://NAS内网IP:{port}/app/kimicode/web/',
+  'webAccess.lanAddressSample': 'http://NAS的IPv4地址:{port}/app/kimicode/web/',
   'webAccess.lanAddress': '内网地址：',
   'webAccess.notListening': '此运行环境未开启独立反代监听。',
   'webAccess.closed': '内网访问已关闭，开启并保存后才会监听端口。',
