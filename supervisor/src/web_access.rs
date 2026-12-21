@@ -240,6 +240,9 @@ impl Access {
         if !app.config.development() {
             address.set_port(settings.port);
         }
+        if !address.is_ipv4() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "web proxy bind must be IPv4"));
+        }
         TcpListener::bind(address).await.map(Some)
     }
 

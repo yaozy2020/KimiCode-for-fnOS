@@ -40,8 +40,8 @@ impl Config {
                 let address: SocketAddr = address
                     .parse()
                     .map_err(|_| invalid("invalid KIMICODE_DEV_TCP address"))?;
-                if !address.ip().is_loopback() {
-                    return Err(invalid("KIMICODE_DEV_TCP must bind to loopback"));
+                if !address.is_ipv4() || !address.ip().is_loopback() {
+                    return Err(invalid("KIMICODE_DEV_TCP must bind to IPv4 loopback"));
                 }
                 Listen::Development(address)
             }
@@ -95,8 +95,8 @@ impl Config {
                     let address: SocketAddr = value
                         .parse()
                         .map_err(|_| invalid("invalid KIMICODE_WEB_LISTEN"))?;
-                    if !address.ip().is_loopback() {
-                        return Err(invalid("development web proxy must bind to loopback"));
+                    if !address.is_ipv4() || !address.ip().is_loopback() {
+                        return Err(invalid("development web proxy must bind to IPv4 loopback"));
                     }
                     Ok(address)
                 })

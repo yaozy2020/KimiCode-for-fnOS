@@ -11,6 +11,7 @@ python3 -B scripts/fpk_layout.py check-index
 
 bash scripts/audit.sh --static
 python3 -B scripts/test-check-upstream.py
+python3 -B scripts/test-listen-addresses.py
 python3 -B tools/test-resolve-fnpack.py
 if [[ ${KIMICODE_SANDBOX_VERIFIED:-0} == 1 ]]; then
     printf '%s\n' '使用本次 CI 容器中已通过的 namespace 沙箱检查'
