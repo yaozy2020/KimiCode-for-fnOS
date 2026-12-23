@@ -2193,7 +2193,9 @@ pre {
 
     --miuix-nav-item-height: 44px;
 
-    --miuix-nav-bottom: max(10px, env(safe-area-inset-bottom, 0px));
+    --miuix-nav-padding: 6px;
+
+    --miuix-nav-bottom: calc(var(--nav-inset, 36px) + env(safe-area-inset-bottom, 0px));
 
     --miuix-nav-space: calc(var(--miuix-nav-bottom) + var(--miuix-nav-item-height) + 2 * var(--miuix-nav-padding) + 2px + var(--sp-4));
 
@@ -2757,3 +2759,21 @@ html[data-ui-style="miuix"][data-theme="dark"] .modal-input {
 .empty .kimi-icon {
 
   margin-block-end: var(--sp-1); }
+
+/* 跳到主要内容：聚焦前移出视口，键盘聚焦时回到左上角，
+   避免无障碍入口常态遮挡页面内容。 */
+.skip {
+  position: fixed;
+  top: -100px;
+  left: var(--sp-3);
+  z-index: 7000;
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  background: var(--card-bg);
+  color: var(--primary);
+  box-shadow: var(--shadow-pop, none);
+}
+.skip:focus,
+.skip:focus-visible {
+  top: var(--sp-3);
+}

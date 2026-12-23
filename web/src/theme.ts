@@ -44,7 +44,12 @@ export const resolvedTheme = readonly(resolved)
 
 export function setThemePreference(value: ThemePreference): boolean {
   applyTheme(value)
-  return true
+  try {
+    const stored = window.localStorage.getItem('kimicode.theme')
+    return value === 'system' ? stored === null : stored === value
+  } catch {
+    return false
+  }
 }
 
 /** 切换界面风格并落盘。 */

@@ -28,8 +28,12 @@
   }
 
   const isWrite = method => !['GET', 'HEAD', 'OPTIONS'].includes(String(method || 'GET').toUpperCase())
-  const sameOrigin = url => {
-    try { return new URL(url, location.href).origin === location.origin } catch { return false }
+  const needsCsrf = url => {
+    try {
+      const target = new URL(url, location.href)
+      if (target.origin !== location.origin) return false
+      return target.pathname.startsWith(`${BASE}web/`) || target.pathname.startsWith(`${BASE}api/plugin/fnos/`)
+    } catch { return false }
   }
   // WebSocket 用 ws/wss，源与页面不同；按主机（含端口）判断即可。
   const sameHost = url => {
@@ -468,7 +472,7 @@
     const roots = paths.filter(path => !paths.some(parent => parent !== path && covers(parent, path)))
     if (!roots.length && !renew.length) return true
     const summary = [...roots.map(path => '新增授权  ' + path), ...renew.map(path => '重新授权  ' + path)]
-    if (!window.confirm([...summary, '', '将更新控制面板并重启 Kimi 服务，正在执行的任务会中断。项目内容可能发送至模型。确认继续？'].join('\n'))) return false
+    if (!window.confirm([...summary, '', '将更新授权并热更新执行环境（失败时自动回退重启 Kimi），主服务保持在线；旧环境中的在途命令可能中断。项目内容可能发送至模型。确认继续？'].join('\n'))) return false
     progress('正在核对目录权限…')
     const record = JSON.stringify({ ...draft, instance, roots, time: Date.now() })
     sessionStorage.setItem(resumeKey, record)
@@ -585,7 +589,7 @@
   window.fetch = function (input, init) {
     const url = typeof input === 'string' || input instanceof URL ? String(input) : input?.url ?? ''
     const method = init?.method ?? (input && typeof input === 'object' && 'method' in input ? input.method : 'GET')
-    if (!sameOrigin(url)) return nativeFetch.call(window, input, init)
+    if (!needsCsrf(url)) return nativeFetch.call(window, input, init)
     const checkInstance = response => {
       if (response.status === 409 && instance && new URL(url, location.href).pathname.startsWith(`${BASE}web/instance/${instance}/`)) {
         resumeWorkbench()
@@ -623,7 +627,7 @@
   const nativeOpen = XMLHttpRequest.prototype.open
   const nativeSend = XMLHttpRequest.prototype.send
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-    this.fnosWrite = isWrite(method) && sameOrigin(url)
+    this.fnosWrite = isWrite(method) && needsCsrf(url)
     return nativeOpen.call(this, method, url, ...rest)
   }
   XMLHttpRequest.prototype.send = function (body) {
@@ -664,8 +668,10 @@
   function KimiWebSocket(url, protocols) {
     const target = new URL(url, location.href)
     const offered = protocols === undefined ? [] : (Array.isArray(protocols) ? [...protocols] : [protocols])
-    // 令牌走子协议：握手头不进访问日志；服务端必须从提供的子协议里选一个。
-    if (csrfToken && sameHost(url)) offered.push(`${CSRF_PROTOCOL_PREFIX}${csrfToken}`)
+    // 令牌走子协议：握手头不进访问日志；只向工作台路径提供，且服务端必须回显其一。
+    if (csrfToken && sameHost(url) && target.pathname.startsWith(`${BASE}web/`)) {
+      offered.push(`${CSRF_PROTOCOL_PREFIX}${csrfToken}`)
+    }
     const socket = offered.length
       ? new nativeWebSocket(target.toString(), offered)
       : new nativeWebSocket(target.toString())
