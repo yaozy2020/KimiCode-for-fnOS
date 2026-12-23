@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { copyText } from 'fnos-console-ui/clipboard'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   ApiError, WORKSPACE_URL, errorMessage, getDevice, getLogs, getStatus, removeProject, renewProject, setProject, setService, setStartup, startDevice,
@@ -159,7 +160,8 @@ const service = computed(() => status.value?.service)
 const existingWorkspace = computed(() => status.value?.projects.find(project => project.path === confirmedPath.value))
 const needsRenewal = computed(() => existingWorkspace.value && (!existingWorkspace.value.authorized || !existingWorkspace.value.writable))
 const serviceChanging = computed(() => service.value === 'starting' || service.value === 'stopping')
-const canUseProject = computed(() => !!status.value?.projects.length && status.value.projects.every(project => project.authorized && project.writable))
+const canUseProject = computed(() => !!status.value?.projects.some(project => project.authorized && project.writable))
+const allProjectsUsable = computed(() => !!status.value?.projects.length && status.value.projects.every(project => project.authorized && project.writable))
 const canOpen = computed(() => !action.value && !statusError.value && status.value?.workspace_available && canUseProject.value && service.value === 'running')
 const currentAdmin = computed(() => status.value?.current_user)
 const deviceCode = computed(() => device.value?.code ?? null)
@@ -325,23 +327,25 @@ async function checkLogin(): Promise<void> {
 async function copyCode(): Promise<void> {
   const code = deviceCode.value?.userCode
   if (!code || expired.value) return
-  try {
-    await navigator.clipboard.writeText(code)
+  // 共享层 copyText 原语（方案 1）：unsupported/failed 都继续本地 Range/execCommand 回退，
+  // 不混入后置过期复查；unsupported 的 Promise 会让旧同步回退多一个微任务。
+  const result = await copyText(code)
+  if (result.status === 'copied') {
     notice.value = t('device.copied')
-  } catch {
-    const selection = getSelection()
-    if (!selection || !codeElement.value) return
-    const range = document.createRange()
-    range.selectNodeContents(codeElement.value)
+    return
+  }
+  const selection = getSelection()
+  if (!selection || !codeElement.value) return
+  const range = document.createRange()
+  range.selectNodeContents(codeElement.value)
+  selection.removeAllRanges()
+  selection.addRange(range)
+  // The legacy copy command can work when fnOS is opened over plain HTTP.
+  if (document.execCommand('copy')) {
     selection.removeAllRanges()
-    selection.addRange(range)
-    // The legacy copy command can work when fnOS is opened over plain HTTP.
-    if (document.execCommand('copy')) {
-      selection.removeAllRanges()
-      notice.value = t('device.copied')
-    } else {
-      notice.value = t('device.selected')
-    }
+    notice.value = t('device.copied')
+  } else {
+    notice.value = t('device.selected')
   }
 }
 
@@ -509,7 +513,7 @@ onMounted(async () => {
     if (saved && !statusError.value) {
       const project = status.value?.projects.find(item => item.path === path)
       if (project?.authorized && project.writable) {
-        notice.value = t(canUseProject.value ? 'project.restored' : 'project.restoredMore', { path })
+        notice.value = t(allProjectsUsable.value ? 'project.restored' : 'project.restoredMore', { path })
       } else {
         actionError.value = t('project.notConfirmed', { path })
       }
@@ -699,7 +703,7 @@ onUnmounted(() => {
             <p v-else-if="status.native_web && status.workspace_available && canUseProject && status.service === 'stopped'" class="card-note">{{ t('overview.nativeStopped') }}</p>
             <p v-else-if="status.workspace_available && status.service === 'stopped' && canUseProject" class="card-note">{{ t('overview.startToEnter') }}</p>
             <p v-else-if="status.service === 'starting' || status.service === 'stopping'" class="card-note">{{ t('overview.switching') }}</p>
-            <p v-else-if="status.service === 'running' && canUseProject && status.workspace_available" class="card-note">{{ t('overview.running') }}</p>
+            <p v-else-if="status.service === 'running' && canUseProject && status.workspace_available" class="card-note">{{ t(!allProjectsUsable ? 'overview.partialRunning' : 'overview.running') }}</p>
             <div v-else-if="!status.workspace_available" class="notice notice-warn" role="status">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
               <span>{{ status.workspace_message }}</span>

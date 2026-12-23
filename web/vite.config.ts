@@ -10,6 +10,8 @@ declare const process: { env: Record<string, string | undefined> }
 const sharedEntries: Array<[RegExp, string]> = [
   [/^fnos-console-ui\/theme$/, 'src/theme.ts'],
   [/^fnos-console-ui\/i18n$/, 'src/i18n.ts'],
+  [/^fnos-console-ui\/navigation$/, 'src/navigation.ts'],
+  [/^fnos-console-ui\/clipboard$/, 'src/clipboard.ts'],
   [/^fnos-console-ui\/css\/(.+)$/, 'css/$1'],
   [/^fnos-console-ui$/, 'src/index.ts'],
 ]
