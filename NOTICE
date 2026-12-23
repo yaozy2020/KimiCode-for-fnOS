@@ -12,10 +12,6 @@ Copyright 2026 KimiCode-for-fnOS contributors
 以下文件派生自 QwenPaw-for-fnOS 的管理控制台，保留了其结构与样式规则，
 本地按 Kimi 品牌与布局做了调整：
 
-  * `web/src/qwenpaw.css` — 派生自 `QwenPaw-for-fnOS/web/src/style.css`，
-    本地移除了未使用的 `.toggle-row` 规则
-  * `web/src/miuix.css` — 派生自 `QwenPaw-for-fnOS/web/src/styles/miuix.css`，
-    本地调整了尺寸变量与窄屏安全区
   * `web/src/views/SectionNav.vue` — 改编自 QwenPaw-for-fnOS 提交 `0b2e865f`
 
 来源仓库：https://github.com/yaozy2020/QwenPaw-for-fnOS
