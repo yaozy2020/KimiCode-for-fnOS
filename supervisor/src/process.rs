@@ -209,6 +209,31 @@ fn executable_matches(expected: &Path, actual: &Path) -> bool {
     canonical_executable(expected) == canonical_executable(Path::new(actual))
 }
 
+fn is_exec_server(pid: i32) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|raw| {
+        let args = raw
+            .split(|byte| *byte == 0)
+            .filter(|arg| !arg.is_empty())
+            .collect::<Vec<_>>();
+        args.iter().any(|arg| *arg == b"exec-server")
+            && args
+                .windows(2)
+                .any(|pair| pair[0] == b"--listen" && pair[1] == b"stdio")
+    })
+}
+
+fn exec_server_matches(pid: i32, started: u64) -> bool {
+    stat(pid)
+        .is_some_and(|process| process.started == started && !matches!(process.state, 'Z' | 'X'))
+        && is_exec_server(pid)
+}
+
+fn exec_servers_gone(processes: &[(i32, u64)]) -> bool {
+    processes
+        .iter()
+        .all(|(pid, started)| !exec_server_matches(*pid, *started))
+}
+
 fn stat(pid: i32) -> Option<ProcessStat> {
     let file = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let fields = file.rsplit_once(") ")?.1.split_ascii_whitespace();
@@ -224,6 +249,12 @@ fn stat(pid: i32) -> Option<ProcessStat> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HealthCheckError {
+    Transient,
+    Identity,
+}
+
 #[derive(Clone)]
 pub struct Upstream {
     pub instance: String,
@@ -236,7 +267,7 @@ pub struct Upstream {
     executable: PathBuf,
     pub bearer: HeaderValue,
     pub closed: CancellationToken,
-    pub sessions: Arc<Mutex<HashSet<String>>>,
+    pub sessions: Arc<Mutex<HashMap<String, PathBuf>>>,
     pid: i32,
     started: u64,
 }
@@ -260,7 +291,7 @@ impl Upstream {
             executable,
             bearer,
             closed: CancellationToken::new(),
-            sessions: Arc::new(Mutex::new(HashSet::new())),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
             pid,
             started,
         }
@@ -329,7 +360,7 @@ impl Upstream {
             executable,
             bearer,
             closed: CancellationToken::new(),
-            sessions: Arc::new(Mutex::new(HashSet::new())),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
             pid: group.pid,
             started: group.started,
         })
@@ -426,7 +457,17 @@ impl Upstream {
         path: &str,
         value: serde_json::Value,
     ) -> Result<serde_json::Value, ()> {
-        timeout(Duration::from_secs(4), async {
+        self.post_json_with_timeout(path, value, Duration::from_secs(4))
+            .await
+    }
+
+    pub(crate) async fn post_json_with_timeout(
+        &self,
+        path: &str,
+        value: serde_json::Value,
+        duration: Duration,
+    ) -> Result<serde_json::Value, ()> {
+        timeout(duration, async {
             let stream = self.connect().await?;
             let (mut sender, connection) =
                 hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -452,6 +493,76 @@ impl Upstream {
         })
         .await
         .map_err(|_| ())?
+    }
+
+    pub(crate) fn exec_server_processes(&self) -> Vec<(i32, u64)> {
+        let mut rows = Vec::new();
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            if let Some(process) = stat(pid) {
+                rows.push((pid, process));
+            }
+        }
+        let mut frontier = vec![self.pid];
+        let mut seen = HashSet::from([self.pid]);
+        let mut result = Vec::new();
+        while let Some(parent) = frontier.pop() {
+            for (pid, process) in &rows {
+                if process.parent != parent || !seen.insert(*pid) {
+                    continue;
+                }
+                frontier.push(*pid);
+                if !matches!(process.state, 'Z' | 'X') && is_exec_server(*pid) {
+                    result.push((*pid, process.started));
+                }
+            }
+        }
+        result.sort_unstable();
+        result.dedup();
+        result
+    }
+
+    pub(crate) async fn retire_exec_servers(&self, processes: &[(i32, u64)]) -> bool {
+        if exec_servers_gone(processes) {
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if exec_servers_gone(processes) {
+                return true;
+            }
+        }
+        for (pid, started) in processes {
+            if exec_server_matches(*pid, *started) {
+                unsafe { libc::kill(*pid, libc::SIGKILL) };
+            }
+        }
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < kill_deadline {
+            if exec_servers_gone(processes) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        exec_servers_gone(processes)
+    }
+
+    pub(crate) async fn ensure_authorized_workspace(&self, project: &Path) -> Result<(), ()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        project.hash(&mut hasher);
+        let key = format!("fnos-{}-{:x}", self.instance, hasher.finish());
+        self.ensure_workspace(project, &key).await
     }
 
     async fn ensure_workspace(&self, project: &Path, idempotency_key: &str) -> Result<(), ()> {
@@ -486,16 +597,22 @@ impl Upstream {
     }
 
     pub async fn health(&self, version: Option<&str>) -> bool {
+        self.probe_health(version).await.is_ok()
+    }
+
+    pub(crate) async fn probe_health(&self, version: Option<&str>) -> Result<(), HealthCheckError> {
+        use HealthCheckError::Transient;
+
         async fn get(
             upstream: &Upstream,
             path: &str,
             authorized: bool,
-        ) -> Result<serde_json::Value, ()> {
-            let stream = upstream.connect().await?;
+        ) -> Result<serde_json::Value, HealthCheckError> {
+            let stream = upstream.connect().await.map_err(|_| Transient)?;
             let (mut sender, connection) =
                 hyper::client::conn::http1::handshake(TokioIo::new(stream))
                     .await
-                    .map_err(|_| ())?;
+                    .map_err(|_| Transient)?;
             let _connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
             let mut request = Request::get(path)
                 .header(header::HOST, &upstream.host)
@@ -504,42 +621,51 @@ impl Upstream {
                 request = request.header(header::AUTHORIZATION, upstream.bearer.clone());
             }
             let response = sender
-                .send_request(request.body(Body::empty()).map_err(|_| ())?)
+                .send_request(request.body(Body::empty()).map_err(|_| Transient)?)
                 .await
-                .map_err(|_| ())?;
+                .map_err(|_| Transient)?;
             if !response.status().is_success() {
-                return Err(());
+                return Err(Transient);
             }
             let body = to_bytes(Body::new(response.into_body()), 64 * 1024)
                 .await
-                .map_err(|_| ())?;
-            serde_json::from_slice(&body).map_err(|_| ())
+                .map_err(|_| Transient)?;
+            serde_json::from_slice(&body).map_err(|_| Transient)
         }
         timeout(Duration::from_secs(3), async {
             let health = get(self, "/api/v1/healthz", false).await?;
             if health["ok"] != true && health["data"]["ok"] != true {
-                return Err(());
+                return Err(Transient);
             }
             let meta = get(self, "/api/v1/meta", true).await?;
             let data = &meta["data"];
-            if meta["code"] != 0
-                || data["dangerous_bypass_auth"] != false
-                || !data["server_version"].as_str().is_some_and(|actual| {
-                    !actual.is_empty() && version.is_none_or(|expected| actual == expected)
-                })
-            {
-                return Err(());
+            if data["dangerous_bypass_auth"] == true {
+                return Err(HealthCheckError::Identity);
+            }
+            if meta["code"] != 0 || data["dangerous_bypass_auth"] != false {
+                return Err(Transient);
+            }
+            let Some(actual) = data["server_version"].as_str().filter(|v| !v.is_empty()) else {
+                return Err(Transient);
+            };
+            if version.is_some_and(|expected| actual != expected) {
+                return Err(HealthCheckError::Identity);
             }
             Ok(())
         })
         .await
-        .is_ok_and(|result| result.is_ok())
+        .map_err(|_| Transient)?
     }
 }
 
-fn configure_environment(config: &Config, projects: &[PathBuf]) -> io::Result<()> {
+pub(crate) type EnvironmentConfigUpdate = (serde_json::Value, String, String);
+
+pub(crate) fn configure_environment(
+    config: &Config,
+    projects: &[PathBuf],
+) -> io::Result<Option<EnvironmentConfigUpdate>> {
     let (Some(sandbox), Some(executor)) = (&config.sandbox, &config.executor) else {
-        return Ok(());
+        return Ok(None);
     };
     let sandbox = fs::canonicalize(sandbox)?;
     let executor = fs::canonicalize(executor)?;
@@ -567,7 +693,6 @@ fn configure_environment(config: &Config, projects: &[PathBuf]) -> io::Result<()
     let mut document = existing
         .parse::<toml_edit::DocumentMut>()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Kimi config"))?;
-    let mut args = toml_edit::Array::new();
     let cache = std::env::var_os("KIMI_CODE_CACHE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| config.data.join("cache"));
@@ -576,27 +701,41 @@ fn configure_environment(config: &Config, projects: &[PathBuf]) -> io::Result<()
     let shared_tmp = shared_tmp.to_str().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "shared tmp path is not UTF-8")
     })?;
-    args.push("--shared-tmp");
-    args.push(shared_tmp);
-    for project in &projects {
-        args.push("--project");
-        args.push(*project);
-    }
     let worktrees = crate::storage::private_dir(&config.kimi_home.join("worktrees"))?;
     let worktrees = worktrees
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "worktree path is not UTF-8"))?;
-    args.push("--project");
-    args.push(worktrees);
+    let mut plain_args = vec!["--shared-tmp".to_owned(), shared_tmp.to_owned()];
+    for project in &projects {
+        plain_args.push("--project".to_owned());
+        plain_args.push((*project).to_owned());
+    }
+    plain_args.push("--project".to_owned());
+    plain_args.push(worktrees.to_owned());
     for argument in ["--", executor, "exec-server", "--listen", "stdio"] {
-        args.push(argument);
+        plain_args.push(argument.to_owned());
+    }
+    let mut args = toml_edit::Array::new();
+    for argument in &plain_args {
+        args.push(argument.as_str());
     }
     let default_cwd = projects
         .first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no authorized projects"))?;
+    let marker = format!(
+        "{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default(),
+        ENV_CONFIG_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     document["environments"]["fnos"]["command"] = toml_edit::value(sandbox);
     document["environments"]["fnos"]["args"] = toml_edit::value(args);
     document["environments"]["fnos"]["defaultCwd"] = toml_edit::value(*default_cwd);
+    document["environments"]["fnos"]["env"]["KIMICODE_MOUNT_GENERATION"] =
+        toml_edit::value(marker.as_str());
     let directory = fs::File::open(&config.kimi_home)?;
     let mut temp = tempfile::NamedTempFile::new_in(&config.kimi_home)?;
     temp.as_file()
@@ -604,8 +743,15 @@ fn configure_environment(config: &Config, projects: &[PathBuf]) -> io::Result<()
     temp.write_all(document.to_string().as_bytes())?;
     temp.as_file().sync_all()?;
     temp.persist(path)?;
-    directory.sync_all()
+    directory.sync_all()?;
+    Ok(Some((
+        serde_json::json!(plain_args),
+        (*default_cwd).to_owned(),
+        marker,
+    )))
 }
+
+static ENV_CONFIG_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn configure_search(command: &mut Command, version: &str) {
     if matches!(version.rsplit_once('.'), Some(("2.7" | "2.8" | "2.9", _))) {
@@ -619,7 +765,7 @@ pub async fn spawn_web(
     projects: &[PathBuf],
     release: &crate::engines::Release,
 ) -> Result<(Group, Upstream), (&'static str, Option<Box<Group>>)> {
-    configure_environment(config, projects).map_err(|_| ("无法配置项目隔离环境", None))?;
+    let _ = configure_environment(config, projects).map_err(|_| ("无法配置项目隔离环境", None))?;
     let mut command = config.command().map_err(|_| ("尚未启用 Kimi Code", None))?;
     let version = release.version.as_str();
     configure_search(&mut command, version);
@@ -651,13 +797,8 @@ pub async fn spawn_web(
     if !upstream.health(Some(version)).await {
         return Err(("Kimi 实例身份、版本或健康检查失败", Some(Box::new(group))));
     }
-    for (index, project) in projects.iter().enumerate() {
-        let idempotency_key = format!("fnos-{}-{index}", upstream.instance);
-        if upstream
-            .ensure_workspace(project, &idempotency_key)
-            .await
-            .is_err()
-        {
+    for project in projects {
+        if upstream.ensure_authorized_workspace(project).await.is_err() {
             return Err(("无法登记已授权的 Kimi 工作区", Some(Box::new(group))));
         }
     }

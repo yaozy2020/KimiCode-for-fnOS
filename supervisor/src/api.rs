@@ -34,6 +34,10 @@ const WORKSPACE: &str = "/app/kimicode/web/";
 const WORKSPACE_UNAVAILABLE: &str =
     "项目工具系统隔离与 Kimi Web 子路径适配尚未通过 fnOS 真机验收，生产工作台暂未开放";
 const ENGINE_UNAVAILABLE: &str = "尚未启用 Kimi Code，请在服务版本页下载并启用可用版本";
+const WORKSPACE_INVALID_REASON: &str = "工作区授权或访问权限失效，Kimi 已停止接受连接";
+const GRANTS_UNAVAILABLE_REASON: &str = "无法核对工作区飞牛授权，Kimi 已停止";
+const HEALTH_FAILED_REASON: &str = "Kimi 实例身份或健康检查失败";
+const WORKSPACE_RELOAD_FAILED_REASON: &str = "工作区变更后未能恢复 Kimi 服务";
 const CSRF_TTL_SECS: u64 = 1800;
 const CSRF_MAX_TOKENS: usize = 256;
 const CSRF_HEADER: &str = "x-kimicode-csrf";
@@ -90,6 +94,7 @@ pub struct Shared {
     bundled: Option<Release>,
     install: Arc<Mutex<()>>,
     operation: Arc<Mutex<()>>,
+    project_transition: tokio::sync::RwLock<()>,
     state: Mutex<Runtime>,
     csrf: std::sync::Mutex<CsrfStore>,
 }
@@ -107,6 +112,7 @@ struct Runtime {
     service: Service,
     group: Option<Group>,
     upstream: Option<Upstream>,
+    active_projects: Vec<Project>,
     login: Option<device::Login>,
     download: Option<(String, tokio_util::sync::CancellationToken)>,
     logs: VecDeque<(u64, String)>,
@@ -237,23 +243,30 @@ impl App {
             runtime: None,
             adaptation: None,
             download_source: None,
+            binary_sha256: None,
         });
         let selected = saved
             .engine
             .clone()
             .or_else(|| bundled.as_ref().map(|release| release.id.clone()));
-        let engine = selected
+        let mut engine = selected
             .as_deref()
             .and_then(|id| engines::resolve(&config, bundled.as_ref(), id).ok());
+        if let (Some(saved_digest), Some(resolved)) = (&saved.engine_sha256, &mut engine)
+            && resolved.release.binary_sha256.as_ref() != Some(saved_digest)
+        {
+            engine = None;
+        }
         let service = if selected.is_some() && engine.is_none() {
             Service::Error("上次使用的版本不可用，请重新选择")
         } else {
             Service::Stopped
         };
         if let Some(engine) = &engine
-            && saved.engine.is_none()
+            && (saved.engine.is_none() || saved.engine_sha256 != engine.release.binary_sha256)
         {
             saved.engine = Some(engine.release.id.clone());
+            saved.engine_sha256 = engine.release.binary_sha256.clone();
             store.write(&saved)?;
         }
         let web_access = web_access::Access::new(saved.web_access.clone());
@@ -263,6 +276,7 @@ impl App {
             service,
             group: None,
             upstream: None,
+            active_projects: Vec::new(),
             login: None,
             download: None,
             logs: VecDeque::new(),
@@ -286,6 +300,7 @@ impl App {
             bundled,
             install: Arc::new(Mutex::new(())),
             operation: Arc::new(Mutex::new(())),
+            project_transition: tokio::sync::RwLock::new(()),
             state: Mutex::new(runtime),
             csrf: std::sync::Mutex::new(CsrfStore::default()),
         })))
@@ -316,6 +331,7 @@ impl App {
             if let Some(upstream) = state.upstream.take() {
                 upstream.closed.cancel();
             }
+            state.active_projects.clear();
             let group = state.group.take();
             state.service = if group.is_some() {
                 Service::Stopping
@@ -368,38 +384,85 @@ impl App {
     pub async fn monitor(self) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut health_failures = 0u8;
         loop {
             interval.tick().await;
-            let Ok(_operation) = self.operation.try_lock() else {
-                continue;
-            };
-            let (projects, upstream, version) = {
-                let state = self.state.lock().await;
-                if state.shutdown {
-                    return;
-                }
-                (
-                    state.saved.projects.clone(),
-                    state.upstream.clone(),
-                    state
-                        .engine
-                        .as_ref()
-                        .map(|engine| engine.release.version.clone()),
-                )
-            };
-            let Some(upstream) = upstream else {
-                continue;
-            };
-            let reason = if !projects.is_empty() && self.valid_projects(&projects).await {
-                if upstream.health(version.as_deref()).await {
-                    continue;
-                }
-                "Kimi 实例身份或健康检查失败"
-            } else {
-                "工作区授权或访问权限失效，Kimi 已停止接受连接"
-            };
-            let _ = self.stop(Some(reason)).await;
+            if self.monitor_tick(&mut health_failures).await {
+                return;
+            }
         }
+    }
+
+    async fn monitor_tick(&self, health_failures: &mut u8) -> bool {
+        let Ok(_operation) = self.operation.try_lock() else {
+            return false;
+        };
+        let (saved_projects, active_projects, upstream, version) = {
+            let state = self.state.lock().await;
+            if state.shutdown {
+                return true;
+            }
+            (
+                state.saved.projects.clone(),
+                state.active_projects.clone(),
+                state.upstream.clone(),
+                state
+                    .engine
+                    .as_ref()
+                    .map(|engine| engine.release.version.clone()),
+            )
+        };
+        let Some(upstream) = upstream else {
+            *health_failures = 0;
+            return false;
+        };
+        let valid = match self.valid_project_subset(&saved_projects).await {
+            Ok(valid) => valid,
+            Err(()) => {
+                *health_failures = 0;
+                let _ = self.stop(Some(GRANTS_UNAVAILABLE_REASON)).await;
+                return false;
+            }
+        };
+        if valid.is_empty() {
+            *health_failures = 0;
+            let _ = self.stop(Some(WORKSPACE_INVALID_REASON)).await;
+            return false;
+        }
+        if !same_project_set(&active_projects, &valid) {
+            *health_failures = 0;
+            self.state
+                .lock()
+                .await
+                .log("检测到工作区授权或目录状态变化，正在热更新执行环境");
+            if let Err(error) = apply_running_projects(self, valid).await {
+                self.state
+                    .lock()
+                    .await
+                    .log(format!("工作区授权重载失败：{}", error.message));
+            }
+            return false;
+        }
+        match upstream.probe_health(version.as_deref()).await {
+            Ok(()) => *health_failures = 0,
+            Err(process::HealthCheckError::Identity) => {
+                *health_failures = 0;
+                let _ = self.stop(Some(HEALTH_FAILED_REASON)).await;
+            }
+            Err(process::HealthCheckError::Transient) => {
+                *health_failures = health_failures.saturating_add(1);
+                if *health_failures >= 3 {
+                    *health_failures = 0;
+                    let _ = self.stop(Some(HEALTH_FAILED_REASON)).await;
+                } else {
+                    let count = *health_failures;
+                    self.state.lock().await.log(format!(
+                        "Kimi 健康检查暂时未通过（连续 {count} 次），继续观察"
+                    ));
+                }
+            }
+        }
+        false
     }
 
     async fn authorized(&self, project: &Project) -> bool {
@@ -409,24 +472,36 @@ impl App {
                 .unwrap_or(false)
     }
 
-    async fn valid_projects(&self, projects: &[Project]) -> bool {
+    async fn valid_project_subset(&self, projects: &[Project]) -> Result<Vec<Project>, ()> {
         if projects.is_empty() {
-            return true;
+            return Ok(Vec::new());
         }
-        let Ok(grants) = storage::folder_grants(&self.config).await else {
-            return false;
-        };
-        projects
+        let grants = storage::folder_grants(&self.config).await?;
+        Ok(projects
             .iter()
-            .all(|project| project.authorized && grants.covers(&project.path) && project.writable())
+            .filter(|project| {
+                project.authorized && grants.covers(&project.path) && project.writable()
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn valid_projects(&self, projects: &[Project]) -> bool {
+        self.valid_project_subset(projects)
+            .await
+            .is_ok_and(|valid| valid.len() == projects.len())
     }
 
     pub async fn projects(&self) -> Result<Vec<Project>, ApiError> {
-        let projects = self.state.lock().await.saved.projects.clone();
-        if projects.is_empty() {
+        let candidates = policy_candidates(&*self.state.lock().await);
+        if candidates.is_empty() {
             return Err(ApiError::new(StatusCode::CONFLICT, "请先授权工作区目录"));
         }
-        if !self.valid_projects(&projects).await {
+        let projects = self
+            .valid_project_subset(&candidates)
+            .await
+            .map_err(|_| unavailable("无法向飞牛核对目录授权"))?;
+        if projects.is_empty() {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "工作区未获授权或目录不可写",
@@ -446,14 +521,21 @@ impl App {
         if !self.config.workspace_available() {
             return Err(unavailable(WORKSPACE_UNAVAILABLE));
         }
-        let projects_valid = !state.saved.projects.is_empty()
+        let projects_valid = !state.active_projects.is_empty()
             && state
-                .saved
-                .projects
+                .active_projects
                 .iter()
-                .all(|project| project.writable() && project.authorized);
+                .any(|project| project.writable() && project.authorized);
         let upstream = state.upstream.clone().filter(|_| projects_valid);
         upstream.ok_or_else(|| unavailable("Kimi 服务未运行或项目授权已失效"))
+    }
+
+    pub(crate) async fn project_transition_guard(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.project_transition.read().await
+    }
+
+    async fn lock_project_transition(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.project_transition.write().await
     }
 
     pub(crate) async fn ensure_active(&self) -> Result<(), ApiError> {
@@ -505,6 +587,7 @@ impl App {
             device: metadata.dev(),
             inode: metadata.ino(),
         }];
+        state.active_projects = state.saved.projects.clone();
     }
 
     #[cfg(test)]
@@ -984,7 +1067,7 @@ async fn status(
         && !saved.projects.is_empty()
         && projects
             .iter()
-            .all(|project| project["authorized"] == true && project["writable"] == true);
+            .any(|project| project["authorized"] == true && project["writable"] == true);
     if setup_ready && !saved.setup_completed {
         let mut state = app.state.lock().await;
         let mut updated = state.saved.clone();
@@ -1035,11 +1118,15 @@ async fn plugin_state(State(app): State<App>) -> Result<Json<serde_json::Value>,
     let (projects, instance) = {
         let state = app.state.lock().await;
         let instance = state.upstream.as_ref().map(|u| u.instance.clone());
-        (state.saved.projects.clone(), instance)
+        (policy_candidates(&state), instance)
     };
-    let authorized = !projects.is_empty() && app.valid_projects(&projects).await;
+    let active = app
+        .valid_project_subset(&projects)
+        .await
+        .unwrap_or_default();
+    let authorized = !active.is_empty();
     Ok(Json(json!({
-        "paths": projects.iter().map(|project| project.path.as_path()).collect::<Vec<_>>(),
+        "paths": active.iter().map(|project| project.path.as_path()).collect::<Vec<_>>(),
         "authorized": authorized,
         "instance": instance.filter(|_| authorized),
     })))
@@ -1290,7 +1377,7 @@ async fn select_engine(
     tokio::spawn(async move {
         let _operation = app.operation.lock().await;
         let restart = choice.restart_from.is_some();
-        let project = {
+        let candidates = {
             let state = app.state.lock().await;
             require_active(&state, &caller)?;
             let current = state
@@ -1326,6 +1413,10 @@ async fn select_engine(
             }
             state.saved.projects.clone()
         };
+        let project = app
+            .valid_project_subset(&candidates)
+            .await
+            .map_err(|_| unavailable("无法向飞牛核对目录授权"))?;
         let next = engines::resolve(&app.config, app.bundled.as_ref(), &choice.id)
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "所选版本尚未下载"))?;
         if restart && next.release.native_web() && !app.web_access.listening().await {
@@ -1449,6 +1540,7 @@ async fn select_stopped(
     let mut state = app.state.lock().await;
     let mut saved = state.saved.clone();
     saved.engine = Some(choice.id);
+    saved.engine_sha256 = next.release.binary_sha256.clone();
     save(app, &mut state, saved)?;
     state.engine = Some(next);
     state.login = None;
@@ -1471,6 +1563,301 @@ struct SaveProject {
     renew_only: bool,
 }
 
+fn same_project_set(left: &[Project], right: &[Project]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.path == right.path
+                && left.device == right.device
+                && left.inode == right.inode
+                && left.authorized == right.authorized
+        })
+}
+
+fn should_restore_service(state: &Runtime) -> bool {
+    state.engine.is_some()
+        && (state.group.is_some()
+            || matches!(state.service, Service::Running | Service::Starting)
+            || match state.service {
+                Service::Error(reason) => {
+                    reason == WORKSPACE_INVALID_REASON
+                        || reason == GRANTS_UNAVAILABLE_REASON
+                        || reason == HEALTH_FAILED_REASON
+                        || reason == "启动自检期间工作区授权或访问权限失效"
+                        || reason == "Kimi 启动期间项目授权或访问权限失效"
+                }
+                _ => false,
+            })
+}
+
+fn policy_candidates(state: &Runtime) -> Vec<Project> {
+    if state.upstream.is_some() {
+        state
+            .saved
+            .projects
+            .iter()
+            .filter(|project| {
+                state.active_projects.iter().any(|active| {
+                    same_project_set(std::slice::from_ref(project), std::slice::from_ref(active))
+                })
+            })
+            .cloned()
+            .collect()
+    } else {
+        state.saved.projects.clone()
+    }
+}
+
+enum ProjectReload {
+    Hot,
+    Restarted,
+}
+
+fn environment_config_matches(
+    value: &serde_json::Value,
+    expected_args: &serde_json::Value,
+    default_cwd: &str,
+    marker: &str,
+) -> bool {
+    let fnos = &value["data"]["environments"]["fnos"];
+    fnos["args"] == *expected_args
+        && fnos["defaultCwd"] == serde_json::json!(default_cwd)
+        && fnos["env"]["KIMICODE_MOUNT_GENERATION"] == serde_json::json!(marker)
+}
+
+async fn hot_environment_update(
+    app: &App,
+    config: &Config,
+    upstream: &Upstream,
+    version: Option<&str>,
+    active: &[Project],
+) -> Result<(), &'static str> {
+    let paths = active
+        .iter()
+        .map(|project| project.path.clone())
+        .collect::<Vec<_>>();
+    let mut old_exec = upstream.exec_server_processes();
+    let permission_mode = upstream
+        .get_json("/api/v1/config")
+        .await
+        .ok()
+        .and_then(|value| {
+            value["data"]["default_permission_mode"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .filter(|mode| matches!(mode.as_str(), "manual" | "auto" | "yolo"))
+        .unwrap_or_else(|| "manual".to_owned());
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let mut applied = false;
+        let mut last_expected = None;
+        for attempt in 0..2 {
+            let (expected_args, default_cwd, marker) =
+                match process::configure_environment(config, &paths) {
+                    Ok(Some(update)) => update,
+                    Ok(None) => return Err("隔离环境参数未配置"),
+                    Err(_) => return Err("环境配置写入失败"),
+                };
+            for item in upstream.exec_server_processes() {
+                if !old_exec.contains(&item) {
+                    old_exec.push(item);
+                }
+            }
+            // Upstream's single-file watcher silently stops after rapid atomic renames.
+            // An idempotent config.set reads disk inside stateChain and emits section changes.
+            let nudge = upstream
+                .post_json(
+                    "/api/v1/config",
+                    serde_json::json!({"default_permission_mode": permission_mode}),
+                )
+                .await;
+            if let Ok(value) = &nudge
+                && environment_config_matches(value, &expected_args, &default_cwd, &marker)
+            {
+                applied = true;
+                break;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            let mut errors = 0;
+            loop {
+                if let Ok(value) = upstream.get_json("/api/v1/config").await {
+                    errors = 0;
+                    if environment_config_matches(&value, &expected_args, &default_cwd, &marker) {
+                        applied = true;
+                        break;
+                    }
+                } else {
+                    errors += 1;
+                    if errors >= 10 {
+                        return Err("上游配置接口连续读取失败");
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    last_expected = Some((expected_args, default_cwd, marker));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            if applied {
+                break;
+            }
+            if attempt == 0 {
+                app.state
+                    .lock()
+                    .await
+                    .log("首次环境配置读回未确认，重写并触发重载重试一次");
+            }
+        }
+        if !applied {
+            let (expected_args, default_cwd, marker) = last_expected.unwrap();
+            let file_has_marker = std::fs::read_to_string(config.kimi_home.join("config.toml"))
+                .map(|text| text.contains(&marker))
+                .unwrap_or(false);
+            let last = upstream.get_json("/api/v1/config").await.ok();
+            let fnos = last.as_ref().map(|value| &value["data"]["environments"]["fnos"]);
+            let section = fnos.is_some_and(|item| item.is_object());
+            let args_eq = fnos.is_some_and(|item| item["args"] == expected_args);
+            let cwd_eq = fnos.is_some_and(|item| item["defaultCwd"] == serde_json::json!(default_cwd));
+            let marker_eq = fnos.is_some_and(|item| {
+                item["env"]["KIMICODE_MOUNT_GENERATION"] == serde_json::json!(marker)
+            });
+            let warnings = last
+                .as_ref()
+                .and_then(|value| value["data"]["warnings"].as_array());
+            let env_warn = warnings
+                .is_some_and(|items| items.iter().any(|item| item["domain"] == "environments"));
+            app.state.lock().await.log(format!(
+                "热更新读回诊断：file_marker={file_has_marker}, api_ok={}, section={section}, args_eq={args_eq}, cwd_eq={cwd_eq}, marker_eq={marker_eq}, env_warn={env_warn}, warn_count={}",
+                last.is_some(),
+                warnings.map_or(0, |items| items.len()),
+            ));
+            return Err("上游环境配置读回超时");
+        }
+        if !upstream.retire_exec_servers(&old_exec).await {
+            return Err("旧执行环境退出未确认");
+        }
+        if !app.valid_projects(active).await {
+            return Err("热更新后工作区授权复核失败");
+        }
+        if !upstream.health(version).await {
+            return Err("热更新后实例健康复核失败");
+        }
+        if upstream.get_json("/api/v1/workspaces").await.is_err() {
+            return Err("热更新后工作区接口复核失败");
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or(Err("热更新总超时"))
+}
+
+async fn apply_running_projects(
+    app: &App,
+    active: Vec<Project>,
+) -> Result<ProjectReload, ApiError> {
+    if active.is_empty() {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "没有可用的工作区授权"));
+    }
+    let _transition = app.lock_project_transition().await;
+    let (upstream, version, engine_config, running) = {
+        let mut state = app.state.lock().await;
+        state.active_projects = active.clone();
+        (
+            state.upstream.clone(),
+            state
+                .engine
+                .as_ref()
+                .map(|engine| engine.release.version.clone()),
+            state.engine.as_ref().map(|engine| engine.config.clone()),
+            matches!(state.service, Service::Running),
+        )
+    };
+    if let Some(upstream) = &upstream {
+        upstream.sessions.lock().await.clear();
+    }
+    let hot_result = if running {
+        match (&upstream, &engine_config) {
+            (Some(upstream), Some(engine_config)) => {
+                hot_environment_update(app, engine_config, upstream, version.as_deref(), &active)
+                    .await
+            }
+            _ => Err("环境或实例不可用"),
+        }
+    } else {
+        Err("服务未处于运行态")
+    };
+    if hot_result.is_ok() {
+        app.state
+            .lock()
+            .await
+            .log("工作区授权已热更新，Kimi 服务保持运行");
+        return Ok(ProjectReload::Hot);
+    }
+    let reason = hot_result.unwrap_err();
+
+    app.state.lock().await.log(format!(
+        "执行环境热更新未完成（{reason}），回退为完整停启恢复"
+    ));
+    app.stop(None).await?;
+    let prepared = match prepare_projects(app, active).await {
+        Ok(Some(prepared)) => prepared,
+        Ok(None) => {
+            let _ = app.stop(Some(WORKSPACE_RELOAD_FAILED_REASON)).await;
+            return Err(unavailable(WORKSPACE_RELOAD_FAILED_REASON));
+        }
+        Err(error) => {
+            let message = error.message.to_string();
+            let _ = app.stop(Some(WORKSPACE_RELOAD_FAILED_REASON)).await;
+            app.state
+                .lock()
+                .await
+                .log(format!("工作区重启准备失败：{message}"));
+            return Err(unavailable(WORKSPACE_RELOAD_FAILED_REASON));
+        }
+    };
+    launch_checked(app, prepared).await;
+    match app.state.lock().await.service {
+        Service::Running => Ok(ProjectReload::Restarted),
+        Service::Error(reason) => Err(unavailable(reason)),
+        _ => Err(unavailable("未通过服务健康检查")),
+    }
+}
+
+async fn finish_project_change(
+    app: &App,
+    saved: Saved,
+    restore: bool,
+    log: String,
+) -> Result<StatusCode, ApiError> {
+    let active = app
+        .valid_project_subset(&saved.projects)
+        .await
+        .map_err(|_| unavailable("无法向飞牛核对目录授权"))?;
+    let changed = {
+        let mut state = app.state.lock().await;
+        let changed =
+            state.upstream.is_none() || !same_project_set(&state.active_projects, &active);
+        save(app, &mut state, saved)?;
+        state.active_projects = active.clone();
+        state.log(log);
+        changed
+    };
+    if !restore {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if active.is_empty() {
+        app.stop(None).await?;
+        app.state
+            .lock()
+            .await
+            .log("没有有效工作区授权，Kimi 保持停止");
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if changed {
+        apply_running_projects(app, active).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn project(
     State(app): State<App>,
     Extension(caller): Extension<Account>,
@@ -1478,7 +1865,7 @@ async fn project(
 ) -> Result<StatusCode, ApiError> {
     // Once accepted, finish the operation even if a browser tab is closed.
     tokio::spawn(async move {
-        let _operation = app.operation.lock().await;
+        let operation = app.operation.clone().lock_owned().await;
         require_active(&*app.state.lock().await, &caller)?;
         let selected = Project::select(&pick.path, &app.config)
             .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error))?;
@@ -1515,7 +1902,7 @@ async fn project(
                 "项目目录不可写或已发生变化",
             ));
         }
-        {
+        let (mut saved, restore) = {
             let state = app.state.lock().await;
             if let Some(index) = existing {
                 let current = &state.saved.projects[index];
@@ -1528,22 +1915,26 @@ async fn project(
             } else if state.saved.projects.len() >= 16 {
                 return Err(ApiError::new(StatusCode::CONFLICT, "最多授权 16 个工作区"));
             }
-        }
-        app.stop(None).await?;
+            (state.saved.clone(), should_restore_service(&state))
+        };
         if !selected.writable() {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "工作区目录已发生变化"));
         }
         let selected_path = selected.path.clone();
-        let mut state = app.state.lock().await;
-        let mut saved = state.saved.clone();
         if let Some(index) = existing {
             saved.projects[index] = selected;
         } else {
             saved.projects.push(selected);
         }
-        save(&app, &mut state, saved)?;
-        state.log(format!("工作区授权已保存：{}", selected_path.display()));
-        Ok(StatusCode::NO_CONTENT)
+        let result = finish_project_change(
+            &app,
+            saved,
+            restore,
+            format!("工作区授权已保存：{}", selected_path.display()),
+        )
+        .await?;
+        drop(operation);
+        Ok(result)
     })
     .await
     .map_err(|_| unavailable("项目设置未完成"))?
@@ -1555,10 +1946,10 @@ async fn remove_project(
     Json(pick): Json<Pick>,
 ) -> Result<StatusCode, ApiError> {
     tokio::spawn(async move {
-        let _operation = app.operation.lock().await;
-        require_active(&*app.state.lock().await, &caller)?;
-        {
+        let operation = app.operation.clone().lock_owned().await;
+        let (mut saved, restore) = {
             let state = app.state.lock().await;
+            require_active(&state, &caller)?;
             if !state
                 .saved
                 .projects
@@ -1567,16 +1958,20 @@ async fn remove_project(
             {
                 return Err(ApiError::new(StatusCode::NOT_FOUND, "工作区不在授权列表中"));
             }
-        }
-        app.stop(None).await?;
-        let mut state = app.state.lock().await;
-        let mut saved = state.saved.clone();
+            (state.saved.clone(), should_restore_service(&state))
+        };
         saved
             .projects
             .retain(|current| current.path.to_str() != Some(pick.path.as_str()));
-        save(&app, &mut state, saved)?;
-        state.log(format!("工作区授权已移除，项目文件未改动：{}", pick.path));
-        Ok(StatusCode::NO_CONTENT)
+        let result = finish_project_change(
+            &app,
+            saved,
+            restore,
+            format!("工作区授权已移除，项目文件未改动：{}", pick.path),
+        )
+        .await?;
+        drop(operation);
+        Ok(result)
     })
     .await
     .map_err(|_| unavailable("工作区移除未完成"))?
@@ -1639,7 +2034,7 @@ async fn add_plugin_projects(
     Extension(caller): Extension<Account>,
     Json(input): Json<PluginProjects>,
 ) -> Result<StatusCode, ApiError> {
-    // Keep the stop, save and restart together even if the workbench disconnects.
+    // Keep the save and environment reload together even if the workbench disconnects.
     tokio::spawn(async move {
         let operation = app.operation.clone().lock_owned().await;
         let mut saved = {
@@ -1665,6 +2060,7 @@ async fn add_plugin_projects(
         }
         let previous = saved.projects.len();
         let mut replaced = false;
+        let mut accepted = Vec::new();
         for raw in input.renew.iter().chain(&input.paths) {
             let project = Project::select(raw, &app.config)
                 .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error))?;
@@ -1686,6 +2082,7 @@ async fn add_plugin_projects(
                     "请检查飞牛目录授权和读写权限",
                 ));
             }
+            accepted.push(project.clone());
             if renewal {
                 let current = saved
                     .projects
@@ -1703,28 +2100,39 @@ async fn add_plugin_projects(
         if saved.projects.len() > 16 {
             return Err(ApiError::new(StatusCode::CONFLICT, "最多授权 16 个工作区"));
         }
-        if !app.valid_projects(&saved.projects).await {
+        let active = app
+            .valid_project_subset(&saved.projects)
+            .await
+            .map_err(|_| unavailable("无法向飞牛核对目录授权"))?;
+        if active.is_empty() {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
-                "请在控制面板重新授权失效目录",
+                "没有可用的工作区授权，请先在控制面板检查",
             ));
         }
         if !replaced && saved.projects.len() == previous {
             return Ok(StatusCode::NO_CONTENT);
         }
-        app.stop(None).await?;
-        if !app.valid_projects(&saved.projects).await {
-            return Err(unavailable(
-                "目录已发生变化，未新增授权，请在控制面板检查并启动服务",
-            ));
+        if !app.valid_projects(&accepted).await {
+            return Err(unavailable("目录已发生变化，未保存授权变更"));
         }
         {
             let mut state = app.state.lock().await;
             saved.setup_completed = state.saved.setup_completed;
             save(&app, &mut state, saved)?;
-            state.log("已从工作台新增目录授权，正在重启服务");
+            state.active_projects = active.clone();
+            state.log("已从工作台更新目录授权，正在热更新执行环境");
         }
-        start_locked(app, operation).await
+        match apply_running_projects(&app, active).await? {
+            ProjectReload::Hot => {
+                drop(operation);
+                Ok(StatusCode::NO_CONTENT)
+            }
+            ProjectReload::Restarted => {
+                drop(operation);
+                Ok(StatusCode::ACCEPTED)
+            }
+        }
     })
     .await
     .map_err(|_| unavailable("工作区授权中断"))?
@@ -1819,8 +2227,23 @@ struct PreparedStart {
 }
 
 async fn prepare_start(app: &App) -> Result<Option<PreparedStart>, ApiError> {
+    prepare_projects_inner(app, None).await
+}
+
+async fn prepare_projects(
+    app: &App,
+    projects: Vec<Project>,
+) -> Result<Option<PreparedStart>, ApiError> {
+    prepare_projects_inner(app, Some(projects)).await
+}
+
+async fn prepare_projects_inner(
+    app: &App,
+    requested: Option<Vec<Project>>,
+) -> Result<Option<PreparedStart>, ApiError> {
     let proxy_ready = app.web_access.listening().await;
-    let projects = {
+    let filter_saved = requested.is_none();
+    let candidates = {
         let state = app.state.lock().await;
         if state.shutdown {
             return Err(unavailable("管理服务正在关闭"));
@@ -1852,14 +2275,27 @@ async fn prepare_start(app: &App) -> Result<Option<PreparedStart>, ApiError> {
         {
             return Err(unavailable("无法读取 Kimi 二进制版本"));
         }
-        let projects = state.saved.projects.clone();
+        let projects = requested.unwrap_or_else(|| state.saved.projects.clone());
         if projects.is_empty() {
-            return Err(ApiError::new(StatusCode::CONFLICT, "请先授权工作区目录"));
+            return Err(if filter_saved {
+                ApiError::new(StatusCode::CONFLICT, "请先授权工作区目录")
+            } else {
+                ApiError::new(StatusCode::FORBIDDEN, "工作区未获授权或目录不可写")
+            });
         }
         projects
     };
     let no_project = ApiError::new(StatusCode::FORBIDDEN, "工作区未获授权或目录不可写");
-    if !app.valid_projects(&projects).await {
+    let projects = if filter_saved {
+        app.valid_project_subset(&candidates)
+            .await
+            .map_err(|_| unavailable("无法向飞牛核对目录授权"))?
+    } else if app.valid_projects(&candidates).await {
+        candidates
+    } else {
+        return Err(no_project);
+    };
+    if projects.is_empty() {
         return Err(no_project);
     }
     let directories = projects
@@ -1868,6 +2304,9 @@ async fn prepare_start(app: &App) -> Result<Option<PreparedStart>, ApiError> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| no_project)?;
     let mut state = app.state.lock().await;
+    if state.group.is_some() || matches!(state.service, Service::Running) {
+        return Err(unavailable("服务状态已变化，请重试"));
+    }
     if state.login.as_ref().is_some_and(|login| !login.finished()) {
         return Err(ApiError::new(StatusCode::CONFLICT, "请先完成设备登录"));
     }
@@ -1908,6 +2347,7 @@ async fn launch_checked(app: &App, prepared: PreparedStart) {
             let mut state = app.state.lock().await;
             state.group = Some(group);
             state.upstream = Some(upstream);
+            state.active_projects = projects;
             state.service = Service::Running;
             state.log("Kimi 实例已通过健康检查");
         }
@@ -2732,6 +3172,7 @@ mod tests {
             data: PathBuf::new(),
             kimi_home: PathBuf::new(),
             binary: None,
+            binary_sha256: None,
             static_root: None,
             workspace_root: None,
             sandbox: None,
@@ -2987,6 +3428,739 @@ mod tests {
         app.shutdown().await;
     }
 
+    struct EngineEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    static ENGINE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    impl EngineEnv {
+        fn set(helper: &Path) -> Self {
+            let lock = ENGINE_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = std::env::var_os("KIMICODE_ENGINE_HELPER");
+            unsafe { std::env::set_var("KIMICODE_ENGINE_HELPER", helper) };
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for EngineEnv {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("KIMICODE_ENGINE_HELPER", value),
+                    None => std::env::remove_var("KIMICODE_ENGINE_HELPER"),
+                }
+            }
+        }
+    }
+
+    struct FakeEngineFixture {
+        app: App,
+        _env: EngineEnv,
+        root: tempfile::TempDir,
+    }
+
+    async fn fake_engine_fixture(names: &[&str]) -> FakeEngineFixture {
+        let root = tempfile::TempDir::new().unwrap();
+        let binary = root.path().join("fake-kimi");
+        fs::write(
+            &binary,
+            r#"#!/usr/bin/python3
+import http.server, json, os, pathlib, sys, tomllib
+if sys.argv[1:2] == ['--version']:
+    print('9.9.9')
+    raise SystemExit(0)
+roots = []
+initial_home = pathlib.Path(os.environ['KIMI_CODE_HOME'])
+memory_config = tomllib.loads((initial_home / 'config.toml').read_text()) if (initial_home / 'config.toml').exists() else {}
+class Handler(http.server.BaseHTTPRequestHandler):
+    def reply(self, value, status=200):
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path == '/api/v1/healthz':
+            home = pathlib.Path(os.environ['KIMI_CODE_HOME'])
+            counter_file = home / 'healthz-fail-remaining'
+            remaining = int(counter_file.read_text()) if counter_file.exists() else 0
+            if remaining > 0:
+                counter_file.write_text(str(remaining - 1))
+                self.reply({'error': 'injected health failure'}, 503)
+            else:
+                self.reply({'ok': True})
+        elif self.path == '/api/v1/meta':
+            home = pathlib.Path(os.environ['KIMI_CODE_HOME'])
+            bypass = (home / 'dangerous-bypass').exists()
+            version = '9.9.8' if (home / 'wrong-version').exists() else '9.9.9'
+            self.reply({'code': 0, 'data': {'dangerous_bypass_auth': bypass, 'server_version': version}})
+        elif self.path == '/api/v1/workspaces':
+            self.reply({'code': 0, 'data': {'items': [{'root': root} for root in roots]}})
+        elif self.path == '/api/v1/config':
+            home = pathlib.Path(os.environ['KIMI_CODE_HOME'])
+            if (home / 'fail-config').exists():
+                self.reply({'error': 'injected config failure'}, 503)
+            else:
+                self.reply({'code': 0, 'data': {'environments': memory_config.get('environments', {})}})
+        else:
+            self.reply({'error': 'not found'}, 404)
+    def do_POST(self):
+        length = int(self.headers.get('Content-Length', '0'))
+        raw_body = self.rfile.read(length) if length else b'{}'
+        if self.path == '/api/v1/config':
+            home = pathlib.Path(os.environ['KIMI_CODE_HOME'])
+            if (home / 'fail-config').exists():
+                self.reply({'error': 'injected config failure'}, 503)
+                return
+            clobber = home / 'clobber-config-once'
+            if clobber.exists() and (home / 'config-stale.toml').exists():
+                clobber.unlink()
+                (home / 'config.toml').write_text((home / 'config-stale.toml').read_text())
+            global memory_config
+            memory_config = tomllib.loads((home / 'config.toml').read_text())
+            self.reply({'code': 0, 'data': {'environments': memory_config.get('environments', {})}})
+            return
+        if self.path != '/api/v1/workspaces':
+            self.reply({'error': 'not found'}, 404)
+            return
+        data = json.loads(raw_body or b'{}')
+        root = data.get('root')
+        if isinstance(root, str) and root not in roots:
+            roots.append(root)
+        self.reply({'code': 0, 'data': {'root': root}})
+    def log_message(self, *args):
+        pass
+server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+origin = 'http://127.0.0.1:' + str(server.server_port)
+print(json.dumps({'origin': origin, 'ws_url': origin.replace('http://', 'ws://') + '/api/v1/ws', 'token': 'fake-token-1234567890'}), flush=True)
+server.serve_forever()
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let helper = root.path().join("engine-helper.py");
+        fs::write(
+            &helper,
+            "import json\nprint(json.dumps({'sandbox_status': 'verified', 'node_installer': {'available': True}}))\n",
+        )
+        .unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        config.binary = Some(binary.clone());
+        config.sandbox = Some(PathBuf::from("/bin/true"));
+        config.executor = Some(binary);
+        let mut projects = Vec::new();
+        for name in names {
+            let path = root.path().join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("sentinel.txt"), *name).unwrap();
+            projects.push(Project::select(path.to_str().unwrap(), &config).unwrap());
+        }
+        let saved = Saved {
+            projects,
+            ..Saved::default()
+        };
+        let state_path = config.data.join("state.json");
+        fs::write(&state_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let env = EngineEnv::set(&helper);
+        let app = App::new(config).await.unwrap();
+        FakeEngineFixture {
+            app,
+            _env: env,
+            root,
+        }
+    }
+
+    fn caller() -> Extension<Account> {
+        Extension(Account {
+            uid: "1000".into(),
+            username: "admin".into(),
+        })
+    }
+
+    async fn start_running(app: &App) -> Upstream {
+        let operation = app.operation.clone().lock_owned().await;
+        restart_checked(app).await.unwrap();
+        drop(operation);
+        app.state.lock().await.upstream.clone().unwrap()
+    }
+
+    async fn wait_no_instance(app: &App) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let (service, upstream, group) = {
+                let state = app.state.lock().await;
+                (
+                    state.service,
+                    state.upstream.is_some(),
+                    state.group.is_some(),
+                )
+            };
+            if !upstream && !group && matches!(service, Service::Stopped | Service::Error(_)) {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "失效实例未及时退出");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    async fn workspace_roots(upstream: &Upstream) -> Vec<String> {
+        let value = upstream
+            .get_json("/api/v1/workspaces")
+            .await
+            .expect("upstream workspaces");
+        let mut roots = value["data"]["items"]
+            .as_array()
+            .expect("workspace items")
+            .iter()
+            .map(|item| item["root"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        roots.sort();
+        roots
+    }
+
+    #[tokio::test]
+    async fn one_invalid_workspace_keeps_remaining_projects_available_and_renewable() {
+        let fixture = fake_engine_fixture(&["first", "second"]).await;
+        let app = fixture.app.clone();
+        let first = fixture.root.path().join("first");
+        let second = fixture.root.path().join("second");
+        fs::rename(&second, fixture.root.path().join("second-moved")).unwrap();
+        fs::create_dir(&second).unwrap();
+        fs::write(second.join("replacement.txt"), "replacement").unwrap();
+
+        let active = app
+            .projects()
+            .await
+            .expect("一个目录失效时其余有效目录仍应可用");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].path, first);
+        assert_eq!(app.state.lock().await.saved.projects.len(), 2);
+
+        let plugin = plugin_state(State(app.clone())).await.unwrap().0;
+        assert_eq!(plugin["authorized"], true);
+        assert_eq!(plugin["paths"], json!([first]));
+
+        let denied = plugin_file(
+            State(app.clone()),
+            Json(PluginFile {
+                path: second.join("replacement.txt").to_str().unwrap().into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
+        let moved_denied = plugin_file(
+            State(app.clone()),
+            Json(PluginFile {
+                path: fixture
+                    .root
+                    .path()
+                    .join("second-moved/sentinel.txt")
+                    .to_str()
+                    .unwrap()
+                    .into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(moved_denied.into_response().status(), StatusCode::FORBIDDEN);
+
+        project(
+            State(app.clone()),
+            caller(),
+            Json(SaveProject {
+                path: second.to_str().unwrap().into(),
+                renew_only: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.projects().await.unwrap().len(), 2);
+        let restored = plugin_file(
+            State(app.clone()),
+            Json(PluginFile {
+                path: second.join("replacement.txt").to_str().unwrap().into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.status(), StatusCode::OK);
+        assert_eq!(
+            fs::read_to_string(fixture.root.path().join("second-moved/sentinel.txt")).unwrap(),
+            "second"
+        );
+        app.shutdown().await;
+    }
+
+    fn sandbox_project_paths(app: &App) -> Vec<String> {
+        let text = fs::read_to_string(app.config.kimi_home.join("config.toml")).unwrap();
+        let document = text.parse::<toml_edit::DocumentMut>().unwrap();
+        let args = document["environments"]["fnos"]["args"]
+            .as_array()
+            .expect("fnos args");
+        let mut values = args.iter().filter_map(|value| value.as_str());
+        let mut paths = Vec::new();
+        while let Some(value) = values.next() {
+            if value == "--project" {
+                paths.push(values.next().expect("project argument").to_owned());
+            }
+        }
+        paths
+    }
+
+    async fn wait_log_after(app: &App, seq: u64, text: &str) -> Upstream {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let (found, service, upstream) = {
+                let state = app.state.lock().await;
+                (
+                    state
+                        .logs
+                        .iter()
+                        .any(|(line_seq, line)| *line_seq >= seq && line.contains(text)),
+                    state.service,
+                    state.upstream.clone(),
+                )
+            };
+            if found {
+                return upstream.expect("running upstream after reload log");
+            }
+            if let Service::Error(reason) = service {
+                panic!("服务重载失败：{reason}");
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "未出现预期的重载完成日志"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn project_edits_hot_reload_running_service_and_keep_stopped_service_stopped() {
+        let fixture = fake_engine_fixture(&["first"]).await;
+        let app = fixture.app.clone();
+        let first = fixture.root.path().join("first");
+        let second = fixture.root.path().join("second");
+        let initial = start_running(&app).await;
+
+        fs::write(first.join("note.txt"), "content change").unwrap();
+        project(
+            State(app.clone()),
+            caller(),
+            Json(SaveProject {
+                path: first.to_str().unwrap().into(),
+                renew_only: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            app.state
+                .lock()
+                .await
+                .upstream
+                .as_ref()
+                .map(|upstream| upstream.instance.as_str()),
+            Some(initial.instance.as_str())
+        );
+        assert!(!initial.closed.is_cancelled());
+
+        fs::create_dir(&second).unwrap();
+        project(
+            State(app.clone()),
+            caller(),
+            Json(SaveProject {
+                path: second.to_str().unwrap().into(),
+                renew_only: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            app.state.lock().await.upstream.as_ref().unwrap().instance,
+            initial.instance
+        );
+        assert!(matches!(app.state.lock().await.service, Service::Running));
+        assert!(!initial.closed.is_cancelled());
+        assert_eq!(app.projects().await.unwrap().len(), 2);
+        let mounted = sandbox_project_paths(&app);
+        assert!(mounted.contains(&first.to_str().unwrap().to_owned()));
+        assert!(mounted.contains(&second.to_str().unwrap().to_owned()));
+
+        remove_project(
+            State(app.clone()),
+            caller(),
+            Json(Pick {
+                path: second.to_str().unwrap().into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            app.state.lock().await.upstream.as_ref().unwrap().instance,
+            initial.instance
+        );
+        assert!(!initial.closed.is_cancelled());
+        assert_eq!(app.projects().await.unwrap().len(), 1);
+        assert!(!sandbox_project_paths(&app).contains(&second.to_str().unwrap().to_owned()));
+
+        app.stop(None).await.unwrap();
+        project(
+            State(app.clone()),
+            caller(),
+            Json(SaveProject {
+                path: second.to_str().unwrap().into(),
+                renew_only: false,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(matches!(app.state.lock().await.service, Service::Stopped));
+        assert!(app.state.lock().await.upstream.is_none());
+        assert!(app.state.lock().await.group.is_none());
+
+        start_running(&app).await;
+        app.stop(None).await.unwrap();
+        remove_project(
+            State(app.clone()),
+            caller(),
+            Json(Pick {
+                path: second.to_str().unwrap().into(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(matches!(app.state.lock().await.service, Service::Stopped));
+        assert!(app.state.lock().await.group.is_none());
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn plugin_project_add_returns_204_on_hot_without_preregistering_workspace() {
+        let fixture = fake_engine_fixture(&["first"]).await;
+        let app = fixture.app.clone();
+        let first = fixture.root.path().join("first");
+        let second = fixture.root.path().join("second");
+        fs::create_dir(&second).unwrap();
+        let initial = start_running(&app).await;
+
+        let response = add_plugin_projects(
+            State(app.clone()),
+            caller(),
+            Json(PluginProjects {
+                instance: initial.instance.clone(),
+                paths: vec![second.to_str().unwrap().into()],
+                renew: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response, StatusCode::NO_CONTENT);
+        assert_eq!(
+            app.state.lock().await.upstream.as_ref().unwrap().instance,
+            initial.instance
+        );
+        assert!(!initial.closed.is_cancelled());
+        assert_eq!(
+            workspace_roots(&initial).await,
+            vec![first.to_str().unwrap()]
+        );
+        assert!(
+            app.projects()
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.path == second)
+        );
+        let created = initial
+            .post_json(
+                "/api/v1/workspaces",
+                json!({"root": second, "name": "官方创建的工作区"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["code"], 0);
+        assert_eq!(workspace_roots(&initial).await.len(), 2);
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn project_edit_retries_environment_write_when_first_readback_is_overwritten() {
+        let fixture = fake_engine_fixture(&["first"]).await;
+        let app = fixture.app.clone();
+        let second = fixture.root.path().join("second");
+        fs::create_dir(&second).unwrap();
+        let initial = start_running(&app).await;
+        let config_path = app.config.kimi_home.join("config.toml");
+        fs::copy(&config_path, app.config.kimi_home.join("config-stale.toml")).unwrap();
+        fs::write(app.config.kimi_home.join("clobber-config-once"), b"1").unwrap();
+
+        project(
+            State(app.clone()),
+            caller(),
+            Json(SaveProject {
+                path: second.to_str().unwrap().into(),
+                renew_only: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            app.state.lock().await.upstream.as_ref().unwrap().instance,
+            initial.instance
+        );
+        assert!(!initial.closed.is_cancelled());
+        assert!(matches!(app.state.lock().await.service, Service::Running));
+        assert!(
+            fs::read_to_string(&config_path)
+                .unwrap()
+                .contains(second.to_str().unwrap())
+        );
+        assert!(!app.config.kimi_home.join("clobber-config-once").exists());
+        let live = initial.get_json("/api/v1/config").await.unwrap();
+        assert!(
+            live["data"]["environments"]["fnos"]["args"]
+                .to_string()
+                .contains(second.to_str().unwrap())
+        );
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn project_edit_falls_back_to_restart_when_hot_update_fails() {
+        let fixture = fake_engine_fixture(&["first"]).await;
+        let app = fixture.app.clone();
+        let second = fixture.root.path().join("second");
+        fs::create_dir(&second).unwrap();
+        let initial = start_running(&app).await;
+        fs::write(app.config.kimi_home.join("fail-config"), b"injected").unwrap();
+
+        project(
+            State(app.clone()),
+            caller(),
+            Json(SaveProject {
+                path: second.to_str().unwrap().into(),
+                renew_only: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let restarted = app.state.lock().await.upstream.clone().unwrap();
+        assert_ne!(restarted.instance, initial.instance);
+        assert!(initial.closed.is_cancelled());
+        assert!(matches!(app.state.lock().await.service, Service::Running));
+        assert_eq!(app.projects().await.unwrap().len(), 2);
+        assert!(sandbox_project_paths(&app).contains(&second.to_str().unwrap().to_owned()));
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn project_edit_reports_error_when_hot_and_restart_both_fail() {
+        let fixture = fake_engine_fixture(&["first"]).await;
+        let app = fixture.app.clone();
+        let second = fixture.root.path().join("second");
+        fs::create_dir(&second).unwrap();
+        let initial = start_running(&app).await;
+        fs::rename(
+            fixture.root.path().join("fake-kimi"),
+            fixture.root.path().join("fake-kimi-moved"),
+        )
+        .unwrap();
+
+        let result = project(
+            State(app.clone()),
+            caller(),
+            Json(SaveProject {
+                path: second.to_str().unwrap().into(),
+                renew_only: false,
+            }),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(initial.closed.is_cancelled());
+        {
+            let state = app.state.lock().await;
+            assert!(state.upstream.is_none());
+            assert!(state.group.is_none());
+            assert!(matches!(state.service, Service::Error(_)));
+            assert_eq!(state.saved.projects.len(), 2);
+        }
+        let persisted =
+            crate::storage::read_private(&app.config.data.join("state.json"), 64 * 1024).unwrap();
+        let saved: Saved = serde_json::from_slice(&persisted).unwrap();
+        assert_eq!(saved.projects.len(), 2);
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn monitor_tolerates_transient_health_blips_until_consecutive_threshold() {
+        let fixture = fake_engine_fixture(&["first"]).await;
+        let app = fixture.app.clone();
+        let initial = start_running(&app).await;
+        let counter = app.config.kimi_home.join("healthz-fail-remaining");
+        let mut failures = 0u8;
+
+        fs::write(&counter, b"2").unwrap();
+        assert!(!app.monitor_tick(&mut failures).await);
+        assert!(!app.monitor_tick(&mut failures).await);
+        assert_eq!(failures, 2);
+        assert!(matches!(app.state.lock().await.service, Service::Running));
+        assert!(!initial.closed.is_cancelled());
+
+        assert!(!app.monitor_tick(&mut failures).await);
+        assert_eq!(failures, 0);
+        assert!(matches!(app.state.lock().await.service, Service::Running));
+
+        fs::write(&counter, b"3").unwrap();
+        assert!(!app.monitor_tick(&mut failures).await);
+        assert!(!app.monitor_tick(&mut failures).await);
+        assert_eq!(failures, 2);
+        assert!(matches!(app.state.lock().await.service, Service::Running));
+        assert!(!app.monitor_tick(&mut failures).await);
+        {
+            let state = app.state.lock().await;
+            assert!(matches!(
+                state.service,
+                Service::Error(reason) if reason == HEALTH_FAILED_REASON
+            ));
+            assert!(state.upstream.is_none());
+            assert!(state.group.is_none());
+        }
+        assert!(initial.closed.is_cancelled());
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn monitor_stops_immediately_on_explicit_identity_mismatch() {
+        let fixture = fake_engine_fixture(&["first"]).await;
+        let app = fixture.app.clone();
+        let initial = start_running(&app).await;
+        let upstream = initial.clone();
+        let version = app
+            .state
+            .lock()
+            .await
+            .engine
+            .as_ref()
+            .map(|e| e.release.version.clone());
+
+        fs::write(app.config.kimi_home.join("wrong-version"), b"1").unwrap();
+        assert_eq!(
+            upstream.probe_health(version.as_deref()).await.unwrap_err(),
+            process::HealthCheckError::Identity
+        );
+        fs::remove_file(app.config.kimi_home.join("wrong-version")).unwrap();
+
+        fs::write(app.config.kimi_home.join("dangerous-bypass"), b"1").unwrap();
+        let mut failures = 0u8;
+        assert!(!app.monitor_tick(&mut failures).await);
+        {
+            let state = app.state.lock().await;
+            assert!(matches!(
+                state.service,
+                Service::Error(reason) if reason == HEALTH_FAILED_REASON
+            ));
+            assert!(state.upstream.is_none());
+        }
+        assert!(initial.closed.is_cancelled());
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn monitor_hot_reloads_valid_subset_and_recovers_after_renewal() {
+        let fixture = fake_engine_fixture(&["first", "second"]).await;
+        let app = fixture.app.clone();
+        let first = fixture.root.path().join("first");
+        let second = fixture.root.path().join("second");
+        let initial = start_running(&app).await;
+
+        fs::write(first.join("changed.txt"), "first").unwrap();
+        fs::write(second.join("changed.txt"), "second").unwrap();
+        let content_monitor = tokio::spawn(app.clone().monitor());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        content_monitor.abort();
+        let _ = content_monitor.await;
+        assert_eq!(
+            app.state
+                .lock()
+                .await
+                .upstream
+                .as_ref()
+                .map(|upstream| upstream.instance.as_str()),
+            Some(initial.instance.as_str())
+        );
+        assert!(!initial.closed.is_cancelled());
+
+        fs::rename(&second, fixture.root.path().join("second-old")).unwrap();
+        fs::create_dir(&second).unwrap();
+        fs::write(second.join("new.txt"), "new directory").unwrap();
+        let seq = app.state.lock().await.log_seq;
+        let monitor = tokio::spawn(app.clone().monitor());
+        let partial = wait_log_after(&app, seq, "工作区授权已热更新").await;
+        assert_eq!(partial.instance, initial.instance);
+        assert!(!initial.closed.is_cancelled());
+        assert_eq!(app.projects().await.unwrap().len(), 1);
+        assert_eq!(app.state.lock().await.saved.projects.len(), 2);
+        assert!(!sandbox_project_paths(&app).contains(&second.to_str().unwrap().to_owned()));
+        let plugin = plugin_state(State(app.clone())).await.unwrap().0;
+        assert_eq!(plugin["authorized"], true);
+        assert_eq!(plugin["instance"], json!(partial.instance));
+        assert_eq!(plugin["paths"], json!([first]));
+        assert_eq!(app.state.lock().await.service.name(), "running");
+
+        project(
+            State(app.clone()),
+            caller(),
+            Json(SaveProject {
+                path: second.to_str().unwrap().into(),
+                renew_only: true,
+            }),
+        )
+        .await
+        .unwrap();
+        let renewed = app.state.lock().await.upstream.clone().unwrap();
+        assert_eq!(renewed.instance, initial.instance);
+        assert!(!partial.closed.is_cancelled());
+        assert_eq!(app.projects().await.unwrap().len(), 2);
+        assert!(sandbox_project_paths(&app).contains(&second.to_str().unwrap().to_owned()));
+
+        monitor.abort();
+        let _ = monitor.await;
+        fs::rename(&first, fixture.root.path().join("first-old")).unwrap();
+        fs::remove_dir_all(&second).unwrap();
+        let all_invalid_monitor = tokio::spawn(app.clone().monitor());
+        wait_no_instance(&app).await;
+        assert_eq!(app.state.lock().await.saved.projects.len(), 2);
+        let plugin = plugin_state(State(app.clone())).await.unwrap().0;
+        assert_eq!(plugin["authorized"], false);
+        assert_eq!(plugin["paths"], json!([]));
+        assert!(plugin["instance"].is_null());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(app.state.lock().await.upstream.is_none());
+        assert_eq!(
+            fs::read_to_string(fixture.root.path().join("first-old/sentinel.txt")).unwrap(),
+            "first"
+        );
+        all_invalid_monitor.abort();
+        let _ = all_invalid_monitor.await;
+        app.shutdown().await;
+    }
+
     #[tokio::test]
     async fn removing_an_invalid_workspace_restores_the_remaining_projects() {
         let root = tempfile::TempDir::new().unwrap();
@@ -3012,7 +4186,10 @@ mod tests {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
         fs::remove_dir(&invalid).unwrap();
         let app = App::new(config).await.unwrap();
-        assert!(app.projects().await.is_err());
+        let available = app.projects().await.expect("其余有效目录仍可用");
+        assert_eq!(available.len(), 1);
+        assert_eq!(available[0].path, remaining);
+        assert_eq!(app.state.lock().await.saved.projects.len(), 2);
         let router = router(app.clone());
         let request = Request::builder()
             .method(Method::DELETE)

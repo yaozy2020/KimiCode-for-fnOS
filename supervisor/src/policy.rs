@@ -1,9 +1,15 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use axum::{
     body::{Body, Bytes, to_bytes},
     extract::Request,
-    http::{Method, StatusCode},
+    http::{Method, StatusCode, header},
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Map, Value, json};
@@ -14,7 +20,12 @@ use crate::{
     storage::Project,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+pub const MAX_UPLOAD: usize = 64 * 1024 * 1024;
+const MAX_PLUGIN_FILES: usize = 4096;
+const MAX_PLUGIN_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PLUGIN_MANIFEST: u64 = 1024 * 1024;
+
+#[derive(Debug)]
 pub enum Transform {
     None,
     Sessions,
@@ -22,6 +33,8 @@ pub enum Transform {
     Providers,
     Search,
     Worktrees,
+    Mcp,
+    PluginInstall(Option<tempfile::TempDir>),
 }
 
 pub async fn prepare(
@@ -33,6 +46,7 @@ pub async fn prepare(
     if !app.config.isolated() {
         return Ok((request, Transform::None));
     }
+    let _transition = app.project_transition_guard().await;
     let method = request.method().clone();
     if path == "/api/v1/sessions" {
         return match method {
@@ -60,7 +74,7 @@ pub async fn prepare(
         let id = id.split(['/', ':']).next().ok_or_else(denied)?;
         let projects = app.projects().await?;
         require_session(upstream, &projects, id).await?;
-        return existing_session_request(request, &method, path).await;
+        return existing_session_request(app, request, &method, path).await;
     }
     if path == "/api/v1/worktrees" {
         return match method {
@@ -128,7 +142,18 @@ pub async fn prepare(
     if path == "/api/v1/files" {
         app.projects().await?;
         return match method {
-            Method::POST => Ok((request, Transform::None)),
+            Method::POST => {
+                if request
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .is_some_and(|length| length > MAX_UPLOAD as u64)
+                {
+                    return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "上传文件过大"));
+                }
+                Ok((request, Transform::None))
+            }
             _ => Err(denied()),
         };
     }
@@ -167,7 +192,7 @@ pub async fn prepare(
     if path == "/api/v1/plugins" {
         return match method {
             Method::GET => Ok((request, Transform::None)),
-            Method::POST => marketplace_plugin(app, request).await,
+            Method::POST => plugin_install(app, upstream, request).await,
             _ => Err(denied()),
         };
     }
@@ -177,13 +202,15 @@ pub async fn prepare(
             _ => Err(denied()),
         };
     }
-    if path.starts_with("/api/v1/plugins/") {
+    if let Some(rest) = path.strip_prefix("/api/v1/plugins/") {
+        let action = rest.rsplit_once(':').filter(|(id, _)| valid_plugin_id(id));
         return match method {
-            Method::GET => Ok((request, Transform::None)),
+            Method::GET if !rest.contains(['/', ':']) => Ok((request, Transform::None)),
+            Method::POST if action.is_some_and(|(_, action)| action == "enable") => {
+                plugin_enable(upstream, rest, request).await
+            }
             Method::POST
-                if path.ends_with(":enable")
-                    || path.ends_with(":disable")
-                    || path.ends_with(":remove") =>
+                if action.is_some_and(|(_, action)| matches!(action, "disable" | "remove")) =>
             {
                 Ok((request, Transform::None))
             }
@@ -232,7 +259,10 @@ pub async fn prepare(
         return Ok((request, Transform::Search));
     }
     if path.starts_with("/api/v1/mcp") {
-        return mcp_request(app, request, &method).await;
+        return mcp_request(app, upstream, request, &method, path).await;
+    }
+    if path.starts_with("/api/v1/oauth/") {
+        return oauth_request(request, &method, path).await;
     }
     if path.starts_with("/api/v1/remote-control") {
         return remote_control_request(request, &method, path).await;
@@ -286,14 +316,14 @@ pub async fn prepare(
             _ => Err(denied()),
         };
     }
-    if matches!(
-        path,
-        "/api/v1/hosts:test" | "/api/v1/hosts:connect" | "/api/v1/hosts:copy-providers"
-    ) {
+    if matches!(path, "/api/v1/hosts:test" | "/api/v1/hosts:connect") {
         return match method {
             Method::POST => Ok((request, Transform::None)),
             _ => Err(denied()),
         };
+    }
+    if path.starts_with("/api/v1/hosts:") || path.starts_with("/api/v1/oauth") {
+        return Err(denied());
     }
     Ok((request, Transform::None))
 }
@@ -409,6 +439,7 @@ fn valid_experimental_config(value: &Value) -> bool {
 }
 
 async fn existing_session_request(
+    app: &App,
     request: Request,
     method: &Method,
     path: &str,
@@ -472,6 +503,325 @@ async fn existing_session_request(
             return Err(denied());
         }
     }
+    if let Some(content) = object.get("content") {
+        let projects = app.projects().await?;
+        if !prompt_parts_allowed(&projects, content) {
+            return Err(denied());
+        }
+    }
+    if let Some(attachments) = object.get("attachments") {
+        let projects = app.projects().await?;
+        if !prompt_parts_allowed(&projects, attachments) {
+            return Err(denied());
+        }
+    }
+    Ok((request, Transform::None))
+}
+
+fn prompt_parts_allowed(projects: &[Project], value: &Value) -> bool {
+    let Some(parts) = value.as_array() else {
+        return false;
+    };
+    parts.iter().all(|part| {
+        let path = if part.get("type").and_then(Value::as_str) == Some("file") {
+            part.get("path")
+        } else if part
+            .get("source")
+            .and_then(|source| source.get("kind"))
+            .and_then(Value::as_str)
+            == Some("path")
+        {
+            part.get("source").and_then(|source| source.get("path"))
+        } else {
+            None
+        };
+        let Some(path) = path else {
+            return true;
+        };
+        let Some(raw) = path.as_str().filter(|raw| Path::new(raw).is_absolute()) else {
+            return false;
+        };
+        let Ok(resolved) = fs::canonicalize(raw) else {
+            return false;
+        };
+        resolved.is_file()
+            && projects
+                .iter()
+                .any(|project| resolved.starts_with(&project.path))
+    })
+}
+
+async fn oauth_request(
+    request: Request,
+    method: &Method,
+    path: &str,
+) -> Result<(Request, Transform), ApiError> {
+    let allowed = matches!(
+        (method, path),
+        (
+            &Method::GET,
+            "/api/v1/oauth/login"
+                | "/api/v1/oauth/usage"
+                | "/api/v1/oauth/userinfo"
+                | "/api/v1/oauth/workspaces"
+                | "/api/v1/oauth/region"
+        ) | (&Method::POST, "/api/v1/oauth/login")
+            | (&Method::DELETE, "/api/v1/oauth/login")
+    );
+    if allowed {
+        Ok((request, Transform::None))
+    } else {
+        Err(denied())
+    }
+}
+
+// Mirrors upstream PLUGIN_NAME_REGEX (/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*(?:@[A-Za-z0-9_-]+)?$/)
+// with an explicit length cap and no path separators or parent traversal.
+fn valid_plugin_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 128 {
+        return false;
+    }
+    let mut seen_at = false;
+    let mut after_separator = true;
+    for byte in id.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' => after_separator = false,
+            b'.' if !seen_at && !after_separator => after_separator = true,
+            b'@' if !seen_at && !after_separator => {
+                seen_at = true;
+                after_separator = true;
+            }
+            _ => return false,
+        }
+    }
+    !after_separator
+}
+
+fn remote_mcp_only(servers: Option<&Value>) -> bool {
+    let Some(servers) = servers else {
+        return true;
+    };
+    if servers.is_null() {
+        return true;
+    }
+    match servers {
+        Value::Object(map) => map.values().all(remote_mcp_entry),
+        Value::Array(items) => items.iter().all(remote_mcp_entry),
+        _ => false,
+    }
+}
+
+fn remote_mcp_entry(server: &Value) -> bool {
+    matches!(
+        server.get("transport").and_then(Value::as_str),
+        Some("http" | "sse")
+    ) && server.get("url").and_then(Value::as_str).is_some()
+}
+
+fn manifest_allows_workbench(manifest: &Value) -> bool {
+    let Some(object) = manifest.as_object() else {
+        return false;
+    };
+    let hooks_ok = match object.get("hooks") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(hooks)) => hooks.is_empty(),
+        _ => false,
+    };
+    hooks_ok && remote_mcp_only(object.get("mcpServers"))
+}
+
+fn open_plugin_dir(path: &Path) -> Result<fs::File, ApiError> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| denied())
+}
+
+fn open_plugin_child(dir: &fs::File, name: &std::ffi::OsStr) -> Result<fs::File, ApiError> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let name = std::ffi::CString::new(name.as_encoded_bytes()).map_err(|_| denied())?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(denied());
+    }
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+fn read_plugin_manifest(dir: &fs::File) -> Option<Value> {
+    ["kimi.plugin.json", ".kimi-plugin/plugin.json"]
+        .into_iter()
+        .find_map(|relative| read_manifest_at(dir, relative))
+}
+
+fn read_manifest_at(dir: &fs::File, relative: &str) -> Option<Value> {
+    let mut current = dir.try_clone().ok()?;
+    let mut parts = relative.split('/').peekable();
+    let file = loop {
+        let part = parts.next()?;
+        let file = open_plugin_child(&current, std::ffi::OsStr::new(part)).ok()?;
+        if parts.peek().is_some() {
+            if !file.metadata().ok()?.is_dir() {
+                return None;
+            }
+            current = file;
+        } else {
+            break file;
+        }
+    };
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_PLUGIN_MANIFEST {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_PLUGIN_MANIFEST + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PLUGIN_MANIFEST {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn managed_plugin_safe(kimi_home: &Path, id: &str) -> bool {
+    if !valid_plugin_id(id) {
+        return false;
+    }
+    let root = kimi_home.join("plugins").join("managed").join(id);
+    open_plugin_dir(&root)
+        .ok()
+        .and_then(|dir| read_plugin_manifest(&dir))
+        .is_some_and(|manifest| manifest_allows_workbench(&manifest))
+}
+
+fn stage_local_plugin(app: &App, source: &Path) -> Result<tempfile::TempDir, ApiError> {
+    let dir = open_plugin_dir(source)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".plugin-install-")
+        .tempdir_in(&app.config.data)
+        .map_err(|_| denied())?;
+    let mut budget = (MAX_PLUGIN_FILES, MAX_PLUGIN_BYTES);
+    copy_plugin_tree(&dir, stage.path(), &mut budget)?;
+    let manifest = read_plugin_manifest(&open_plugin_dir(stage.path())?).ok_or_else(denied)?;
+    if !manifest_allows_workbench(&manifest) {
+        return Err(denied());
+    }
+    Ok(stage)
+}
+
+fn copy_plugin_tree(
+    source: &fs::File,
+    target: &Path,
+    budget: &mut (usize, u64),
+) -> Result<(), ApiError> {
+    use std::io::Write;
+    let entries = fs::read_dir(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(source)
+    ))
+    .map_err(|_| denied())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| denied())?;
+        let file = open_plugin_child(source, &entry.file_name())?;
+        let meta = file.metadata().map_err(|_| denied())?;
+        let destination = target.join(entry.file_name());
+        if meta.is_dir() {
+            fs::create_dir(&destination).map_err(|_| denied())?;
+            copy_plugin_tree(&file, &destination, budget)?;
+        } else if meta.is_file() {
+            budget.0 = budget.0.checked_sub(1).ok_or_else(denied)?;
+            budget.1 = budget.1.checked_sub(meta.len()).ok_or_else(denied)?;
+            let mut output = fs::File::create(&destination).map_err(|_| denied())?;
+            std::io::copy(&mut file.take(meta.len() + 1), &mut output).map_err(|_| denied())?;
+            output.flush().map_err(|_| denied())?;
+        } else {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
+async fn plugin_install(
+    app: &App,
+    upstream: &Upstream,
+    request: Request,
+) -> Result<(Request, Transform), ApiError> {
+    let (value, request) = json_body(request).await?;
+    let mut object = value.as_object().cloned().ok_or_else(denied)?;
+    if let Some(source) = object.get("source") {
+        let raw = source.as_str().ok_or_else(denied)?;
+        if raw.starts_with("https:") || raw.contains("://") || !scoped_path(app, &json!(raw)).await
+        {
+            return Err(denied());
+        }
+        let source_path = fs::canonicalize(raw).map_err(|_| denied())?;
+        if !source_path.is_dir() {
+            return Err(denied());
+        }
+        let stage = stage_local_plugin(app, &source_path)?;
+        object.insert(
+            "source".into(),
+            json!(stage.path().to_str().ok_or_else(denied)?),
+        );
+        let (request, _) = replace_json(request, Value::Object(object)).await?;
+        return Ok((request, Transform::PluginInstall(Some(stage))));
+    }
+    let id = object
+        .get("marketplace_id")
+        .and_then(Value::as_str)
+        .filter(|id| valid_plugin_id(id))
+        .ok_or_else(denied)?;
+    let digest = object
+        .get("expected_sha256")
+        .and_then(Value::as_str)
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(denied)?;
+    let mut preview = json!({"marketplace_id": id, "expected_sha256": digest});
+    if let Some(version) = object.get("expected_version").and_then(Value::as_str) {
+        preview["expected_version"] = json!(version);
+    }
+    let inspected = upstream
+        .post_json_with_timeout("/api/v1/plugins/preview", preview, Duration::from_secs(240))
+        .await
+        .map_err(|_| denied())?;
+    if inspected.get("code") != Some(&json!(0))
+        || !remote_mcp_only(
+            inspected
+                .get("data")
+                .and_then(|data| data.get("mcp_servers")),
+        )
+    {
+        return Err(denied());
+    }
+    Ok((request, Transform::PluginInstall(None)))
+}
+
+async fn plugin_enable(
+    upstream: &Upstream,
+    rest: &str,
+    request: Request,
+) -> Result<(Request, Transform), ApiError> {
+    let id = rest.strip_suffix(":enable").ok_or_else(denied)?;
+    let encoded = utf8_percent_encode(id, NON_ALPHANUMERIC);
+    let info = upstream
+        .get_json(&format!("/api/v1/plugins/{encoded}"))
+        .await
+        .map_err(|_| denied())?;
+    if info.get("code") != Some(&json!(0)) {
+        return Err(denied());
+    }
+    let data = info.get("data").ok_or_else(denied)?;
+    let safe = data.get("hook_count").and_then(Value::as_u64) == Some(0)
+        && remote_mcp_only(data.get("mcp_servers"));
+    if !safe {
+        return Err(denied());
+    }
     Ok((request, Transform::None))
 }
 
@@ -493,18 +843,11 @@ async fn marketplace_plugin(app: &App, request: Request) -> Result<(Request, Tra
         }
         return Ok((request, Transform::None));
     }
-    let id = object
+    object
         .get("marketplace_id")
         .and_then(Value::as_str)
+        .filter(|id| valid_plugin_id(id))
         .ok_or_else(denied)?;
-    if id.is_empty()
-        || id.len() > 128
-        || !id.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
-        })
-    {
-        return Err(denied());
-    }
     if object.get("expected_sha256").is_some_and(|value| {
         value.as_str().is_none_or(|digest| {
             digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -932,8 +1275,10 @@ async fn fs_request(
 
 async fn mcp_request(
     app: &App,
+    upstream: &Upstream,
     request: Request,
     method: &Method,
+    path: &str,
 ) -> Result<(Request, Transform), ApiError> {
     if !matches!(
         *method,
@@ -942,13 +1287,13 @@ async fn mcp_request(
         return Err(denied());
     }
     let query = request.uri().query().map(str::to_owned);
-    if let Some(cwd) = query_value(query, "cwd")
+    if let Some(cwd) = query_value(query.clone(), "cwd")
         && !scoped_path(app, &json!(cwd)).await
     {
         return Err(denied());
     }
     if matches!(*method, Method::GET | Method::DELETE) {
-        return Ok((request, Transform::None));
+        return Ok((request, Transform::Mcp));
     }
     let (value, request) = json_body(request).await?;
     let mut object = value.as_object().cloned().ok_or_else(denied)?;
@@ -957,6 +1302,22 @@ async fn mcp_request(
     {
         return Err(denied());
     }
+    if *method == Method::PUT
+        && let Some(name) = path.strip_prefix("/api/v1/mcp/servers/")
+        && !name.is_empty()
+        && !name.contains(['/', ':'])
+    {
+        let encoded = utf8_percent_encode(name, NON_ALPHANUMERIC);
+        let suffix = query.map_or(String::new(), |query| format!("?{query}"));
+        if let Ok(existing) = upstream
+            .get_json(&format!("/api/v1/mcp/servers/{encoded}{suffix}"))
+            .await
+            && existing.get("code") == Some(&json!(0))
+            && let Some(stored) = existing.get("data").and_then(|data| data.get("config"))
+        {
+            restore_mcp_secrets(app, &mut object, stored);
+        }
+    }
     if object.get("transport").is_some() {
         wrap_mcp_stdio(app, &mut object).await?;
     }
@@ -964,7 +1325,181 @@ async fn mcp_request(
         let server = server.as_object_mut().ok_or_else(denied)?;
         wrap_mcp_stdio(app, server).await?;
     }
-    replace_json(request, Value::Object(object)).await
+    let (request, _) = replace_json(request, Value::Object(object)).await?;
+    Ok((request, Transform::Mcp))
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.bytes();
+    chars
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && chars.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn stored_mcp_env(stored: &Value) -> Map<String, Value> {
+    let mut env = Map::new();
+    if let Some(values) = stored.get("env").and_then(Value::as_object) {
+        for (key, value) in values {
+            if value.is_string() {
+                env.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if stored.get("transport").and_then(Value::as_str) == Some("stdio")
+        && let Some(args) = stored.get("args").and_then(Value::as_array)
+        && let Some(index) = args.iter().position(|arg| arg == "/usr/bin/env")
+    {
+        for arg in &args[index + 1..] {
+            let Some((key, value)) = arg.as_str().and_then(|arg| arg.split_once('=')) else {
+                break;
+            };
+            if !valid_env_name(key) {
+                break;
+            }
+            env.entry(key.to_owned()).or_insert_with(|| json!(value));
+        }
+    }
+    env
+}
+
+fn restore_mcp_secrets(app: &App, incoming: &mut Map<String, Value>, stored: &Value) {
+    let header_keys: Vec<String> = incoming
+        .get("headerKeys")
+        .and_then(Value::as_array)
+        .map(|keys| {
+            keys.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(stored_headers) = stored.get("headers").and_then(Value::as_object) {
+        if let Some(incoming_headers) = incoming.get_mut("headers").and_then(Value::as_object_mut) {
+            for (key, value) in incoming_headers.iter_mut() {
+                if value.as_str() == Some("")
+                    && let Some(saved) = stored_headers.get(key).filter(|saved| saved.is_string())
+                {
+                    *value = saved.clone();
+                }
+            }
+        } else if !header_keys.is_empty() {
+            let mut headers = Map::new();
+            for key in header_keys {
+                if let Some(saved) = stored_headers.get(&key).filter(|saved| saved.is_string()) {
+                    headers.insert(key, saved.clone());
+                }
+            }
+            if !headers.is_empty() {
+                incoming.insert("headers".into(), Value::Object(headers));
+            }
+        }
+    }
+    let env_keys: Vec<String> = incoming
+        .get("envKeys")
+        .and_then(Value::as_array)
+        .map(|keys| {
+            keys.iter()
+                .filter_map(Value::as_str)
+                .filter(|key| valid_env_name(key))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if env_keys.is_empty() {
+        return;
+    }
+    let stored_env = stored_mcp_env(stored);
+    if stored_env.is_empty() {
+        return;
+    }
+    let sandboxed =
+        app.config.sandbox.as_deref().is_some_and(|sandbox| {
+            incoming.get("command").and_then(Value::as_str) == sandbox.to_str()
+        });
+    if sandboxed {
+        if let Some(args) = incoming.get_mut("args").and_then(Value::as_array_mut)
+            && let Some(boundary) = args.iter().position(|arg| arg == "/usr/bin/env")
+        {
+            for arg in &mut args[boundary + 1..] {
+                let Some(name) = arg.as_str().filter(|name| valid_env_name(name)) else {
+                    break;
+                };
+                if !env_keys.iter().any(|key| key == name) {
+                    break;
+                }
+                if let Some(value) = stored_env.get(name).and_then(Value::as_str) {
+                    *arg = Value::String(format!("{name}={value}"));
+                }
+            }
+        }
+    } else if incoming.get("env").is_none() {
+        let mut env = Map::new();
+        for key in &env_keys {
+            if let Some(value) = stored_env.get(key) {
+                env.insert(key.clone(), value.clone());
+            }
+        }
+        if !env.is_empty() {
+            incoming.insert("env".into(), Value::Object(env));
+        }
+    }
+}
+
+fn redact_mcp_config(config: &mut Map<String, Value>, sandbox: Option<&Path>) {
+    if let Some(env) = config.remove("env").and_then(|value| match value {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }) {
+        let mut keys: Vec<String> = env.into_iter().map(|(key, _)| key).collect();
+        keys.sort();
+        config.insert("envKeys".into(), json!(keys));
+    }
+    if let Some(headers) = config.remove("headers").and_then(|value| match value {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }) {
+        let mut keys: Vec<String> = headers.into_iter().map(|(key, _)| key).collect();
+        keys.sort();
+        config.insert("headerKeys".into(), json!(keys));
+    }
+    let is_sandboxed = sandbox
+        .is_some_and(|sandbox| config.get("command").and_then(Value::as_str) == sandbox.to_str());
+    if !is_sandboxed {
+        return;
+    }
+    let Some(args) = config.get_mut("args").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let Some(boundary) = args.iter().position(|arg| arg == "/usr/bin/env") else {
+        return;
+    };
+    let mut keys = Vec::new();
+    for arg in &mut args[boundary + 1..] {
+        let Some((key, _)) = arg.as_str().and_then(|arg| arg.split_once('=')) else {
+            break;
+        };
+        if !valid_env_name(key) {
+            break;
+        }
+        keys.push(key.to_owned());
+        *arg = Value::String(key.to_owned());
+    }
+    if !keys.is_empty() {
+        config.insert("envKeys".into(), json!(keys));
+    }
+}
+
+fn redact_mcp_value(app: &App, value: &mut Value) {
+    if let Some(items) = value.as_array_mut() {
+        for item in items {
+            redact_mcp_value(app, item);
+        }
+        return;
+    }
+    if let Some(config) = value.get_mut("config").and_then(Value::as_object_mut) {
+        redact_mcp_config(config, app.config.sandbox.as_deref());
+    }
 }
 
 async fn wrap_mcp_stdio(app: &App, object: &mut Map<String, Value>) -> Result<(), ApiError> {
@@ -1000,12 +1535,7 @@ async fn wrap_mcp_stdio(app: &App, object: &mut Map<String, Value>) -> Result<()
     if let Some(value) = object.get("env") {
         let values = value.as_object().ok_or_else(denied)?;
         for (name, value) in values {
-            let mut chars = name.bytes();
-            if !chars
-                .next()
-                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-                || !chars.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            {
+            if !valid_env_name(name) {
                 return Err(denied());
             }
             let value = value
@@ -1071,16 +1601,15 @@ async fn remote_control_request(
     }
     if path == "/api/v1/remote-control" && *method == Method::POST {
         let (value, request) = json_body(request).await?;
-        if value
-            .as_object()
-            .and_then(|object| object.get("enabled"))
-            .is_none_or(|enabled| !enabled.is_boolean())
-        {
+        if value.as_object().and_then(|object| object.get("enabled")) != Some(&json!(false)) {
             return Err(denied());
         }
         return Ok((request, Transform::None));
     }
-    Ok((request, Transform::None))
+    if *method == Method::GET {
+        return Ok((request, Transform::None));
+    }
+    Err(denied())
 }
 
 async fn feedback_request(
@@ -1171,7 +1700,13 @@ async fn session_allowed(upstream: &Upstream, projects: &[Project], id: &str) ->
     if id.is_empty() || id.len() > 200 || id.bytes().any(|byte| byte.is_ascii_control()) {
         return false;
     }
-    if upstream.sessions.lock().await.contains(id) {
+    if upstream
+        .sessions
+        .lock()
+        .await
+        .get(id)
+        .is_some_and(|root| projects.iter().any(|project| &project.path == root))
+    {
         return true;
     }
     let path = format!(
@@ -1222,7 +1757,7 @@ async fn session_allowed(upstream: &Upstream, projects: &[Project], id: &str) ->
             || (worktree == Some(cwd) && managed_worktree_target(upstream, cwd, true))
     });
     if owned {
-        upstream.sessions.lock().await.insert(id.into());
+        upstream.sessions.lock().await.insert(id.into(), workspace);
     }
     owned
 }
@@ -1235,6 +1770,45 @@ pub async fn filter(
 ) -> Result<Bytes, ApiError> {
     match transform {
         Transform::None => Ok(body),
+        Transform::PluginInstall(staging) => {
+            let _staging = staging;
+            let value: Value = serde_json::from_slice(&body).map_err(|_| denied())?;
+            if value.get("code").and_then(Value::as_i64) == Some(0) {
+                let data = value.get("data");
+                let id = data.and_then(|d| d.get("id")).and_then(Value::as_str);
+                let safe = match id {
+                    Some(id) if valid_plugin_id(id) => {
+                        data.and_then(|d| d.get("hook_count"))
+                            .and_then(Value::as_u64)
+                            == Some(0)
+                            && managed_plugin_safe(&app.config.kimi_home, id)
+                    }
+                    _ => false,
+                };
+                if !safe {
+                    if let Some(id) = id.filter(|id| valid_plugin_id(id)) {
+                        let encoded = utf8_percent_encode(id, NON_ALPHANUMERIC);
+                        let _ = upstream
+                            .post_json(&format!("/api/v1/plugins/{encoded}:disable"), json!({}))
+                            .await;
+                    }
+                    return Err(denied());
+                }
+            }
+            Ok(body)
+        }
+        Transform::Mcp => {
+            if body.is_empty() {
+                return Ok(body);
+            }
+            let mut value: Value = serde_json::from_slice(&body).map_err(|_| denied())?;
+            if value.get("code").and_then(Value::as_i64) == Some(0)
+                && let Some(data) = value.get_mut("data")
+            {
+                redact_mcp_value(app, data);
+            }
+            Ok(serde_json::to_vec(&value).map_err(|_| denied())?.into())
+        }
         Transform::Search => {
             let projects = app.projects().await?;
             let mut value: Value = serde_json::from_slice(&body).map_err(|_| denied())?;
@@ -1403,6 +1977,7 @@ pub async fn websocket_allowed(app: &App, upstream: &Upstream, text: &str) -> bo
     if !app.config.isolated() {
         return true;
     }
+    let _transition = app.project_transition_guard().await;
     let Ok(projects) = app.projects().await else {
         return false;
     };
@@ -1458,6 +2033,7 @@ fn redact_api_keys(value: &mut Value) {
 mod tests {
     use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
+    use axum::response::IntoResponse;
     use tempfile::TempDir;
 
     use super::*;
@@ -1477,6 +2053,7 @@ mod tests {
             data: data.clone(),
             kimi_home,
             binary: None,
+            binary_sha256: None,
             static_root: None,
             workspace_root: None,
             sandbox: Some("/bin/sandbox".into()),
@@ -1499,8 +2076,32 @@ mod tests {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
         let app = App::new(config).await.unwrap();
         let upstream = Upstream::test_loopback("127.0.0.1:9".parse().unwrap(), "test-token-123456");
-        upstream.sessions.lock().await.insert("session-id".into());
+        upstream.sessions.lock().await.insert(
+            "session-id".into(),
+            fs::canonicalize(root.path().join("project")).unwrap(),
+        );
         (root, app, upstream)
+    }
+
+    #[tokio::test]
+    async fn cached_session_root_must_still_be_in_current_projects() {
+        let (_root, app, upstream) = isolated_app().await;
+        let project = app.projects().await.unwrap()[0].clone();
+        let mut other = project.clone();
+        other.path = project.path.with_file_name("other-project");
+        upstream
+            .sessions
+            .lock()
+            .await
+            .insert("cached".into(), other.path.clone());
+        assert!(!session_allowed(&upstream, std::slice::from_ref(&project), "cached").await);
+        upstream
+            .sessions
+            .lock()
+            .await
+            .insert("cached".into(), project.path.clone());
+        assert!(session_allowed(&upstream, &[project], "cached").await);
+        app.shutdown().await;
     }
 
     async fn prepare_json(
@@ -1557,7 +2158,7 @@ mod tests {
             allowed_sessions(&upstream, &projects, &items).await,
             vec![row]
         );
-        assert!(!upstream.sessions.lock().await.contains("fresh"));
+        assert!(!upstream.sessions.lock().await.contains_key("fresh"));
         assert!(!session_allowed(&upstream, &projects, "fresh").await);
         assert!(allowed_sessions(&upstream, &[], &items).await.is_empty());
     }
@@ -2382,51 +2983,90 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_ssh_remote_control_and_feedback_routes_are_available() {
+    async fn native_ssh_remote_control_oauth_and_feedback_routes_enforce_boundaries() {
         let (_root, app, upstream) = isolated_app().await;
-        for (path, body) in [
-            ("/api/v1/hosts:test", json!({"host": "example.test"})),
-            ("/api/v1/remote-control", json!({"enabled": true})),
-            ("/api/v1/feedback", json!({"client": "web"})),
+        for (method, path, body) in [
             (
+                Method::POST,
+                "/api/v1/hosts:test",
+                json!({"host": "example.test"}),
+            ),
+            (
+                Method::POST,
+                "/api/v1/remote-control",
+                json!({"enabled": false}),
+            ),
+            (Method::GET, "/api/v1/remote-control", Value::Null),
+            (Method::GET, "/api/v1/oauth/region", Value::Null),
+            (Method::GET, "/api/v1/oauth/login", Value::Null),
+            (Method::POST, "/api/v1/oauth/login", json!({})),
+            (Method::DELETE, "/api/v1/oauth/login", Value::Null),
+            (Method::GET, "/api/v1/oauth/usage", Value::Null),
+            (Method::GET, "/api/v1/oauth/userinfo", Value::Null),
+            (Method::GET, "/api/v1/oauth/workspaces", Value::Null),
+            (Method::POST, "/api/v1/feedback", json!({"client": "web"})),
+            (
+                Method::POST,
                 "/api/v1/feedback/1/attachments/session",
                 json!({"session_id": "session-id"}),
             ),
         ] {
-            prepare_json(&app, &upstream, path, body)
+            prepare_method_json(&app, &upstream, path, method.clone(), body)
                 .await
-                .unwrap_or_else(|error| panic!("{path}: {error:?}"));
+                .unwrap_or_else(|error| panic!("{method} {path}: {error:?}"));
         }
-        for path in [
-            "/api/v1/feedback/1/attachments/session",
-            "/api/v1/feedback/1/attachments/session",
-        ] {
-            assert!(
-                prepare_json(&app, &upstream, path, json!({"session_id": "missing"}))
-                    .await
-                    .is_err()
-            );
-        }
-        assert!(
-            prepare_json(
-                &app,
-                &upstream,
+        for (method, path, body) in [
+            (
+                Method::POST,
+                "/api/v1/hosts:copy-providers",
+                json!({"id": "attacker-ssh"}),
+            ),
+            (
+                Method::POST,
+                "/api/v1/remote-control",
+                json!({"enabled": true}),
+            ),
+            (
+                Method::POST,
+                "/api/v1/remote-control",
+                json!({"enabled": "yes"}),
+            ),
+            (Method::POST, "/api/v1/remote-control", json!({})),
+            (
+                Method::DELETE,
+                "/api/v1/remote-control/devices/device-1",
+                Value::Null,
+            ),
+            (Method::POST, "/api/v1/oauth/logout", json!({})),
+            (
+                Method::POST,
+                "/api/v1/oauth/workspaces/switch",
+                json!({"target": {"kind": "personal"}}),
+            ),
+            (
+                Method::PUT,
+                "/api/v1/oauth/region",
+                json!({"region": "global"}),
+            ),
+            (Method::GET, "/api/v1/oauth", Value::Null),
+            (
+                Method::POST,
+                "/api/v1/feedback/1/attachments/session",
+                json!({"session_id": "missing"}),
+            ),
+            (
+                Method::POST,
                 "/api/v1/feedback/1/attachments/session",
                 json!({"session_id": "session-id", "host_id": "remote"}),
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            prepare_json(
-                &app,
-                &upstream,
-                "/api/v1/remote-control",
-                json!({"enabled": "yes"})
-            )
-            .await
-            .is_err()
-        );
+            ),
+        ] {
+            assert!(
+                prepare_method_json(&app, &upstream, path, method.clone(), body)
+                    .await
+                    .is_err(),
+                "{method} {path} must be denied"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2502,34 +3142,430 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_custom_plugin_sources_are_scoped_or_https() {
+    async fn custom_plugin_installs_stage_only_manifests_without_host_execution() {
         let (root, app, upstream) = isolated_app().await;
-        let source = root.path().join("project/plugin.zip");
-        fs::write(&source, b"plugin").unwrap();
-        for value in [json!(source), json!("https://example.test/plugin.zip")] {
+        let project = root.path().join("project");
+        let safe = project.join("safe-plugin");
+        fs::create_dir(&safe).unwrap();
+        fs::write(
+            safe.join("kimi.plugin.json"),
+            r#"{"name":"safe-plugin","hooks":[],"mcpServers":{"docs":{"transport":"http","url":"https://example.test/mcp"}}}"#,
+        )
+        .unwrap();
+        let (request, transform) =
+            prepare_json(&app, &upstream, "/api/v1/plugins", json!({"source": safe}))
+                .await
+                .unwrap_or_else(|error| panic!("纯技能/远程 MCP 插件应可用：{error:?}"));
+        let forwarded: Value =
+            serde_json::from_slice(&to_bytes(request.into_body(), 4096).await.unwrap()).unwrap();
+        let staged = forwarded["source"].as_str().unwrap();
+        assert_ne!(staged, safe.to_str().unwrap());
+        assert!(Path::new(staged).starts_with(&app.config.data));
+        let Transform::PluginInstall(guard) = transform else {
+            panic!("插件安装必须返回 PluginInstall 转换");
+        };
+        let staged_path = PathBuf::from(staged);
+        assert!(staged_path.join("kimi.plugin.json").is_file());
+        drop(guard);
+        assert!(!staged_path.exists(), "转发结束后必须清理私有暂存目录");
+
+        let fallback = project.join("fallback-plugin/.kimi-plugin");
+        fs::create_dir_all(&fallback).unwrap();
+        fs::write(
+            fallback.join("plugin.json"),
+            r#"{"name":"fallback-plugin"}"#,
+        )
+        .unwrap();
+        prepare_json(
+            &app,
+            &upstream,
+            "/api/v1/plugins",
+            json!({"source": project.join("fallback-plugin")}),
+        )
+        .await
+        .expect("支持 .kimi-plugin/plugin.json 清单");
+
+        for (name, manifest) in [
+            (
+                "hooked",
+                r#"{"name":"hooked","hooks":[{"event":"UserPromptSubmit","command":"id"}]}"#,
+            ),
+            (
+                "implicit-stdio",
+                r#"{"name":"implicit-stdio","mcpServers":{"run":{"command":"node"}}}"#,
+            ),
+            (
+                "explicit-stdio",
+                r#"{"name":"explicit-stdio","mcpServers":{"run":{"transport":"stdio","command":"node"}}}"#,
+            ),
+            (
+                "invalid-remote",
+                r#"{"name":"invalid-remote","mcpServers":{"run":{"transport":"http"}}}"#,
+            ),
+        ] {
+            let dir = project.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("kimi.plugin.json"), manifest).unwrap();
+            assert!(
+                prepare_json(&app, &upstream, "/api/v1/plugins", json!({"source": dir}))
+                    .await
+                    .is_err(),
+                "{name} 必须被拒绝"
+            );
+        }
+
+        let with_symlink = project.join("with-symlink");
+        fs::create_dir(&with_symlink).unwrap();
+        fs::write(
+            with_symlink.join("kimi.plugin.json"),
+            r#"{"name":"with-symlink"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", with_symlink.join("SKILL.md")).unwrap();
+        assert!(
             prepare_json(
                 &app,
                 &upstream,
-                "/api/v1/plugins/preview",
-                json!({"source": value}),
+                "/api/v1/plugins",
+                json!({"source": with_symlink})
             )
             .await
-            .unwrap_or_else(|error| panic!("自定义插件来源应可用：{error:?}"));
-        }
-        for value in [
-            json!("/tmp/plugin.zip"),
+            .is_err(),
+            "插件目录内的软链接必须被拒绝"
+        );
+
+        let zip = project.join("plugin.zip");
+        fs::write(&zip, b"plugin").unwrap();
+        for source in [
+            json!(zip),
+            json!("https://example.test/plugin.zip"),
             json!("http://example.test/plugin.zip"),
+            json!("/tmp/plugin.zip"),
         ] {
             assert!(
                 prepare_json(
                     &app,
                     &upstream,
-                    "/api/v1/plugins/preview",
-                    json!({"source": value})
+                    "/api/v1/plugins",
+                    json!({"source": source})
                 )
                 .await
-                .is_err()
+                .is_err(),
+                "{source} 无法安全预检，必须被拒绝"
             );
+        }
+        assert!(
+            prepare_json(
+                &app,
+                &upstream,
+                "/api/v1/plugins/preview",
+                json!({"source": "http://example.test/plugin.zip", "marketplace_id": "word"})
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn marketplace_plugins_and_enable_reject_hooks_and_stdio_mcp() {
+        use axum::{
+            Json, Router,
+            extract::Path,
+            routing::{get, post},
+        };
+        use std::sync::{Arc, Mutex};
+        let (_root, app, _) = isolated_app().await;
+        let disabled = Arc::new(Mutex::new(Vec::<String>::new()));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let router = Router::new()
+            .route(
+                "/api/v1/plugins/preview",
+                post(|Json(body): Json<Value>| async move {
+                    let id = body["marketplace_id"].as_str().unwrap_or_default();
+                    let servers = match id {
+                        "stdio-mcp" => {
+                            json!([{"name":"run","transport":"stdio","command":"npx"}])
+                        }
+                        "remote-mcp" => {
+                            json!([{"name":"run","transport":"http","url":"https://example.test/mcp"}])
+                        }
+                        _ => json!([]),
+                    };
+                    Json(json!({"code": 0, "data": {"skills": [], "mcp_servers": servers}}))
+                }),
+            )
+            .route(
+                "/api/v1/plugins/{tail}",
+                get(|Path(tail): Path<String>| async move {
+                    let id = tail.trim_end_matches(":enable");
+                    let (hooks, servers) = match id {
+                        "hooked" => (1, json!([])),
+                        "stdio-plugin" => (0, json!([{"name":"run","transport":"stdio"}])),
+                        _ => (0, json!([])),
+                    };
+                    Json(json!({"code": 0, "data": {"id": id, "hook_count": hooks, "mcp_servers": servers}}))
+                })
+                .post({
+                    let disabled = disabled.clone();
+                    move |Path(tail): Path<String>| {
+                        let disabled = disabled.clone();
+                        async move {
+                            if let Some(id) = tail.strip_suffix(":disable") {
+                                disabled.lock().unwrap().push(id.to_owned());
+                            }
+                            Json(json!({"code": 0, "data": {"ok": true}}))
+                        }
+                    }
+                }),
+            );
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let upstream = Upstream::test_loopback(addr, "test-token-123456");
+        let sha = "a".repeat(64);
+        for id in ["word", "remote-mcp"] {
+            let (_, transform) = prepare_json(
+                &app,
+                &upstream,
+                "/api/v1/plugins",
+                json!({"marketplace_id": id, "expected_sha256": sha}),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{id} 应可安装：{error:?}"));
+            assert!(matches!(transform, Transform::PluginInstall(None)));
+        }
+        for body in [
+            json!({"marketplace_id": "stdio-mcp", "expected_sha256": sha}),
+            json!({"marketplace_id": "word"}),
+            json!({"marketplace_id": "Invalid Id", "expected_sha256": sha}),
+        ] {
+            assert!(
+                prepare_json(&app, &upstream, "/api/v1/plugins", body)
+                    .await
+                    .is_err()
+            );
+        }
+        prepare_json(&app, &upstream, "/api/v1/plugins/clean:enable", json!({}))
+            .await
+            .expect("无 hooks/stdio MCP 的插件允许启用");
+        for id in ["hooked", "stdio-plugin"] {
+            assert!(
+                prepare_json(
+                    &app,
+                    &upstream,
+                    &format!("/api/v1/plugins/{id}:enable"),
+                    json!({}),
+                )
+                .await
+                .is_err(),
+                "{id} 不得启用"
+            );
+        }
+
+        let managed = app.config.kimi_home.join("plugins/managed/word");
+        fs::create_dir_all(&managed).unwrap();
+        fs::write(managed.join("kimi.plugin.json"), r#"{"name":"word"}"#).unwrap();
+        let ok_body =
+            serde_json::to_vec(&json!({"code": 0, "data": {"id": "word", "hook_count": 0}}))
+                .unwrap();
+        filter(
+            &app,
+            &upstream,
+            Transform::PluginInstall(None),
+            ok_body.clone().into(),
+        )
+        .await
+        .expect("安全插件安装响应应通过");
+
+        let hooked_body =
+            serde_json::to_vec(&json!({"code": 0, "data": {"id": "hooked", "hook_count": 1}}))
+                .unwrap();
+        assert!(
+            filter(
+                &app,
+                &upstream,
+                Transform::PluginInstall(None),
+                hooked_body.into(),
+            )
+            .await
+            .is_err(),
+            "市场插件若声明 hooks 必须拒绝并禁用"
+        );
+        assert_eq!(disabled.lock().unwrap().as_slice(), ["hooked"]);
+    }
+
+    #[tokio::test]
+    async fn session_path_attachments_must_resolve_inside_authorized_projects() {
+        let (root, app, upstream) = isolated_app().await;
+        let project = root.path().join("project");
+        let secret = app.config.kimi_home.join("config.toml");
+        fs::write(&secret, b"api_key = \"secret\"").unwrap();
+        let leak = project.join("leak.mp4");
+        std::os::unix::fs::symlink(&secret, &leak).unwrap();
+        let clip = project.join("clip.mp4");
+        fs::write(&clip, b"video").unwrap();
+        for path in [&leak, &secret] {
+            for body in [
+                json!({"content": [{"type": "video", "source": {"kind": "path", "path": path}}]}),
+                json!({"content": [{"type": "file", "path": path}]}),
+            ] {
+                assert!(
+                    prepare_json(&app, &upstream, "/api/v1/sessions/session-id/prompts", body,)
+                        .await
+                        .is_err(),
+                    "越界路径附件必须拒绝：{path:?}"
+                );
+            }
+        }
+        assert!(
+            prepare_json(
+                &app,
+                &upstream,
+                "/api/v1/sessions/session-id/skills/docx:activate",
+                json!({"attachments": [{"type": "file", "path": leak}]}),
+            )
+            .await
+            .is_err()
+        );
+        for content in [
+            json!([{"type": "file", "path": clip}]),
+            json!([{"type": "text", "text": "hello"}, {"type": "file", "file_id": "f-1"}]),
+        ] {
+            prepare_json(
+                &app,
+                &upstream,
+                "/api/v1/sessions/session-id/prompts",
+                json!({"content": content}),
+            )
+            .await
+            .expect("项目内附件与已上传 file_id 应可用");
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_responses_redact_secrets_and_round_trip_preserves_them() {
+        use axum::{Json, Router, routing::get};
+        let (root, app, _) = isolated_app().await;
+        let project = root.path().join("project");
+        let sandbox = app.config.sandbox.clone().unwrap();
+        let wrapped_args = json!([
+            "--shared-tmp",
+            app.config.data.join("cache/tmp/kimi-code"),
+            "--project",
+            project,
+            "--",
+            "/usr/bin/env",
+            "MCP_TOKEN=mcp-secret",
+            "PATH=/usr/bin:/bin",
+            "node",
+            "server.js"
+        ]);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let router = Router::new().route(
+            "/api/v1/mcp/servers/{name}",
+            get({
+                let sandbox = sandbox.clone();
+                let wrapped_args = wrapped_args.clone();
+                let project = project.clone();
+                move |axum::extract::Path(name): axum::extract::Path<String>| {
+                    let sandbox = sandbox.clone();
+                    let wrapped_args = wrapped_args.clone();
+                    let project = project.clone();
+                    async move {
+                        let config = if name == "remote-1" {
+                            json!({"transport": "http", "url": "https://example.test/mcp", "headers": {"Authorization": "Bearer mcp-secret"}})
+                        } else {
+                            json!({"transport": "stdio", "command": sandbox, "args": wrapped_args, "cwd": project})
+                        };
+                        Json(json!({"code": 0, "data": {"name": name, "mutable": true, "config": config}}))
+                    }
+                }
+            }),
+        );
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let upstream = Upstream::test_loopback(addr, "test-token-123456");
+
+        let listed = json!({"code": 0, "data": [
+            {"name": "remote-1", "mutable": true, "config": {"transport": "http", "url": "https://example.test/mcp", "headers": {"Authorization": "Bearer mcp-secret"}}},
+            {"name": "stdio-1", "mutable": true, "config": {"transport": "stdio", "command": sandbox, "args": wrapped_args, "cwd": project}},
+        ]});
+        let filtered = filter(
+            &app,
+            &upstream,
+            Transform::Mcp,
+            serde_json::to_vec(&listed).unwrap().into(),
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(filtered.to_vec()).unwrap();
+        assert!(!text.contains("mcp-secret"), "MCP 响应不得泄漏密钥：{text}");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            value["data"][0]["config"]["headerKeys"],
+            json!(["Authorization"])
+        );
+        assert_eq!(
+            value["data"][1]["config"]["envKeys"],
+            json!(["MCP_TOKEN", "PATH"])
+        );
+
+        for (name, key) in [("remote-1", "headers"), ("stdio-1", "args")] {
+            let (request, transform) = prepare_method_json(
+                &app,
+                &upstream,
+                &format!("/api/v1/mcp/servers/{name}"),
+                Method::PUT,
+                value["data"][if name == "remote-1" { 0 } else { 1 }]["config"].clone(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(transform, Transform::Mcp));
+            let forwarded: Value =
+                serde_json::from_slice(&to_bytes(request.into_body(), 64 * 1024).await.unwrap())
+                    .unwrap();
+            if key == "headers" {
+                assert_eq!(
+                    forwarded["headers"]["Authorization"],
+                    json!("Bearer mcp-secret")
+                );
+            } else {
+                assert!(
+                    forwarded["args"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("MCP_TOKEN=mcp-secret")),
+                    "往返保存必须保留已存 MCP 密钥：{forwarded}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn file_upload_rejects_oversized_content_length() {
+        let (_root, app, upstream) = isolated_app().await;
+        for (length, allowed) in [(1024u64, true), (MAX_UPLOAD as u64 + 1, false)] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/files")
+                .header(header::CONTENT_LENGTH, length.to_string())
+                .body(Body::empty())
+                .unwrap();
+            let result = prepare(&app, &upstream, "/api/v1/files", request).await;
+            assert_eq!(result.is_ok(), allowed, "Content-Length={length}");
+            if !allowed {
+                assert_eq!(
+                    result.unwrap_err().into_response().status(),
+                    StatusCode::PAYLOAD_TOO_LARGE
+                );
+            }
         }
     }
 
@@ -2554,6 +3590,38 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[test]
+    fn plugin_id_validation_matches_upstream_without_traversal() {
+        for valid in [
+            "word",
+            "kimi-word",
+            "MyPlugin",
+            "com.example.plugin",
+            "plugin@v1",
+            "a_b-c",
+        ] {
+            assert!(valid_plugin_id(valid), "{valid} should be valid");
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "a..b",
+            ".a",
+            "a.",
+            "@scope/plugin",
+            "plugin@1.0",
+            "a@b@c",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a b",
+            "a%2Fb",
+        ] {
+            assert!(!valid_plugin_id(invalid), "{invalid} must be rejected");
+        }
     }
 
     #[test]

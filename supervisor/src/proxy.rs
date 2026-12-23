@@ -519,14 +519,29 @@ async fn forward(
             || path.starts_with("/api/v1/feedback/") && path.ends_with("/attachments")
     }) && parts.method == Method::POST;
     let body = if upload {
+        if parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|length| length > policy::MAX_UPLOAD as u64)
+        {
+            return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "上传文件过大"));
+        }
         Body::from_stream(futures_util::stream::try_unfold(
-            body.into_data_stream(),
-            |mut stream| async move {
+            (body.into_data_stream(), 0u64),
+            |(mut stream, mut total)| async move {
                 let next = timeout(Duration::from_secs(60), stream.next())
                     .await
                     .map_err(|_| std::io::Error::other("工作台上传读取超时"))?;
                 match next {
-                    Some(Ok(bytes)) => Ok(Some((bytes, stream))),
+                    Some(Ok(bytes)) => {
+                        total = total.saturating_add(bytes.len() as u64);
+                        if total > policy::MAX_UPLOAD as u64 {
+                            return Err(std::io::Error::other("工作台上传超过大小限制"));
+                        }
+                        Ok(Some((bytes, (stream, total))))
+                    }
                     Some(Err(_)) => Err(std::io::Error::other("工作台上传读取失败")),
                     None => Ok(None),
                 }
@@ -603,7 +618,7 @@ async fn forward(
                 && (raw_path.ends_with("/export")
                     || raw_path.contains("/media/")
                     || raw_path.contains("/fs/"));
-        let streaming = transform == policy::Transform::None
+        let streaming = matches!(transform, policy::Transform::None)
             && (raw_file
                 || !media_type.starts_with("application/json") && !media_type.contains("+json"));
         let body = if streaming {
@@ -618,8 +633,10 @@ async fn forward(
                 .await
                 .map_err(|_| unavailable.clone())?;
             let body = if upstream_parts.status.is_success()
-                || matches!(transform, policy::Transform::Providers)
-            {
+                || matches!(
+                    transform,
+                    policy::Transform::Providers | policy::Transform::PluginInstall(_)
+                ) {
                 policy::filter(app, upstream, transform, body).await?
             } else {
                 body
@@ -934,6 +951,7 @@ mod tests {
             data: root.path().join("data"),
             kimi_home: root.path().join("kimi"),
             binary: None,
+            binary_sha256: None,
             static_root: None,
             workspace_root: None,
             sandbox: Some("/bin/sandbox".into()),
@@ -1039,6 +1057,53 @@ mod tests {
                 .unwrap()
                 .len(),
             MAX_RESPONSE + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_upload_without_content_length_is_capped() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let completed = Arc::new(AtomicBool::new(false));
+        let router = Router::new().route(
+            "/api/v1/files",
+            axum::routing::post({
+                let completed = completed.clone();
+                move |body: Body| {
+                    let completed = completed.clone();
+                    async move {
+                        if to_bytes(body, policy::MAX_UPLOAD * 2).await.is_ok() {
+                            completed.store(true, Ordering::SeqCst);
+                        }
+                        StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let (_root, app, upstream) = http_fixture(router).await;
+        let chunks = (0..=policy::MAX_UPLOAD / (1024 * 1024))
+            .map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 1024 * 1024])));
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/files")
+            .body(Body::from_stream(futures_util::stream::iter(chunks)))
+            .unwrap();
+        let result = forward(
+            &app,
+            &upstream,
+            request,
+            "/api/v1/files",
+            policy::Transform::None,
+            None,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(result.is_err(), "超过上限的分块上传必须失败");
+        assert!(
+            !completed.load(Ordering::SeqCst),
+            "超限上传不得完整写入上游"
         );
     }
 

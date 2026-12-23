@@ -41,6 +41,8 @@ pub struct Project {
 pub struct Saved {
     #[serde(default)]
     pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_sha256: Option<String>,
     pub owner: Option<Account>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
@@ -400,6 +402,7 @@ mod tests {
             data,
             kimi_home,
             binary: None,
+            binary_sha256: None,
             static_root: None,
             workspace_root: None,
             sandbox: None,

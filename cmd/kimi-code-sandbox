@@ -10,7 +10,7 @@ sandbox_inside() {
     local root=$1 program=$2
     shift 2
     local -a projects=()
-    local source target device shared_tmp='' runtime_config canonical suite
+    local source target device shared_tmp='' runtime_config canonical suite resolv_target
     local -a runtime_paths=()
     if [[ ${1:-} == --shared-tmp ]]; then
         shared_tmp=$2
@@ -40,6 +40,17 @@ sandbox_inside() {
         fi
         mount -o remount,bind,ro "$target"
     done
+
+    # /etc/resolv.conf may symlink into /run, which is not mounted in the sandbox.
+    # Bind only its resolved file read-only rather than exposing /run sockets.
+    resolv_target=$(realpath -e /etc/resolv.conf 2>/dev/null) || fail '无法解析宿主 DNS 配置路径'
+    if [[ $resolv_target != /etc/resolv.conf ]]; then
+        target="$root$resolv_target"
+        mkdir -p -- "${target%/*}"
+        [[ -e $target ]] || touch "$target"
+        mount --bind "$resolv_target" "$target"
+        mount -o remount,bind,ro "$target"
+    fi
 
     # The same helper supplies PATH, LD_LIBRARY_PATH and allowed read-only roots
     # for the environment check and project commands. Never evaluate its output.
@@ -99,7 +110,14 @@ sandbox_inside() {
     /bin/umount -l /.oldroot
     rmdir /.oldroot
 
-    exec /usr/bin/env -i \
+    # Drop CAP_SYS_ADMIN only after every mount and pivot_root is complete: the
+    # new user namespace starts with a full bounding set, which would otherwise
+    # let sandboxed tools remount the read-only engine directory as writable.
+    exec /usr/bin/setpriv \
+        --bounding-set=-sys_admin \
+        --inh-caps=-sys_admin \
+        --ambient-caps=-sys_admin \
+        /usr/bin/env -i \
         PATH="${runtime_paths[0]}" \
         LD_LIBRARY_PATH="${runtime_paths[1]:-}" \
         HOME=/tmp/kimicode-fnos-home \

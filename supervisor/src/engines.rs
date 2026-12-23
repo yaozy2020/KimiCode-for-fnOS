@@ -36,6 +36,8 @@ pub struct Release {
     pub adaptation: Option<String>,
     #[serde(default)]
     pub download_source: Option<String>,
+    #[serde(default)]
+    pub binary_sha256: Option<String>,
 }
 
 impl Release {
@@ -162,10 +164,51 @@ pub fn resolve(base: &Config, bundled: Option<&Release>, id: &str) -> io::Result
         };
         item
     };
+    config.binary_sha256 = item.binary_sha256.clone();
     Ok(Engine {
         release: item,
         config,
     })
+}
+
+pub fn verify_binary(config: &Config) -> io::Result<()> {
+    let Some(expected) = config.binary_sha256.as_deref() else {
+        return Ok(());
+    };
+    let binary = config
+        .binary
+        .as_deref()
+        .ok_or_else(|| io::Error::other("no Kimi engine is selected"))?;
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(io::Error::other("invalid recorded engine checksum"));
+    }
+    let entry = match binary.parent() {
+        Some(dir) if dir.join("package/dist/main.mjs").is_file() => {
+            dir.join("package/dist/main.mjs")
+        }
+        _ => binary.to_path_buf(),
+    };
+    let output = std::process::Command::new("/usr/bin/sha256sum")
+        .arg(&entry)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .or_else(|_| {
+            std::process::Command::new("sha256sum")
+                .arg(&entry)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+        })?;
+    if !output.status.success() {
+        return Err(io::Error::other("failed to hash Kimi engine entry"));
+    }
+    let actual = String::from_utf8_lossy(&output.stdout);
+    let actual = actual.split_whitespace().next().unwrap_or_default();
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(io::Error::other("Kimi engine entry checksum mismatch"));
+    }
+    Ok(())
 }
 
 // Measure the logical size on one filesystem. Do not rely on cp being able to
@@ -566,6 +609,7 @@ mod tests {
             data: data.clone(),
             kimi_home: data.join("kimi"),
             binary: None,
+            binary_sha256: None,
             static_root: None,
             workspace_root: None,
             sandbox: None,
@@ -621,6 +665,46 @@ mod tests {
         );
         let legacy: Release = serde_json::from_value(serde_json::json!({"id":"2.8.1-o1-node", "version":"2.8.1", "device_login":false, "source":"official", "runtime":"node"})).unwrap();
         assert!(!legacy.worktrees_supported());
+    }
+
+    #[test]
+    fn verify_binary_rejects_tampered_npm_and_native_entries() {
+        let (_root, mut config) = fixture().unwrap();
+        let sha256 = |path: &Path| {
+            let output = std::process::Command::new("/usr/bin/sha256sum")
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+
+        let engines_dir = root(&config).unwrap();
+        let npm_dir = engines_dir.join("2.10.1-o1-node");
+        let main = npm_dir.join("package/dist/main.mjs");
+        write(&main, "console.log('ok')\n");
+        write(&npm_dir.join("kimi"), "#!/bin/sh\n");
+        config.binary = Some(npm_dir.join("kimi"));
+        config.binary_sha256 = Some(sha256(&main));
+        assert!(config.command().is_ok());
+        write(&main, "console.log('tampered')\n");
+        assert!(config.command().is_err(), "npm 入口被篡改后必须拒绝启动");
+
+        let native_dir = engines_dir.join("2.10.1-o1-native");
+        let binary = native_dir.join("kimi");
+        write(&binary, "native-binary");
+        config.binary = Some(binary.clone());
+        config.binary_sha256 = Some(sha256(&binary));
+        assert!(config.command().is_ok());
+        write(&binary, "tampered-native");
+        assert!(config.command().is_err(), "原生引擎被篡改后必须拒绝启动");
+        config.binary_sha256 = Some("not-a-sha256".into());
+        assert!(config.command().is_err());
     }
 
     #[tokio::test]

@@ -21,6 +21,7 @@ pub struct Config {
     pub data: PathBuf,
     pub kimi_home: PathBuf,
     pub binary: Option<PathBuf>,
+    pub binary_sha256: Option<String>,
     pub static_root: Option<PathBuf>,
     pub workspace_root: Option<PathBuf>,
     pub sandbox: Option<PathBuf>,
@@ -110,6 +111,7 @@ impl Config {
             data,
             kimi_home,
             binary,
+            binary_sha256: None,
             static_root,
             workspace_root,
             sandbox,
@@ -139,6 +141,7 @@ impl Config {
             .binary
             .as_deref()
             .ok_or_else(|| invalid("no Kimi engine is selected"))?;
+        crate::engines::verify_binary(self)?;
         let mut command = Command::new(binary);
         command.env_clear();
         if let Some(cache) = env::var_os("KIMI_CODE_CACHE_DIR") {

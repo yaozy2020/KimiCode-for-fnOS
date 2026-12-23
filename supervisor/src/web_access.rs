@@ -29,6 +29,7 @@ const COOKIE: &str = "kimicode_web_session";
 const SESSION_TTL: Duration = Duration::from_secs(4 * 60 * 60);
 const LOGIN_TTL: Duration = Duration::from_secs(10 * 60);
 const LIMIT: usize = 128;
+const MAX_CHALLENGES_PER_IP: usize = 16;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -609,14 +610,18 @@ async fn page(
     let csrf = random_token().map_err(|_| unavailable("无法创建登录验证，请稍后重试"))?;
     let mut state = app.web_access.0.lock().await;
     state.expire();
-    if state.challenges.len() >= LIMIT
-        && let Some(oldest) = state
-            .challenges
-            .iter()
-            .min_by_key(|(_, (at, _))| *at)
-            .map(|(key, _)| key.clone())
-    {
-        state.challenges.remove(&oldest);
+    // Never evict an unexpired challenge: a flood of GET /_login must not
+    // invalidate a legitimate user's in-flight login form.
+    let peer_challenges = state
+        .challenges
+        .values()
+        .filter(|(_, ip)| *ip == peer)
+        .count();
+    if peer_challenges >= MAX_CHALLENGES_PER_IP || state.challenges.len() >= LIMIT {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "登录页面请求过多，请稍后重试",
+        ));
     }
     state
         .challenges
@@ -666,10 +671,10 @@ async fn login(
     if !state.settings.auth_enabled {
         return Ok(Redirect::to("/app/kimicode/web/").into_response());
     }
-    if !state
+    if state
         .challenges
         .remove(&login.csrf)
-        .is_some_and(|(_, ip)| ip == peer.ip())
+        .is_none_or(|(_, ip)| ip != peer.ip())
     {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -787,6 +792,7 @@ mod tests {
             data,
             kimi_home,
             binary: None,
+            binary_sha256: None,
             static_root: None,
             workspace_root: None,
             sandbox: None,
@@ -1226,6 +1232,98 @@ mod tests {
             router.oneshot(blocked).await.unwrap().status(),
             StatusCode::TOO_MANY_REQUESTS
         );
+    }
+
+    #[tokio::test]
+    async fn login_challenge_flood_never_evicts_unexpired_challenges() {
+        let (_root, app) = app(secured()).await;
+        let router = router(app.clone());
+        let from = |ip: &str| {
+            let mut req = request(LOGIN, None);
+            req.extensions_mut().insert(ConnectInfo(
+                format!("{ip}:12345").parse::<SocketAddr>().unwrap(),
+            ));
+            req
+        };
+        let response = router.clone().oneshot(from("192.168.10.50")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            to_bytes(response.into_body(), 16384)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let csrf = html
+            .split("name=\"csrf\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let mut accepted = 0;
+        for _ in 0..40 {
+            let status = router
+                .clone()
+                .oneshot(from("192.168.10.66"))
+                .await
+                .unwrap()
+                .status();
+            if status == StatusCode::OK {
+                accepted += 1;
+            } else {
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            }
+        }
+        assert_eq!(accepted, MAX_CHALLENGES_PER_IP);
+        assert!(
+            app.web_access.0.lock().await.challenges.contains_key(&csrf),
+            "单一来源刷登录页不得挤掉其它用户的有效挑战"
+        );
+
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("password", "fnos-test-pass")
+            .append_pair("csrf", &csrf)
+            .append_pair("next", "/app/kimicode/web/")
+            .finish();
+        let mut submit = from("192.168.10.50");
+        *submit.method_mut() = Method::POST;
+        submit.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        *submit.body_mut() = Body::from(body);
+        let response = router.clone().oneshot(submit).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert!(response.headers().contains_key(header::SET_COOKIE));
+
+        for octet in 1..=8u8 {
+            for _ in 0..MAX_CHALLENGES_PER_IP {
+                let status = router
+                    .clone()
+                    .oneshot(from(&format!("192.168.10.{octet}")))
+                    .await
+                    .unwrap()
+                    .status();
+                assert!(matches!(
+                    status,
+                    StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
+                ));
+            }
+        }
+        let len = app.web_access.0.lock().await.challenges.len();
+        assert!(len <= LIMIT);
+        let status = router
+            .oneshot(from("192.168.10.99"))
+            .await
+            .unwrap()
+            .status();
+        if len == LIMIT {
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(app.web_access.0.lock().await.challenges.len(), LIMIT);
+        }
     }
 
     #[test]

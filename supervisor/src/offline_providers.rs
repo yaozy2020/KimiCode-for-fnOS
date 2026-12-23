@@ -1084,6 +1084,7 @@ mod tests {
             data,
             kimi_home,
             binary: None,
+            binary_sha256: None,
             static_root: None,
             workspace_root: None,
             sandbox: None,
