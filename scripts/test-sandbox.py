@@ -41,6 +41,29 @@ class SandboxTest(unittest.TestCase):
                              f'stdout={result.stdout!r} stderr={result.stderr!r}')
             self.assertEqual((project / 'sentinel').read_text(), 'updated')
 
+    def test_sandbox_reads_host_dns_resolv_conf_readonly(self):
+        host_resolv = Path('/etc/resolv.conf').resolve(strict=True).read_bytes()
+        self.assertTrue(host_resolv.strip())
+        with tempfile.TemporaryDirectory(prefix='.sandbox-test-', dir=ROOT) as tmp:
+            root = Path(tmp)
+            project = root / 'project'
+            cache = root / 'cache'
+            project.mkdir()
+            cache.mkdir()
+            (project / 'expected-resolv').write_bytes(host_resolv)
+            result = subprocess.run(
+                [SANDBOX, '--project', project, '--', '/bin/sh', '-c',
+                 'test -f /etc/resolv.conf && test -f "$(readlink -f /etc/resolv.conf)" && '
+                 'test "$(cat /etc/resolv.conf)" = "$(cat "$1")" && '
+                 'python3 -c "import socket; socket.getaddrinfo(\'localhost\', None)" && '
+                 '! sh -c \'printf x >> /etc/resolv.conf\'',
+                 'probe', project / 'expected-resolv'],
+                env={'PATH': '/usr/bin:/bin', 'KIMI_CODE_CACHE_DIR': str(cache)},
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, 0,
+                             f'stdout={result.stdout!r} stderr={result.stderr!r}')
+
     def test_shared_kimi_tmp_survives_environment_restarts(self):
         with tempfile.TemporaryDirectory(prefix='.sandbox-test-', dir=ROOT) as tmp:
             root = Path(tmp)
@@ -70,6 +93,37 @@ class SandboxTest(unittest.TestCase):
             self.assertEqual(
                 (shared / 'attachments' / 'report.md').read_text(), 'report-body',
             )
+
+    def test_engine_directory_cannot_be_remounted_writable(self):
+        with tempfile.TemporaryDirectory(prefix='.sandbox-remount-', dir=ROOT) as tmp:
+            root = Path(tmp)
+            project = root / 'project'
+            cache = root / 'cache'
+            engine = root / 'engines' / '2.10.1-o1-node'
+            (engine / 'package' / 'dist').mkdir(parents=True)
+            project.mkdir()
+            cache.mkdir()
+            (engine / 'package' / 'dist' / 'main.mjs').write_text('// engine entry\n')
+            launcher = engine / 'kimi'
+            launcher.write_text('#!/bin/sh\nexec /bin/sh "$@"\n')
+            launcher.chmod(0o755)
+            probe = (
+                'python3 -c \'import sys; caps=[int(l.split()[1],16) for l in '
+                'open("/proc/self/status") if l.startswith(("CapEff:","CapBnd:","CapPrm:","CapInh:","CapAmb:"))]; '
+                'sys.exit(1 if any(c & (1 << 21) for c in caps) else 0)\' && '
+                '! mount -o remount,bind,rw "$1" && '
+                '! unshare --user --map-root-user --mount mount -o remount,bind,rw "$1" && '
+                '! touch "$1/.rw-probe" && printf ok > "$2/allowed"'
+            )
+            result = subprocess.run(
+                [SANDBOX, '--project', project, '--', launcher, '-c', probe, 'probe', engine, project],
+                env={'PATH': '/usr/bin:/bin', 'KIMI_CODE_CACHE_DIR': str(cache)},
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, 0,
+                             f'stdout={result.stdout!r} stderr={result.stderr!r}')
+            self.assertEqual((project / 'allowed').read_text(), 'ok')
+            self.assertFalse((engine / '.rw-probe').exists())
 
     @unittest.skipUnless(any(Path('/').glob('vol*/@appcenter/python3*/bin/python3')), 'fnOS Python suite is absent')
     def test_fnos_python_and_pip_reuse_readonly_runtime(self):

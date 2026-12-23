@@ -17,6 +17,7 @@ import audit
 
 SCRIPTS = Path(__file__).resolve().parent
 ARCHIVED = {
+    '63f67b308b38c55b7ce1506dfa155388c6759479de53a006823bc785b0d28ee0': ('1.3.0', '2.10.1'),
     '4445bf1fef53377e2fff5fcb1da5faf8c0646c0b2c1b69bf045e37d852173d9c': ('1.2.9', '2.10.1'),
     '47fa5d7a43f96cbdb700887c816a34a86044c90d24ea7ace0b3ac0afd97bb3e6': ('1.2.8', '2.10.1'),
     '9af167143a6a5e4853eb082662db02b08d3bd46e68900284bb5392cb777d7c91': ('1.2.7', '2.10.1'),

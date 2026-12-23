@@ -40,7 +40,7 @@ def native_web(origin, request, project, password):
     settings = json.loads(request('/api/web-access'))
     lan = f"http://127.0.0.1:{settings['listening_port']}"
     with candidate.sync_playwright() as tool:
-        browser = tool.chromium.launch(executable_path='/usr/bin/chromium', args=['--no-sandbox'])
+        browser = candidate.launch_browser(tool,args=['--no-sandbox', '--lang=zh-CN'])
         try:
             admin = browser.new_page(viewport={'width':320,'height':780}, extra_http_headers=candidate.HEADERS)
             admin.goto(origin + '/app/kimicode/#overview')
@@ -139,7 +139,7 @@ def check(root, target, scenario):
             shots = candidate.SCREENSHOTS
             shots.mkdir(parents=True, exist_ok=True)
             with candidate.sync_playwright() as playwright:
-                browser = playwright.chromium.launch(executable_path='/usr/bin/chromium', args=['--no-sandbox'])
+                browser = candidate.launch_browser(playwright,args=['--no-sandbox', '--lang=zh-CN'])
                 try:
                     page = browser.new_page(viewport={'width': 320, 'height': 780}, extra_http_headers=candidate.HEADERS)
                     page.goto(origin + '/app/kimicode/#providers')
@@ -176,7 +176,7 @@ def check(root, target, scenario):
                 tool = next(tool for tool in result['sandbox'] if tool['id'] == key)
                 assert tool['available'], key
             with candidate.sync_playwright() as playwright:
-                browser = playwright.chromium.launch(executable_path='/usr/bin/chromium', args=['--no-sandbox'], headless=True)
+                browser = candidate.launch_browser(playwright,args=['--no-sandbox', '--lang=zh-CN'], headless=True)
                 try:
                     for scheme in ['light', 'dark']:
                         context = browser.new_context(viewport={'width':390,'height':844}, color_scheme=scheme, extra_http_headers=candidate.HEADERS)
@@ -361,7 +361,7 @@ def check(root, target, scenario):
                               '    print(json.dumps({"error":{"code":"network_error","stage":"metadata"}}))\n' +
                               '    sys.exit(1)\n')
             with candidate.sync_playwright() as playwright:
-                browser = playwright.chromium.launch(executable_path='/usr/bin/chromium', args=['--no-sandbox'], headless=True)
+                browser = candidate.launch_browser(playwright,args=['--no-sandbox', '--lang=zh-CN'], headless=True)
                 try:
                     page = browser.new_page(viewport={'width':390, 'height':844}, extra_http_headers=candidate.HEADERS)
                     page.goto(origin + '/app/kimicode/#configuration')

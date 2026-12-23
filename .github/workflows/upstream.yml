@@ -62,7 +62,7 @@ jobs:
           corepack enable
           mkdir -p "$RUNNER_TEMP/fnpack"
           python3 tools/resolve-fnpack.py "$RUNNER_TEMP/fnpack"
-          python3 -m pip install playwright websocket-client
+          python3 -m pip install playwright==1.65.2 websocket-client==1.9.2
           # The service's clean PATH and executor both need a real Node binary under /usr.
           sudo install -m 755 "$(command -v node)" /usr/local/bin/node
           command -v google-chrome

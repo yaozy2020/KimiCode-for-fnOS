@@ -22,9 +22,16 @@ test('启用版本且没有工作区时进入授权步骤', () => {
   assert.equal(getSetupStep(state({ projects: [] })), 1)
 })
 
-test('授权失效或目录不可写时返回授权步骤', () => {
+test('全部授权失效或目录不可写时返回授权步骤', () => {
   assert.equal(getSetupStep(state({ projects: [{ ...project, authorized: false }] })), 1)
   assert.equal(getSetupStep(state({ projects: [{ ...project, writable: false }] })), 1)
+})
+
+test('仍有有效工作区时不因单个失效目录退回授权引导', () => {
+  const partial = [project, { ...project, path: '/vol1/missing', writable: false }]
+  assert.equal(getSetupStep(state({ projects: partial, service: 'stopped' })), 2)
+  assert.equal(getSetupStep(state({ projects: partial, service: 'running' })), null)
+  assert.equal(getSetupStep(state({ projects: partial, service: 'stopped', setup_completed: true })), null)
 })
 
 test('工作区就绪但服务未运行时进入启动步骤', () => {

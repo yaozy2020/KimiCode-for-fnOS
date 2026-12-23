@@ -50,6 +50,8 @@ rust_sha=$(sha256sum -- "$rust_binary")
 rust_sha=${rust_sha%% *}
 
 printf '%s\n' '构建 Vue 管理页 …'
+# 发布构建只允许使用 package-lock.json 钉住的共享层 tarball，忽略开发态本地覆盖。
+unset KIMICODE_SHARED_LAYER_LOCAL
 # 管理页展示的外壳版本以 app/manifest 为准；Vite 会把 VITE_ 前缀的环境变量注入 import.meta.env。
 app_version=$(awk -F= '$1 ~ /^version[[:blank:]]*$/ { gsub(/[[:blank:]]/, "", $2); print $2 }' "$project/app/manifest")
 [[ $app_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || fail 'app/manifest 缺少合法的 version。'

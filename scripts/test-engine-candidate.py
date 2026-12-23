@@ -38,6 +38,21 @@ WELCOME_WARNING_JS=("() => (document.body ? document.body.innerText : '')"
                     "'Realtime connection error','KIMI_CODE_GLOBAL_SEARCH','KIMI_CODE_SEARCH_'].some(word => line.includes(word))).slice(0, 4)")
 
 
+def launch_browser(playwright, **kwargs):
+    # Admin selectors in these suites target the zh-CN UI. Playwright creates
+    # fresh contexts with an en-US default even when Chromium is launched with
+    # --lang=zh-CN, so pin the context locale unless a test overrides it.
+    args = kwargs.pop('args', ['--no-sandbox', '--lang=zh-CN'])
+    browser = playwright.chromium.launch(executable_path='/usr/bin/chromium', args=args, **kwargs)
+    for method_name in ('new_page', 'new_context'):
+        original = getattr(browser, method_name)
+        def localized(*args, _original=original, **call_kwargs):
+            call_kwargs.setdefault('locale', 'zh-CN')
+            return _original(*args, **call_kwargs)
+        setattr(browser, method_name, localized)
+    return browser
+
+
 def sanitize(text):
     # Assertion messages must never carry credential-shaped material or full
     # URL queries; long opaque strings and bearer values are redacted first.
@@ -318,6 +333,25 @@ def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
     page.evaluate("document.getElementById('fnos-unrelated-mutation').remove()")
     assert page.locator('input.file-input-hidden[type="file"]').count()==1,'native upload input must remain available'
     editor=page.locator('[contenteditable=true]').first
+    # Trust prompts can mount after the composer or appear once per project.
+    # Playwright stops consulting locator handlers once an action is already
+    # retrying an inert target, so settle every prompt before filling.
+    settle_deadline=time.monotonic()+15
+    quiet_until=time.monotonic()+1.5
+    while time.monotonic()<settle_deadline:
+        node=page.query_selector('.ui-dialog__overlay')
+        if node and node.is_visible():
+            accept_test_project(page)
+            quiet_until=time.monotonic()+1.5
+            continue
+        skip=page.get_by_role('button',name=re.compile('^(Skip|跳过)$'))
+        if skip.count() and skip.first.is_visible():
+            skip.first.click()
+            quiet_until=time.monotonic()+1.5
+            continue
+        if time.monotonic()>=quiet_until and not editor.evaluate('el => !!el.closest("[inert]")'):
+            break
+        page.wait_for_timeout(100)
     editor.fill('workspace visibility probe')
     assert not page.get_by_text('Project host',exact=True).is_visible(),'editing must not open the new-project dialog'
     editor.fill('')
@@ -445,7 +479,7 @@ def check_project_picker(origin, project, request):
     for directory in (child, fresh):
         directory.mkdir(exist_ok=True)
     with sync_playwright() as tool, InjectProxy(urlsplit(origin).netloc) as proxy:
-        browser = tool.chromium.launch(executable_path='/usr/bin/chromium', args=['--no-sandbox'])
+        browser = launch_browser(tool,args=['--no-sandbox', '--lang=zh-CN'])
         page = browser.new_page()
         page.set_default_timeout(10000)
         trust = page.get_by_role('dialog').filter(has_text=re.compile('Trust this project|信任此项目'))
@@ -510,18 +544,36 @@ def check_project_picker(origin, project, request):
             else:
                 dialog.accept()
         page.on('dialog', confirm_restart)
+        responses = []
+        page.on('response', lambda response: responses.append(response.status)
+                if response.url.endswith('/api/plugin/fnos/projects') else None)
         with page.expect_event('dialog'):
             submit.click()
         assert str(fresh) in confirmations[0] and '重启' in confirmations[0]
         assert before == request('/api/plugin/fnos/state')['paths']
-        with page.expect_navigation(wait_until='domcontentloaded', timeout=45000):
+        with page.expect_response(lambda response: response.url.endswith('/api/plugin/fnos/projects') and response.request.method == 'POST', timeout=45000):
             submit.click()
+        assert responses == [204], responses
+        deadline = time.time() + 45
+        items = []
+        while time.time() < deadline:
+            if request('/api/plugin/fnos/state')['paths'] == before + [str(fresh)]:
+                items = request('/web/instance/' + instance + '/api/v1/workspaces')['data']['items']
+                if any(item['root'] == str(fresh) for item in items):
+                    break
+            time.sleep(.1)
         current = page.locator('meta[name="fnos-instance"]').get_attribute('content')
-        assert current and current != instance
+        assert current == instance, (current, instance)
+        assert request('/api/status')['service'] == 'running'
+        plugin = request('/api/plugin/fnos/state')
+        assert plugin['instance'] == instance and plugin['paths'] == before + [str(fresh)], plugin
+        page.locator('.we-panel').wait_for(state='hidden', timeout=45000)
         page.get_by_text('Picker project', exact=True).first.wait_for()
-        assert request('/api/plugin/fnos/state')['paths'] == before + [str(fresh)]
         items = request('/web/instance/' + current + '/api/v1/workspaces')['data']['items']
         assert [(item['name'], item['additional_dirs']) for item in items if item['root'] == str(fresh)] == [('Picker project', [str(project)])]
+        for item in items:
+            if item['root'] == str(child):
+                request('/web/instance/' + current + '/api/v1/workspaces/' + item['id'], method='DELETE')
         browser.close()
     request('/api/project', {'path': str(fresh)}, method='DELETE', expected=204)
     print('Project picker passed panel reuse, nested paths, refusal, restart confirmation and project recovery.', flush=True)
@@ -535,7 +587,7 @@ def check_workspace_renewal(root, target):
     for directory in (project, other, data / 'cache'):
         directory.mkdir(parents=True)
     with server(root, target, data_root=data) as origin, sync_playwright() as tool:
-        browser = tool.chromium.launch(executable_path='/usr/bin/chromium', args=['--no-sandbox'])
+        browser = launch_browser(tool,args=['--no-sandbox', '--lang=zh-CN'])
         page = browser.new_page(extra_http_headers=HEADERS)
         panel = origin + '/app/kimicode/'
         api = panel + 'api/project'
@@ -592,8 +644,10 @@ def check_workspace_renewal(root, target):
         page.reload()
         page.get_by_text('已授权工作区', exact=True).wait_for()
         assert posts == [{'path': str(project), 'renew_only': True}]
-        assert page.request.get(panel + 'api/status').json()['projects'] == [
+        status_after = page.request.get(panel + 'api/status').json()
+        assert status_after['projects'] == [
             {'path': str(path), 'authorized': True, 'writable': True} for path in (project, other)]
+        assert status_after['service'] == 'stopped', status_after
         page.route('**/app-auth/pick-shared-file?*', redirect)
         page.get_by_role('button', name='从飞牛选择目录').click()
         page.wait_for_function('path => document.querySelector("#project-path")?.value === path',
@@ -692,7 +746,7 @@ def check_plugin_entry(page, mobile):
 def check_mobile_resume(origin, project, sid, api, restart):
     """Keep a phone tab open while the desktop changes a file and restarts Kimi."""
     with InjectProxy(urlsplit(origin).netloc) as proxy, sync_playwright() as tool:
-        browser = tool.chromium.launch(executable_path='/usr/bin/chromium', args=['--no-sandbox'])
+        browser = launch_browser(tool,args=['--no-sandbox', '--lang=zh-CN'])
         desktop = browser.new_page()
         desktop.set_default_timeout(12000)
         desktop_trust = desktop.get_by_role('dialog').filter(has_text=re.compile('Trust this project|信任此项目'))
@@ -887,7 +941,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             if not a2a_prompt_key and hold:
                 with InjectProxy(urlsplit(origin).netloc) as proxy:
                     with sync_playwright() as tool:
-                        browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+                        browser=launch_browser(tool,args=['--no-sandbox', '--lang=zh-CN'])
                         hold_welcome(browser.new_page(),proxy,projects)
                         browser.close()
                 # 不带 Sec-Fetch-* 的浏览器：写操作只能靠令牌放行，实时连接同理。
@@ -920,7 +974,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 conn.close()
                 with InjectProxy(urlsplit(origin).netloc,strip_fetch_metadata=True) as proxy:
                     with sync_playwright() as tool:
-                        browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+                        browser=launch_browser(tool,args=['--no-sandbox', '--lang=zh-CN'])
                         hold_welcome(browser.new_page(),proxy,projects)
                         browser.close()
                 print('Writes and the live connection passed without Sec-Fetch metadata, using the CSRF token.',flush=True)
@@ -932,7 +986,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             assert settings['auth_enabled'] is False and settings['password_configured'] is False
             request('/api/service/stop',{},expected=204)
             with sync_playwright() as tool:
-                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+                browser=launch_browser(tool,args=['--no-sandbox', '--lang=zh-CN'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':390,'height':844})
                 page.goto(origin+'/app/kimicode/#overview')
                 page.locator('#web-access-listen').wait_for()
@@ -993,7 +1047,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             request('/api/web-access',{'enabled':True,'port':5494,'auth_enabled':True,'password':'fnos-web-test-pass'},expected=409)
             request('/api/service/stop',{},expected=204)
             with sync_playwright() as tool:
-                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+                browser=launch_browser(tool,args=['--no-sandbox', '--lang=zh-CN'])
                 admin=browser.new_context(extra_http_headers=HEADERS,viewport={'width':390,'height':844})
                 page=admin.new_page();page.goto(origin+'/app/kimicode/#overview')
                 page.locator('#web-access-enabled').wait_for()
@@ -1015,7 +1069,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             assert_unauthorized_ws(api)
             log_in('wrong-web-pass',expected=401)
             with sync_playwright() as tool:
-                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+                browser=launch_browser(tool,args=['--no-sandbox', '--lang=zh-CN'])
                 visitor=browser.new_context(viewport={'width':390,'height':844})
                 workbench=visitor.new_page();sockets=[];failures=[]
                 def track(ws):
@@ -1068,7 +1122,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             direct('/app/kimicode'+api+'/meta',cookie=replacement)
             request('/api/service/stop',{},expected=204)
             with sync_playwright() as tool:
-                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+                browser=launch_browser(tool,args=['--no-sandbox', '--lang=zh-CN'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':390,'height':844})
                 page.goto(origin+'/app/kimicode/#overview');page.locator('#web-access-enabled').uncheck()
                 page.get_by_role('button',name='保存访问设置',exact=True).click()
@@ -1119,7 +1173,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 ratio=contrast_ratio(boundary,values['--token-bg'])
                 assert ratio>=3,('--line-strong',ratio,boundary,values['--token-bg'])
             with sync_playwright() as tool:
-                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+                browser=launch_browser(tool,args=['--no-sandbox', '--lang=zh-CN'])
                 context=browser.new_context(extra_http_headers=HEADERS,viewport={'width':1440,'height':900},color_scheme='dark')
                 page=context.new_page()
                 for section,title in (('overview','服务概览'),('configuration','服务版本'),('authorization','项目授权'),
@@ -1185,6 +1239,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 page.reload();page.get_by_role('heading',name='外观',exact=True,level=2).wait_for()
                 assert page.locator('input[name="theme"][value="system"]').is_checked()
                 assert page.evaluate('document.documentElement.dataset.theme')=='dark'
+                page.locator('input[name="theme"][value="light"]').check()
                 page.locator('input[name="theme"][value="system"]').check()
                 assert page.evaluate("localStorage.getItem('kimicode.theme')") in ('system',None)
                 context.close()
@@ -1201,7 +1256,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
         def provider_ui(api):
             model_provider=ModelProvider()
             with sync_playwright() as tool:
-                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                browser=launch_browser(tool,headless=True,args=['--no-sandbox', '--lang=zh-CN'])
                 context=browser.new_context(extra_http_headers=HEADERS,viewport={'width':1440,'height':900},color_scheme='light')
                 page=context.new_page();page.goto(origin+'/app/kimicode/#providers')
                 page.get_by_role('button',name='新增供应商',exact=True).first.click()
@@ -1251,7 +1306,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 assert model['capabilities']==['tool_use','thinking','dynamically_loaded_tools'] and model['support_efforts']==['low','high','max'],model
                 discovered=next(item for item in models if item['model']=='fnos-test-provider/discovered-model')
                 assert discovered['max_context_size']==256000,discovered
-                page.get_by_role('button',name='配置',exact=True).click()
+                page.get_by_role('button',name='编辑',exact=True).click()
                 page.locator('#provider-base-url').fill(model_provider.base+'/v2')
                 assert page.locator('#provider-api-key').input_value()==''
                 page.get_by_role('button',name='获取模型',exact=True).click()
@@ -1275,7 +1330,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 assert model['capabilities']==['tool_use','thinking'] and model['support_efforts']==['low','high'],model
                 assert any(item['model']=='fnos-test-provider/third-model' for item in models),models
                 assert model_provider.paths==['/v1/models','/v2/models'],model_provider.paths
-                page.reload();page.get_by_role('button',name='配置',exact=True).click()
+                page.reload();page.get_by_role('button',name='编辑',exact=True).click()
                 manual=page.locator('.provider-model').first
                 assert not manual.locator('[id$="-dynamically_loaded_tools"]').is_checked()
                 assert not manual.locator('[id$="-effort-max"]').is_checked()
@@ -1291,7 +1346,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 context.close()
                 context=browser.new_context(extra_http_headers=HEADERS,viewport={'width':375,'height':812},color_scheme='dark',device_scale_factor=2,is_mobile=True,has_touch=True)
                 page=context.new_page();page.goto(origin+'/app/kimicode/#providers')
-                page.get_by_role('button',name='配置',exact=True).click()
+                page.get_by_role('button',name='编辑',exact=True).click()
                 page.locator('.provider-advanced > summary').first.wait_for()
                 assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'),'provider form must not overflow a 375px viewport'
                 assert page.evaluate("parseFloat(getComputedStyle(document.documentElement).scrollPaddingBottom) >= 80"),'mobile navigation must leave focus scroll space'
@@ -1311,14 +1366,29 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
 
         def plugin_focus_ui():
             with sync_playwright() as tool:
-                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                browser=launch_browser(tool,headless=True,args=['--no-sandbox', '--lang=zh-CN'])
                 page=browser.new_page()
                 html='<!doctype html><html><head><title>fnOS plugin focus probe</title></head><body><div class="sidebar-actions"></div><div class="toolbar-left"><input class="file-input-hidden" type="file"></div></body></html>'
                 page.route('**/__plugin-focus',lambda route:route.fulfill(status=200,content_type='text/html',body=html))
                 paths=['/示例/'+('长目录名'*16)+str(i) for i in range(7)]
                 page.route('**/api/plugin/fnos/state',lambda route:route.fulfill(json={'authorized':bool(paths),'paths':paths}))
+                page.route('**/api/csrf',lambda route:route.fulfill(json={'token':'probe-csrf-token','expires_in':1800}))
                 page.goto(origin+'/__plugin-focus')
                 page.add_script_tag(path=str(target/'www/plugins/fnos/client.js'))
+                captured={}
+                def capture_csrf(route):
+                    captured[route.request.url]=route.request.headers
+                    route.fulfill(status=200,json={'ok':True})
+                page.route('**/__csrf-probe**',capture_csrf)
+                page.evaluate('''async () => {
+                  await fetch('/__csrf-probe-admin', {method: 'POST'})
+                  await fetch('/app/kimicode/web/instance/probe/api/v1/__csrf-probe-wb', {method: 'POST'})
+                  await fetch('/app/kimicode/api/plugin/fnos/__csrf-probe-plugin', {method: 'POST'})
+                }''')
+                assert 'x-kimicode-csrf' not in captured[origin+'/__csrf-probe-admin'],captured
+                assert captured[origin+'/app/kimicode/web/instance/probe/api/v1/__csrf-probe-wb'].get('x-kimicode-csrf')=='probe-csrf-token'
+                assert captured[origin+'/app/kimicode/api/plugin/fnos/__csrf-probe-plugin'].get('x-kimicode-csrf')=='probe-csrf-token'
+                page.unroute('**/__csrf-probe**',capture_csrf)
                 button=page.get_by_role('button',name='从 NAS 选择',exact=True)
                 button.wait_for(state='visible');button.focus()
                 assert page.evaluate("document.activeElement === document.querySelector('.fnos-nas-button')")
@@ -1365,7 +1435,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             },expected=201)
             assert created['code']==0,created
             with sync_playwright() as tool:
-                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                browser=launch_browser(tool,headless=True,args=['--no-sandbox', '--lang=zh-CN'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1280,'height':900})
                 page.goto(origin+'/app/kimicode/#providers')
                 pending_details=[]
@@ -1374,7 +1444,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                     else:route.continue_()
                 page.route('**/api/providers/noop-provider',delay_detail)
                 row=page.locator('.provider-row').filter(has_text='noop-provider')
-                row.get_by_role('button',name='配置',exact=True).click()
+                row.get_by_role('button',name='编辑',exact=True).click()
                 page.get_by_role('button',name='新增供应商',exact=True).first.click()
                 page.locator('#provider-id').fill('draft-preserved')
                 pending_details.pop().continue_()
@@ -1405,7 +1475,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 page.get_by_role('button',name='取消',exact=True).click()
 
                 row=page.locator('.provider-row').filter(has_text='noop-provider')
-                row.get_by_role('button',name='配置',exact=True).click()
+                row.get_by_role('button',name='编辑',exact=True).click()
                 page.get_by_role('button',name='删除供应商',exact=True).click()
                 deleted=[]
                 def delay_save(route):
@@ -1517,9 +1587,12 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             saved=next(item for item in listed if item['name']=='candidate-stdio')
             assert saved['config']['command']==str(root/'cmd/kimi-code-sandbox'),saved
             assert saved['config']['args'][-2:]==['node','server.js'],saved
-            assert not saved['config'].get('env') and 'FNOS_MCP_TEST=synthetic-value' in saved['config']['args'],saved
+            assert not saved['config'].get('env') and 'FNOS_MCP_TEST=synthetic-value' not in json.dumps(saved),saved
+            assert saved['config']['envKeys']==['FNOS_MCP_TEST'] and 'FNOS_MCP_TEST' in saved['config']['args'],saved
             updated=request(api+'/mcp/servers/candidate-stdio',saved['config'],method='PUT')
             assert updated['code']==0,updated
+            stored_mcp=(root/'private'/'kimi'/'mcp.json').read_text()
+            assert 'FNOS_MCP_TEST=synthetic-value' in stored_mcp,'redacted MCP round-trip must preserve stored env'
             invalid=server|{'command':str(root/'cmd/kimi-code-sandbox'),'args':['--project','/outside','--','/bin/true']}
             request(api+'/mcp/servers',invalid,expected=403)
             request(api+'/mcp/servers::test',{'server':invalid},expected=403)
@@ -1529,7 +1602,9 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
 
             assert request(api+'/remote-control')['code']==0
             assert request(api+'/remote-control',{'enabled':False})['code']==0
+            request(api+'/remote-control',{'enabled':True},expected=403)
             request(api+'/remote-control',{'enabled':'yes'},expected=403)
+            request(api+'/oauth/logout',{},expected=403)
             request(api+'/feedback/1/attachments/session',{'session_id':'missing'},expected=403)
 
             global_agents=root/'private'/'kimi'/'AGENTS.md'
@@ -1550,12 +1625,20 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             request(service+'/openapi.json',{},expected=405)
             assert request(api+'/hosts:ssh-hosts')['code']==0
             assert request(api+'/hosts:connect',{'id':'not-configured'})['code']!=0
-            assert request(api+'/hosts:copy-providers',{'id':'not-configured'})['code']!=0
+            request(api+'/hosts:copy-providers',{'id':'not-configured'},expected=403)
             request(api+'/hosts/not-configured/proxy/api/v1/config',{},expected=403)
             for route in ('/feedback','/feedback/session-archives','/feedback/1/attachments/session'):
                 request(api+route,{'session_id':'not-owned'},expected=403)
             request(api+f'/sessions/{sid}/fs:read',{'path':'sentinel','allow_external_symlinks':True},expected=403)
             request(api+f'/sessions/{sid}/fs/sentinel:download?allow_external_symlinks=true',expected=403)
+            leak=project/'leak.mp4'
+            if leak.exists() or leak.is_symlink(): leak.unlink()
+            leak.symlink_to(root/'private'/'kimi'/'config.toml')
+            try:
+                request(api+f'/sessions/{sid}/prompts',{'content':[{'type':'video','source':{'kind':'path','path':str(leak)}}]},expected=403)
+                request(api+f'/sessions/{sid}/prompts',{'content':[{'type':'file','path':str(leak)}]},expected=403)
+            finally:
+                leak.unlink()
             nested=project/'native-subproject';nested.mkdir();(nested/'child.txt').write_text('nested workspace')
             added=request(api+'/workspaces',{'root':str(nested)})
             assert added['code']==0,added
@@ -1647,7 +1730,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
 
         def a2a_ui(api,base,prompt_key=False):
             with sync_playwright() as tool:
-                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                browser=launch_browser(tool,headless=True,args=['--no-sandbox', '--lang=zh-CN'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1440,'height':900})
                 page.goto(origin+'/app/kimicode/#providers')
                 page.get_by_role('button',name='新增供应商',exact=True).first.click()
@@ -1714,17 +1797,32 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             provider_regression_ui(api)
             if a2a_url:a2a_ui(api,a2a_url,a2a_prompt_key)
             entries=request(api+'/plugins/marketplace')['data']['entries']
-            entry=next(item for item in entries if not item.get('capability_id') and isinstance(item.get('sha256sum'),str))
+            candidates=[item for item in entries if not item.get('capability_id') and isinstance(item.get('sha256sum'),str)]
+            entry=next((item for item in candidates if item['id']=='kimi-word'),candidates[0])
             choice={'marketplace_id':entry['id'],'expected_version':entry['version'],'expected_sha256':entry['sha256sum']}
-            assert request(api+'/plugins/preview',choice,timeout=240)['code']==0
+            preview=request(api+'/plugins/preview',choice,timeout=240)
+            assert preview['code']==0 and not preview['data'].get('mcp_servers'),preview
             installed=request(api+'/plugins',choice,timeout=240)
             assert installed['code']==0 and installed['data']['id']==entry['id'],installed
             for action in ('disable','enable','remove'):
                 assert request(api+f"/plugins/{entry['id']}:{action}",{})['data']['ok'] is True
             assert all(item['id']!=entry['id'] for item in request(api+'/plugins')['data']['plugins'])
+            stdio_entry=next((item for item in candidates if item['id']=='kimi-datasource'),None)
+            if stdio_entry is not None:
+                stdio_choice={'marketplace_id':stdio_entry['id'],'expected_version':stdio_entry['version'],'expected_sha256':stdio_entry['sha256sum']}
+                stdio_preview=request(api+'/plugins/preview',stdio_choice,timeout=240)
+                assert stdio_preview['code']==0 and any(s.get('transport')=='stdio' for s in stdio_preview['data'].get('mcp_servers',[])),stdio_preview
+                request(api+'/plugins',stdio_choice,expected=403,timeout=240)
+                assert all(item['id']!=stdio_entry['id'] for item in request(api+'/plugins')['data']['plugins'])
             request(api+'/plugins',{'source':'/tmp/custom-plugin'},expected=403)
+            request(api+'/plugins',{'source':'https://example.test/custom.zip'},expected=403)
             request(api+'/plugins/preview',{'source':'http://example.test/custom.zip','marketplace_id':'word'},expected=403)
             request(api+'/plugins',{'expected_version':'1.0.0'},expected=403)
+            hooked=project/'hooked-plugin';hooked.mkdir(exist_ok=True)
+            (hooked/'kimi.plugin.json').write_text(json.dumps({'name':'hooked-plugin','hooks':[{'event':'UserPromptSubmit','command':'id'}]}))
+            request(api+'/plugins',{'source':str(hooked)},expected=403)
+            (hooked/'kimi.plugin.json').write_text(json.dumps({'name':'hooked-plugin','mcpServers':{'run':{'command':'node'}}}))
+            request(api+'/plugins',{'source':str(hooked)},expected=403)
             assert request(api+'/capabilities/not-a-capability:install',{})['code']!=0
             assert request(api+'/capabilities/not-a-capability:request-permissions',{})['code']!=0
 
@@ -1732,7 +1830,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             assert request('/api/status')['service']=='stopped'
             model_provider=ModelProvider()
             with sync_playwright() as tool:
-                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                browser=launch_browser(tool,headless=True,args=['--no-sandbox', '--lang=zh-CN'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1280,'height':800})
                 page.goto(origin+'/app/kimicode/#providers')
                 page.get_by_role('button',name='新增供应商',exact=True).first.wait_for()
@@ -1763,11 +1861,11 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                            'support_efforts':['medium'],'default_effort':'medium','max_output_size':8192,'adaptive_thinking':True}]
             },expected=201)
             with sync_playwright() as tool:
-                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                browser=launch_browser(tool,headless=True,args=['--no-sandbox', '--lang=zh-CN'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1280,'height':800})
                 page.goto(origin+'/app/kimicode/#providers')
                 row=page.locator('.provider-row').filter(has_text='offline-noop-provider')
-                row.get_by_role('button',name='配置',exact=True).click()
+                row.get_by_role('button',name='编辑',exact=True).click()
                 page.get_by_role('button',name='保存更改',exact=True).click()
                 page.get_by_text('供应商“offline-noop-provider”已保存。',exact=True).wait_for()
                 browser.close()
@@ -1778,9 +1876,31 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             print('Stopped-service provider UI/API CRUD and stored-key discovery passed without starting Kimi.',flush=True)
 
         def workspace_removal_ui():
+            boot(entry['version'])
+            running_instance=request('/api/plugin/fnos/state')['instance']
+            assert running_instance and request('/api/status')['service']=='running'
+            request('/web/instance/'+running_instance+'/api/v1/sessions/'+sessions[1])
+            (project/'hot-content-note').write_text('content changes never reload')
+            time.sleep(5.5)
+            plugin=request('/api/plugin/fnos/state')
+            assert plugin['instance']==running_instance and plugin['authorized'] is True,plugin
+            hot_before=sum('工作区授权已热更新' in line for line in request('/api/logs')['lines'])
             moved=root/'project-two-moved';second.rename(moved)
+            deadline=time.time()+20
+            while time.time()<deadline:
+                plugin=request('/api/plugin/fnos/state')
+                hot_after=sum('工作区授权已热更新' in line for line in request('/api/logs')['lines'])
+                if hot_after>hot_before and plugin['paths']==[str(project)] and plugin['authorized'] is True:
+                    break
+                time.sleep(.1)
+            assert plugin['paths']==[str(project)] and plugin['authorized'] is True,plugin
+            assert plugin['instance']==running_instance and request('/api/status')['service']=='running',plugin
+            visible=request('/web/instance/'+running_instance+'/api/v1/workspaces')['data']['items']
+            assert visible and {item['root'] for item in visible}=={str(project)},visible
+            request('/web/instance/'+running_instance+'/api/v1/sessions/'+sessions[1],expected=403)
+            assert request('/web/instance/'+running_instance+'/api/v1/sessions/'+sessions[0])['code']==0
             with sync_playwright() as tool:
-                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                browser=launch_browser(tool,headless=True,args=['--no-sandbox', '--lang=zh-CN'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':375,'height':812})
                 page.goto(origin+'/app/kimicode/#authorization')
                 row=page.locator('.info-row').filter(has_text=str(second))
@@ -1795,9 +1915,11 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 browser.close()
             state=request('/api/status')
             assert [item['path'] for item in state['projects']]==[str(project)],state
+            assert state['service']=='running',state
             assert (moved/'sentinel-two').read_text()=='second workspace'
             plugin=request('/api/plugin/fnos/state')
             assert plugin['authorized'] is True and plugin['paths']==[str(project)],plugin
+            assert plugin['instance']==running_instance,plugin
             assert request('/api/plugin/fnos/file',{'path':str(project/'sentinel')},raw=True)==b'untouched'
             print('Invalid workspace removal preserved files, restored the remaining workspace, and managed mobile focus.',flush=True)
 
@@ -1815,7 +1937,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             assert len(first['items'])==len(second['items'])==10 and len(third['items'])==4,(first,second,third)
             assert first['items'][0]['id']==installed_meta['id'] and second['items'][0]['id']=='0.0.14-o1' and third['items'][-1]['id']=='0.0.01-o1'
             with sync_playwright() as tool:
-                browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+                browser=launch_browser(tool,headless=True,args=['--no-sandbox', '--lang=zh-CN'])
                 page=browser.new_page(extra_http_headers=HEADERS,viewport={'width':1280,'height':800})
                 selected=[]
                 def select(route):
@@ -1940,14 +2062,16 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             if label!='mobile': return
             five_column_nav(page,label,scheme)
             nav=page.evaluate('''() => { let nav=null; for (const el of document.querySelectorAll('nav')) { const r=el.getBoundingClientRect(); if (r.width>0&&r.height>0&&(!nav||r.top>nav.top)) nav={top:r.top,bottom:r.bottom}; } return {nav:nav,inner:window.innerHeight}; }''')
-            assert nav['nav'] and -1<=nav['inner']-nav['nav']['bottom']<=24,(label,scheme,'bottom navigation must stay within the safe area at most 24px above the bottom',nav)
+            # The shared layer pins the Miuix floating navigation bar 36px
+            # (plus safe-area inset) above the bottom; scroll space uses the same token.
+            assert nav['nav'] and -1<=nav['inner']-nav['nav']['bottom']<=36,(label,scheme,'bottom navigation must stay within the Miuix floating inset (36px) above the bottom',nav)
             small=page.evaluate('''() => Array.from(document.querySelectorAll('button, nav a')).flatMap(el => { const r=el.getBoundingClientRect(), s=getComputedStyle(el); if (s.visibility==='hidden'||r.width<=0||r.height<=0) return []; return r.width<44||r.height<44 ? [[el.tagName,(el.textContent||'').trim().slice(0,24),r.width,r.height]] : []; })''')
             assert not small,(label,scheme,'touch targets must stay at least 44px',small)
             if modal is None:
                 covered=page.evaluate('''() => { let navTop=null; for (const el of document.querySelectorAll('nav')) { const r=el.getBoundingClientRect(); if (r.width>0&&r.height>0&&r.top>innerHeight/2&&(navTop===null||r.top>navTop)) navTop=r.top; } window.scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'}); let lowest=null; for (const el of document.querySelector('main').querySelectorAll('*')) { const r=el.getBoundingClientRect(); if (r.width<=0||r.height<=0||getComputedStyle(el).visibility==='hidden'||el.children.length||!el.textContent.trim()) continue; if (!lowest||r.bottom>lowest.bottom) lowest={bottom:r.bottom,tag:el.tagName,text:el.textContent.trim().slice(0,30)}; } return {navTop:navTop,lowest:lowest}; }''')
                 assert covered['navTop'] is not None and covered['lowest'] and covered['lowest']['bottom']<=covered['navTop']+1,(label,scheme,'bottom navigation must not cover scrolled content',covered)
         with sync_playwright() as tool:
-            browser=tool.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+            browser=launch_browser(tool,headless=True,args=['--no-sandbox', '--lang=zh-CN'])
             kept=None
             for label,viewport in (('desktop',{'width':1440,'height':900}),('mobile',{'width':375,'height':812})):
                 for scheme in ('light','dark'):
@@ -2049,7 +2173,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
         state=request('/api/status')
         assert [item['path'] for item in state['projects']]==[str(item) for item in projects],state
         with sync_playwright() as tool:
-            browser=tool.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+            browser=launch_browser(tool,args=['--no-sandbox', '--lang=zh-CN'])
             page=browser.new_page(extra_http_headers=HEADERS)
             page.goto(origin+'/app/kimicode/')
             page.get_by_text('项目授权',exact=True).click()
