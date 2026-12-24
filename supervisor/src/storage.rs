@@ -317,15 +317,11 @@ pub async fn folder_grants(config: &Config) -> Result<FolderGrants, ()> {
         .map_err(|_| ())?
 }
 
-async fn fnos_folders() -> Result<FolderGrants, ()> {
-    #[derive(Deserialize)]
-    struct Paths {
-        paths: Vec<PathBuf>,
-    }
+async fn trim_app_call(req: &str, data: &serde_json::Value) -> Result<serde_json::Value, ()> {
     #[derive(Deserialize)]
     struct Reply {
         code: u32,
-        data: Option<Paths>,
+        data: Option<serde_json::Value>,
     }
 
     let token = env::var("TRIM_API_TOKEN").map_err(|_| ())?;
@@ -342,14 +338,19 @@ async fn fnos_folders() -> Result<FolderGrants, ()> {
         .await
         .map_err(|_| ())?;
     let connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "reqId": "kimicode",
+        "req": req,
+        "appName": "kimicode",
+        "data": data,
+    }))
+    .map_err(|_| ())?;
     let request = Request::post("/api/v1/trimapp")
         .header(header::HOST, "localhost")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CONNECTION, "close")
-        .body(Body::from(
-            r#"{"req":"trim.file.getSharedAccessibleFolders","appName":"kimicode","data":{}}"#,
-        ))
+        .body(Body::from(payload))
         .map_err(|_| ())?;
     let response = sender.send_request(request).await.map_err(|_| ())?;
     if !response.status().is_success() {
@@ -363,16 +364,54 @@ async fn fnos_folders() -> Result<FolderGrants, ()> {
     if reply.code != 0 {
         return Err(());
     }
+    reply.data.ok_or(())
+}
+
+async fn fnos_folders() -> Result<FolderGrants, ()> {
+    #[derive(Deserialize)]
+    struct Paths {
+        paths: Vec<PathBuf>,
+    }
+    let data = trim_app_call(
+        "trim.file.getSharedAccessibleFolders",
+        &serde_json::json!({}),
+    )
+    .await?;
+    let parsed: Paths = serde_json::from_value(data).map_err(|_| ())?;
     Ok(FolderGrants(
-        reply
-            .data
-            .ok_or(())?
+        parsed
             .paths
             .into_iter()
             .filter(|entry| entry.is_absolute())
             .filter_map(|entry| fs::canonicalize(entry).ok())
             .collect(),
     ))
+}
+
+pub async fn user_acl_readable(uid: u32, path: &Path) -> Result<bool, ()> {
+    if uid == 0 {
+        return Err(());
+    }
+    let text = path.to_str().filter(|value| !value.is_empty()).ok_or(())?;
+    let data = trim_app_call(
+        "trim.file.checkUserACL",
+        &serde_json::json!({"uid": uid, "path": text}),
+    )
+    .await?;
+    acl_readable_for_path(&data, text)
+}
+
+fn acl_readable_for_path(data: &serde_json::Value, path: &str) -> Result<bool, ()> {
+    match data {
+        serde_json::Value::Array(items) => Ok(items.iter().any(|item| {
+            item.get("path").and_then(|value| value.as_str()) == Some(path)
+                && item.get("readable").and_then(|value| value.as_bool()) == Some(true)
+        })),
+        serde_json::Value::Object(_) => Ok(data.get("path").and_then(|value| value.as_str())
+            == Some(path)
+            && data.get("readable").and_then(|value| value.as_bool()) == Some(true)),
+        _ => Err(()),
+    }
 }
 
 #[cfg(test)]
@@ -389,6 +428,27 @@ mod tests {
         assert!(!next.covers(Path::new("/share/a/sub")));
         assert!(next.covers(Path::new("/share/b")));
         assert!(!FolderGrants(vec![]).covers(Path::new("/share/b")));
+    }
+
+    #[test]
+    fn user_acl_parser_requires_matching_path_and_readable_true() {
+        let data = serde_json::json!([
+            {"path": "/vol1/a/ok.png", "readable": true},
+            {"path": "/vol1/a/no.png", "readable": false}
+        ]);
+        assert_eq!(acl_readable_for_path(&data, "/vol1/a/ok.png"), Ok(true));
+        assert_eq!(acl_readable_for_path(&data, "/vol1/a/no.png"), Ok(false));
+        assert_eq!(
+            acl_readable_for_path(&data, "/vol1/a/missing.png"),
+            Ok(false)
+        );
+        assert_eq!(
+            acl_readable_for_path(&serde_json::json!([]), "/vol1/a/ok.png"),
+            Ok(false)
+        );
+        let single = serde_json::json!({"path": "/vol1/a/ok.png", "readable": true});
+        assert_eq!(acl_readable_for_path(&single, "/vol1/a/ok.png"), Ok(true));
+        assert!(acl_readable_for_path(&serde_json::Value::Null, "/vol1/a/ok.png").is_err());
     }
 
     fn fixture() -> (tempfile::TempDir, Config, PathBuf) {

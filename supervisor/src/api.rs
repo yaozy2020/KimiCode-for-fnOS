@@ -1,8 +1,8 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -36,7 +36,10 @@ const WORKSPACE_UNAVAILABLE: &str =
 const ENGINE_UNAVAILABLE: &str = "尚未启用 Kimi Code，请在服务版本页下载并启用可用版本";
 const WORKSPACE_INVALID_REASON: &str = "工作区授权或访问权限失效，Kimi 已停止接受连接";
 const GRANTS_UNAVAILABLE_REASON: &str = "无法核对工作区飞牛授权，Kimi 已停止";
-const HEALTH_FAILED_REASON: &str = "Kimi 实例身份或健康检查失败";
+const BYPASS_AUTH_REASON: &str =
+    "Kimi 实例鉴权边界异常（检测到 dangerous_bypass_auth），已安全停止";
+const VERSION_MISMATCH_REASON: &str = "Kimi 实例版本与所选引擎不一致，已安全停止";
+const ENGINE_EXITED_REASON: &str = "Kimi 引擎进程已退出，请在控制台重新启动";
 const WORKSPACE_RELOAD_FAILED_REASON: &str = "工作区变更后未能恢复 Kimi 服务";
 const CSRF_TTL_SECS: u64 = 1800;
 const CSRF_MAX_TOKENS: usize = 256;
@@ -77,6 +80,116 @@ impl CsrfStore {
     }
 }
 
+const PICKER_STATE_TTL: Duration = Duration::from_secs(10 * 60);
+const PICKER_RESULT_TTL: Duration = Duration::from_secs(5 * 60);
+const PICKER_GRANT_TTL: Duration = Duration::from_secs(15 * 60);
+const PICKER_MAX_STATES: usize = 64;
+const PICKER_MAX_RESULTS: usize = 64;
+const PICKER_MAX_GRANTS: usize = 512;
+const PICKER_MAX_SEARCH_BYTES: usize = 16 * 1024;
+
+#[derive(Default)]
+struct PickerBridgeStore {
+    states: HashMap<String, Instant>,
+    results: HashMap<String, (String, Instant)>,
+    grants: HashMap<String, Instant>,
+}
+
+fn oldest_key<K: Clone>(entries: impl Iterator<Item = (K, Instant)>) -> Option<K> {
+    entries.min_by_key(|entry| entry.1).map(|(key, _)| key)
+}
+
+fn valid_pick_state(state: &str) -> bool {
+    (16..=128).contains(&state.len()) && state.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_pick_path(path: &str) -> bool {
+    path.starts_with('/') && path.len() <= 4096 && !path.chars().any(char::is_control)
+}
+
+impl PickerBridgeStore {
+    fn prune(&mut self, now: Instant) {
+        self.states
+            .retain(|_, at| now.saturating_duration_since(*at) <= PICKER_STATE_TTL);
+        self.results
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) <= PICKER_RESULT_TTL);
+        self.grants
+            .retain(|_, at| now.saturating_duration_since(*at) <= PICKER_GRANT_TTL);
+    }
+
+    fn begin(&mut self, now: Instant) -> Option<String> {
+        self.prune(now);
+        while self.states.len() >= PICKER_MAX_STATES {
+            let key = oldest_key(self.states.iter().map(|(k, v)| (k.clone(), *v)))?;
+            self.states.remove(&key);
+        }
+        let state = crate::web_access::random_token().ok()?;
+        if self.states.contains_key(&state) {
+            return None;
+        }
+        self.states.insert(state.clone(), now);
+        Some(state)
+    }
+
+    // Only a state issued by begin() can publish results. Web picker paths become
+    // one-time LAN attachment grants solely from the matching gateway callback.
+    fn publish(&mut self, state: &str, search: &str, now: Instant) -> bool {
+        self.prune(now);
+        if !valid_pick_state(state) || search.is_empty() || search.len() > PICKER_MAX_SEARCH_BYTES {
+            return false;
+        }
+        if self.states.remove(state).is_none() {
+            return false;
+        }
+        let query: HashMap<String, String> =
+            url::form_urlencoded::parse(search.trim_start_matches('?').as_bytes())
+                .into_owned()
+                .collect();
+        if query.get("state").map(String::as_str) != Some(state) {
+            return false;
+        }
+        let status = query.get("status").map(String::as_str).unwrap_or("");
+        let app_ok = query.get("appName").map(String::as_str) == Some("kimicode");
+        while self.results.len() >= PICKER_MAX_RESULTS {
+            let Some(key) = oldest_key(self.results.iter().map(|(k, (_, at))| (k.clone(), *at)))
+            else {
+                break;
+            };
+            self.results.remove(&key);
+        }
+        self.results
+            .insert(state.to_owned(), (search.to_owned(), now));
+        if status == "success"
+            && app_ok
+            && !matches!(query.get("method").map(String::as_str), Some(method) if method != "pickUserFile")
+            && let Some(raw) = query.get("path")
+            && let Ok(paths) = serde_json::from_str::<Vec<String>>(raw)
+        {
+            for path in paths.into_iter().filter(|item| valid_pick_path(item)) {
+                while self.grants.len() >= PICKER_MAX_GRANTS {
+                    let Some(key) = oldest_key(self.grants.iter().map(|(k, v)| (k.clone(), *v)))
+                    else {
+                        break;
+                    };
+                    self.grants.remove(&key);
+                }
+                self.grants.insert(path, now);
+            }
+        }
+        true
+    }
+
+    fn take_result(&mut self, state: &str, now: Instant) -> Option<String> {
+        self.prune(now);
+        self.results.remove(state).map(|(search, _)| search)
+    }
+
+    fn take_grant(&mut self, path: &str, now: Instant) -> bool {
+        self.prune(now);
+        self.grants.remove(path).is_some()
+    }
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -97,6 +210,7 @@ pub struct Shared {
     project_transition: tokio::sync::RwLock<()>,
     state: Mutex<Runtime>,
     csrf: std::sync::Mutex<CsrfStore>,
+    picker: std::sync::Mutex<PickerBridgeStore>,
 }
 
 impl std::ops::Deref for App {
@@ -120,6 +234,178 @@ struct Runtime {
     log_path: Option<PathBuf>,
     known_origins: VecDeque<url::Origin>,
     shutdown: bool,
+    health: HealthWatch,
+    exit_detail: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum HealthLevel {
+    #[default]
+    Ok,
+    Slow,
+    Unresponsive,
+    Stalled,
+}
+
+impl HealthLevel {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Slow => "slow",
+            Self::Unresponsive => "unresponsive",
+            Self::Stalled => "stalled",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct HealthWatch {
+    instance: Option<String>,
+    failed_since: Option<Instant>,
+    failures: u32,
+    level: HealthLevel,
+    reason: Option<&'static str>,
+    http_status: Option<u16>,
+    target: Option<&'static str>,
+    stage: Option<&'static str>,
+    probe_ms: u64,
+}
+
+impl HealthWatch {
+    fn reset(&mut self) {
+        self.failed_since = None;
+        self.failures = 0;
+        self.level = HealthLevel::Ok;
+        self.reason = None;
+        self.http_status = None;
+        self.target = None;
+        self.stage = None;
+        self.probe_ms = 0;
+    }
+
+    fn sync_instance(&mut self, instance: &str) {
+        if self.instance.as_deref() != Some(instance) {
+            self.reset();
+            self.instance = Some(instance.to_owned());
+        }
+    }
+
+    fn duration_seconds(&self, now: Instant) -> u64 {
+        self.failed_since
+            .map(|since| now.saturating_duration_since(since).as_secs())
+            .unwrap_or(0)
+    }
+
+    fn record_success(&mut self, now: Instant) -> Option<String> {
+        let since = self.failed_since.take();
+        self.failures = 0;
+        self.level = HealthLevel::Ok;
+        self.reason = None;
+        self.http_status = None;
+        self.target = None;
+        self.stage = None;
+        self.probe_ms = 0;
+        since.map(|since| {
+            let secs = now.saturating_duration_since(since).as_secs();
+            format!("Kimi 健康探测已恢复，持续异常约 {secs} 秒")
+        })
+    }
+
+    fn level_for_duration(duration: Duration) -> HealthLevel {
+        if duration >= Duration::from_secs(180) {
+            HealthLevel::Stalled
+        } else if duration >= Duration::from_secs(60) {
+            HealthLevel::Unresponsive
+        } else if duration >= Duration::from_secs(15) {
+            HealthLevel::Slow
+        } else {
+            HealthLevel::Ok
+        }
+    }
+
+    fn level_at(&self, now: Instant) -> HealthLevel {
+        self.failed_since.map_or(HealthLevel::Ok, |since| {
+            Self::level_for_duration(now.saturating_duration_since(since))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_failure(
+        &mut self,
+        code: &'static str,
+        status: Option<u16>,
+        target: &'static str,
+        stage: &'static str,
+        probe_ms: u64,
+        now: Instant,
+    ) -> Vec<String> {
+        self.failures = self.failures.saturating_add(1);
+        self.reason = Some(code);
+        self.http_status = status;
+        self.target = Some(target);
+        self.stage = Some(stage);
+        self.probe_ms = probe_ms;
+        let label = match status {
+            Some(status) => format!("{code}，HTTP {status}"),
+            None => code.to_owned(),
+        };
+        let context = format!("接口 {target}，阶段 {stage}，{label}，本次探测耗时 {probe_ms}ms");
+        let Some(since) = self.failed_since else {
+            self.failed_since = Some(now);
+            self.level = HealthLevel::Ok;
+            return vec![format!(
+                "Kimi 健康探测未通过（{context}），进入分级观察，进程保留"
+            )];
+        };
+        let duration = now.saturating_duration_since(since);
+        let next_level = Self::level_for_duration(duration);
+        if next_level > self.level {
+            self.level = next_level;
+            let secs = duration.as_secs();
+            return vec![format!(
+                "Kimi 健康探测持续未通过（{context}），已持续约 {secs} 秒（等级 {}），进程保留",
+                next_level.name()
+            )];
+        }
+        Vec::new()
+    }
+
+    fn snapshot(&self, now: Instant) -> serde_json::Value {
+        json!({
+            "level": self.level_at(now).name(),
+            "transient_failed": self.failed_since.is_some(),
+            "failures": self.failures,
+            "duration_seconds": self.duration_seconds(now),
+            "reason": self.reason,
+            "http_status": self.http_status,
+            "target": self.target,
+            "stage": self.stage,
+            "probe_ms": self.probe_ms,
+        })
+    }
+}
+
+fn exit_status_detail(status: &std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(code) = status.code() {
+        return format!("退出码 {code}");
+    }
+    if let Some(signal) = status.signal() {
+        let name = match signal {
+            1 => "SIGHUP".to_string(),
+            2 => "SIGINT".to_string(),
+            3 => "SIGQUIT".to_string(),
+            4 => "SIGILL".to_string(),
+            6 => "SIGABRT".to_string(),
+            7 => "SIGBUS".to_string(),
+            9 => "SIGKILL".to_string(),
+            11 => "SIGSEGV".to_string(),
+            15 => "SIGTERM".to_string(),
+            other => format!("信号 {other}"),
+        };
+        return format!("信号 {name}（编号 {signal}）");
+    }
+    "退出状态未知".to_string()
 }
 
 #[derive(Clone, Copy)]
@@ -284,6 +570,8 @@ impl App {
             log_path: Some(config.data.join("logs").join("management.log")),
             known_origins: VecDeque::new(),
             shutdown: false,
+            health: HealthWatch::default(),
+            exit_detail: None,
         };
         if let Some(path) = runtime.log_path.clone() {
             runtime.load_logs(&path);
@@ -303,6 +591,7 @@ impl App {
             project_transition: tokio::sync::RwLock::new(()),
             state: Mutex::new(runtime),
             csrf: std::sync::Mutex::new(CsrfStore::default()),
+            picker: std::sync::Mutex::new(PickerBridgeStore::default()),
         })))
     }
 
@@ -331,7 +620,9 @@ impl App {
             if let Some(upstream) = state.upstream.take() {
                 upstream.closed.cancel();
             }
+            state.health.reset();
             state.active_projects.clear();
+            state.exit_detail = None;
             let group = state.group.take();
             state.service = if group.is_some() {
                 Service::Stopping
@@ -384,28 +675,41 @@ impl App {
     pub async fn monitor(self) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut health_failures = 0u8;
         loop {
             interval.tick().await;
-            if self.monitor_tick(&mut health_failures).await {
+            if self.monitor_tick_at(Instant::now()).await {
                 return;
             }
         }
     }
 
-    async fn monitor_tick(&self, health_failures: &mut u8) -> bool {
-        let Ok(_operation) = self.operation.try_lock() else {
-            return false;
-        };
-        let (saved_projects, active_projects, upstream, version) = {
-            let state = self.state.lock().await;
+    async fn is_current_running_instance(&self, instance: &str) -> bool {
+        let state = self.state.lock().await;
+        !state.shutdown
+            && matches!(state.service, Service::Running)
+            && state
+                .upstream
+                .as_ref()
+                .is_some_and(|current| current.instance == instance)
+    }
+
+    async fn monitor_tick_at(&self, now: Instant) -> bool {
+        let (saved_projects, upstream, version) = {
+            let mut state = self.state.lock().await;
             if state.shutdown {
                 return true;
             }
+            let upstream = state
+                .upstream
+                .clone()
+                .filter(|_| matches!(state.service, Service::Running));
+            match &upstream {
+                Some(upstream) => state.health.sync_instance(&upstream.instance),
+                None => state.health.reset(),
+            }
             (
                 state.saved.projects.clone(),
-                state.active_projects.clone(),
-                state.upstream.clone(),
+                upstream,
                 state
                     .engine
                     .as_ref()
@@ -413,24 +717,61 @@ impl App {
             )
         };
         let Some(upstream) = upstream else {
-            *health_failures = 0;
             return false;
         };
-        let valid = match self.valid_project_subset(&saved_projects).await {
+        if !upstream.process_alive() {
+            let Ok(_operation) = self.operation.try_lock() else {
+                return false;
+            };
+            if !self.is_current_running_instance(&upstream.instance).await {
+                return false;
+            }
+            let exit_detail = {
+                let mut state = self.state.lock().await;
+                state
+                    .group
+                    .as_mut()
+                    .and_then(|group| group.exited().ok().flatten())
+                    .map(|status| exit_status_detail(&status))
+            };
+            let _ = self.stop(Some(ENGINE_EXITED_REASON)).await;
+            if let Some(detail) = exit_detail {
+                let mut state = self.state.lock().await;
+                state.log(format!("Kimi 引擎进程退出详情：{detail}"));
+                state.exit_detail = Some(detail);
+            }
+            return false;
+        }
+        let valid = self.valid_project_subset(&saved_projects).await;
+        let Ok(_operation) = self.operation.try_lock() else {
+            return false;
+        };
+        let current_active = {
+            let state = self.state.lock().await;
+            if state.shutdown
+                || !matches!(state.service, Service::Running)
+                || !same_project_set(&state.saved.projects, &saved_projects)
+                || state
+                    .upstream
+                    .as_ref()
+                    .is_none_or(|current| current.instance != upstream.instance)
+            {
+                return false;
+            }
+            state.active_projects.clone()
+        };
+        let valid = match valid {
             Ok(valid) => valid,
             Err(()) => {
-                *health_failures = 0;
                 let _ = self.stop(Some(GRANTS_UNAVAILABLE_REASON)).await;
                 return false;
             }
         };
         if valid.is_empty() {
-            *health_failures = 0;
             let _ = self.stop(Some(WORKSPACE_INVALID_REASON)).await;
             return false;
         }
-        if !same_project_set(&active_projects, &valid) {
-            *health_failures = 0;
+        if !same_project_set(&current_active, &valid) {
             self.state
                 .lock()
                 .await
@@ -443,22 +784,57 @@ impl App {
             }
             return false;
         }
-        match upstream.probe_health(version.as_deref()).await {
-            Ok(()) => *health_failures = 0,
-            Err(process::HealthCheckError::Identity) => {
-                *health_failures = 0;
-                let _ = self.stop(Some(HEALTH_FAILED_REASON)).await;
+        drop(_operation);
+        let probe_started = Instant::now();
+        let probe = upstream.probe_health(version.as_deref());
+        tokio::pin!(probe);
+        let result = tokio::select! {
+            _ = upstream.closed.cancelled() => return false,
+            result = &mut probe => result,
+        };
+        // Never discard a confirmed identity failure because a short
+        // management operation held the lock when the HTTP reply arrived.
+        let _operation = self.operation.lock().await;
+        let mut state = self.state.lock().await;
+        if state.shutdown
+            || !matches!(state.service, Service::Running)
+            || state
+                .upstream
+                .as_ref()
+                .is_none_or(|current| current.instance != upstream.instance)
+        {
+            return false;
+        }
+        let probe_ms = u64::try_from(probe_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match result {
+            Ok(()) => {
+                if let Some(line) = state.health.record_success(now) {
+                    state.log(line);
+                }
             }
-            Err(process::HealthCheckError::Transient) => {
-                *health_failures = health_failures.saturating_add(1);
-                if *health_failures >= 3 {
-                    *health_failures = 0;
-                    let _ = self.stop(Some(HEALTH_FAILED_REASON)).await;
+            Err(process::HealthCheckError::Identity { kind, detail }) => {
+                if let Some(detail) = detail {
+                    state.log(format!("Kimi 实例身份异常详情：{detail}"));
+                }
+                let reason = if kind == "bypass_auth" {
+                    BYPASS_AUTH_REASON
                 } else {
-                    let count = *health_failures;
-                    self.state.lock().await.log(format!(
-                        "Kimi 健康检查暂时未通过（连续 {count} 次），继续观察"
-                    ));
+                    VERSION_MISMATCH_REASON
+                };
+                drop(state);
+                let _ = self.stop(Some(reason)).await;
+            }
+            Err(process::HealthCheckError::Transient {
+                code,
+                status,
+                target,
+                stage,
+            }) => {
+                for line in state
+                    .health
+                    .record_failure(code, status, target, stage, probe_ms, now)
+                {
+                    state.log(line);
                 }
             }
         }
@@ -680,6 +1056,11 @@ pub fn router(app: App) -> Router {
         .route("/plugin/fnos/state", get(plugin_state))
         .route("/plugin/fnos/projects", post(add_plugin_projects))
         .route("/plugin/fnos/file", post(plugin_file))
+        .route("/plugin/fnos/pick-begin", post(plugin_pick_begin))
+        .route(
+            "/plugin/fnos/auth-result",
+            post(plugin_auth_result_post).get(plugin_auth_result_get),
+        )
         .route("/providers", any(proxy::manage))
         .route("/providers:discover", post(discovery::discover))
         .route("/providers/{*path}", any(proxy::manage))
@@ -1040,12 +1421,26 @@ async fn status(
     State(app): State<App>,
     Extension(caller): Extension<Account>,
 ) -> Result<Response, ApiError> {
-    let (saved, service, engine) = {
+    let (saved, service, engine, health, exit_detail) = {
         let state = app.state.lock().await;
         if state.saved.owner.is_some() {
             require_active(&state, &caller)?;
         }
-        (state.saved.clone(), state.service, state.engine.clone())
+        let health = if matches!(state.service, Service::Running)
+            && state.upstream.as_ref().is_some_and(|upstream| {
+                state.health.instance.as_deref() == Some(upstream.instance.as_str())
+            }) {
+            state.health.snapshot(Instant::now())
+        } else {
+            HealthWatch::default().snapshot(Instant::now())
+        };
+        (
+            state.saved.clone(),
+            state.service,
+            state.engine.clone(),
+            health,
+            state.exit_detail.clone(),
+        )
     };
     let mut projects = Vec::new();
     if !saved.projects.is_empty() {
@@ -1087,6 +1482,8 @@ async fn status(
         "owner": saved.owner,
         "authenticated": engine.as_ref().is_some_and(|engine| device::authenticated(&engine.config.kimi_home)),
         "service": service.name(),
+        "health": health,
+        "error_detail": exit_detail,
         "startup": saved.startup,
         "project": project,
         "projects": projects,
@@ -1134,20 +1531,104 @@ async fn plugin_state(State(app): State<App>) -> Result<Json<serde_json::Value>,
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PluginFile {
-    path: String,
+pub(crate) struct PluginFile {
+    pub(crate) path: String,
 }
 
 async fn plugin_file(
     State(app): State<App>,
+    Extension(caller): Extension<Account>,
     Json(input): Json<PluginFile>,
 ) -> Result<Response, ApiError> {
-    let projects = app.projects().await?;
+    plugin_file_core(&app, Some(&caller), input).await
+}
+
+pub(crate) async fn plugin_pick_begin(
+    State(app): State<App>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let state = {
+        app.picker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .begin(Instant::now())
+    }
+    .ok_or_else(|| unavailable("无法创建文件选择状态"))?;
+    Ok(Json(json!({ "state": state })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PickResultBody {
+    pub(crate) state: String,
+    pub(crate) search: String,
+}
+
+pub(crate) async fn plugin_auth_result_post(
+    State(app): State<App>,
+    Json(body): Json<PickResultBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let published = app
+        .picker
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .publish(&body.state, &body.search, Instant::now());
+    if !published {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "文件选择状态无效或已使用",
+        ));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PickResultQuery {
+    pub(crate) state: String,
+}
+
+pub(crate) async fn plugin_auth_result_get(
+    State(app): State<App>,
+    Query(query): Query<PickResultQuery>,
+) -> Response {
+    let found = app
+        .picker
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take_result(&query.state, Instant::now());
+    match found {
+        Some(search) => Json(json!({
+            "ok": true,
+            "state": query.state,
+            "search": search,
+        }))
+        .into_response(),
+        None => Json(json!({ "ok": false })).into_response(),
+    }
+}
+
+pub(crate) async fn plugin_file_core(
+    app: &App,
+    caller: Option<&Account>,
+    input: PluginFile,
+) -> Result<Response, ApiError> {
     let requested = Path::new(&input.path);
-    if !requested.is_absolute() {
+    if input.path.len() > 4096
+        || input.path.chars().any(char::is_control)
+        || !requested.is_absolute()
+    {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "NAS 文件路径无效"));
     }
-    let (project, relative) = projects
+    if let Ok(meta) = std::fs::metadata(requested)
+        && meta.is_file()
+        && meta.len() > 16 * 1024 * 1024
+    {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "NAS 文件超过 16 MiB 大小上限",
+        ));
+    }
+    let projects = app.projects().await.unwrap_or_default();
+    if let Some((project, relative)) = projects
         .iter()
         .filter_map(|project| {
             requested
@@ -1156,12 +1637,68 @@ async fn plugin_file(
                 .map(|relative| (project, relative))
         })
         .max_by_key(|(project, _)| project.path.as_os_str().len())
-        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "NAS 文件不在已授权工作区内"))?;
-    let relative = relative
-        .to_str()
-        .filter(|relative| !relative.is_empty())
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "NAS 文件路径无效"))?;
-    static_files::serve(&project.path, relative, false)
+    {
+        let relative = relative
+            .to_str()
+            .filter(|relative| !relative.is_empty())
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "NAS 文件路径无效"))?;
+        return static_files::serve(&project.path, relative, false);
+    }
+
+    // TCP reverse-proxy entry: outside-workspace paths must come from a server-issued
+    // picker state whose gateway callback arrived through the result mailbox, and
+    // each granted path is consumable once. No management or ACL scope is exposed here.
+    let Some(caller) = caller else {
+        let granted = app
+            .picker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take_grant(&input.path, Instant::now());
+        if !granted {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "内网入口仅可读取项目目录内文件，或本次选择器刚授权的文件",
+            ));
+        }
+        return static_files::serve_absolute(requested, false).map_err(|_| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "应用无权读取该文件或文件不符合要求（需普通文件、非隐藏路径、无软链接）",
+            )
+        });
+    };
+
+    if app.config.development() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "NAS 文件不在已授权工作区内（开发模式不查询飞牛用户授权）",
+        ));
+    }
+    let uid: u32 = caller
+        .uid
+        .parse()
+        .ok()
+        .filter(|uid| *uid > 0)
+        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "无法核对当前用户身份"))?;
+    let readable = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        crate::storage::user_acl_readable(uid, requested),
+    )
+    .await
+    .map_err(|_| unavailable("核对飞牛文件权限超时，请稍后重试"))?
+    .map_err(|_| unavailable("无法核对飞牛文件权限，请稍后重试"))?;
+    if !readable {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "当前用户无权读取该 NAS 文件（或文件未获个人授权）",
+        ));
+    }
+    static_files::serve_absolute(requested, false).map_err(|_| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "应用无权读取该文件或文件不符合要求（需普通文件、非隐藏路径、无软链接）",
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -1477,7 +2014,7 @@ async fn select_stopped(
         // Holds the opened project directory so its pinned /proc fd stays
         // alive for the whole spawn and WebSocket precheck.
         let mut directory = Vec::new();
-        let (mut project_path, cwd) = if !project.is_empty() {
+        let cwd = if !project.is_empty() {
             if !app.valid_projects(&project).await {
                 return Err(unavailable("工作区需要重新授权"));
             }
@@ -1487,25 +2024,26 @@ async fn select_stopped(
                     .map_err(|_| unavailable("工作区不可访问"))?;
                 directory.push(opened);
             }
-            let cwd = storage::pinned_path(&directory[0]);
-            let paths = project
-                .iter()
-                .map(|item| item.path.clone())
-                .collect::<Vec<_>>();
-            (paths, cwd)
+            storage::pinned_path(&directory[0])
         } else {
-            (Vec::new(), probe.path().to_path_buf())
+            probe.path().to_path_buf()
         };
-        project_path.push(probe.path().to_path_buf());
-        let (group, upstream) =
-            match process::spawn_web(&candidate, &cwd, &project_path, &next.release).await {
-                Ok(instance) => instance,
-                Err((message, group)) => {
-                    app.state.lock().await.group = group.map(|g| *g);
-                    app.stop(None).await?;
-                    return Err(unavailable(message));
-                }
-            };
+        let (group, upstream) = match process::spawn_web(
+            &candidate,
+            &cwd,
+            &project,
+            Some(probe.path()),
+            &next.release,
+        )
+        .await
+        {
+            Ok(instance) => instance,
+            Err((message, group)) => {
+                app.state.lock().await.group = group.map(|g| *g);
+                app.stop(None).await?;
+                return Err(unavailable(message));
+            }
+        };
         // Collect errors before teardown. No failure or confirmation path
         // may leave the candidate process running against a deleted home.
         let checked = if proxy::probe_websocket(&upstream).await {
@@ -1581,7 +2119,8 @@ fn should_restore_service(state: &Runtime) -> bool {
                 Service::Error(reason) => {
                     reason == WORKSPACE_INVALID_REASON
                         || reason == GRANTS_UNAVAILABLE_REASON
-                        || reason == HEALTH_FAILED_REASON
+                        || reason == BYPASS_AUTH_REASON
+                        || reason == VERSION_MISMATCH_REASON
                         || reason == "启动自检期间工作区授权或访问权限失效"
                         || reason == "Kimi 启动期间项目授权或访问权限失效"
                 }
@@ -1631,10 +2170,6 @@ async fn hot_environment_update(
     version: Option<&str>,
     active: &[Project],
 ) -> Result<(), &'static str> {
-    let paths = active
-        .iter()
-        .map(|project| project.path.clone())
-        .collect::<Vec<_>>();
     let mut old_exec = upstream.exec_server_processes();
     let permission_mode = upstream
         .get_json("/api/v1/config")
@@ -1652,7 +2187,7 @@ async fn hot_environment_update(
         let mut last_expected = None;
         for attempt in 0..2 {
             let (expected_args, default_cwd, marker) =
-                match process::configure_environment(config, &paths) {
+                match process::configure_environment(config, active, None) {
                     Ok(Some(update)) => update,
                     Ok(None) => return Err("隔离环境参数未配置"),
                     Err(_) => return Err("环境配置写入失败"),
@@ -2324,10 +2859,6 @@ async fn launch_checked(app: &App, prepared: PreparedStart) {
         directories,
     } = prepared;
     let cwd = storage::pinned_path(&directories[0]);
-    let project_paths = projects
-        .iter()
-        .map(|project| project.path.clone())
-        .collect::<Vec<_>>();
     let Some(engine) = app.state.lock().await.engine.clone() else {
         return;
     };
@@ -2340,7 +2871,7 @@ async fn launch_checked(app: &App, prepared: PreparedStart) {
         return;
     }
     app.state.lock().await.log("自检通过，正在启动 Kimi");
-    let result = process::spawn_web(&engine.config, &cwd, &project_paths, &engine.release).await;
+    let result = process::spawn_web(&engine.config, &cwd, &projects, None, &engine.release).await;
     drop(directories);
     match result {
         Ok((group, upstream)) if app.valid_projects(&projects).await => {
@@ -2349,6 +2880,7 @@ async fn launch_checked(app: &App, prepared: PreparedStart) {
             state.upstream = Some(upstream);
             state.active_projects = projects;
             state.service = Service::Running;
+            state.exit_detail = None;
             state.log("Kimi 实例已通过健康检查");
         }
         Ok((group, upstream)) => {
@@ -3472,13 +4004,14 @@ mod tests {
         fs::write(
             &binary,
             r#"#!/usr/bin/python3
-import http.server, json, os, pathlib, sys, tomllib
+import http.server, json, os, pathlib, sys, time, tomllib
 if sys.argv[1:2] == ['--version']:
     print('9.9.9')
     raise SystemExit(0)
 roots = []
 initial_home = pathlib.Path(os.environ['KIMI_CODE_HOME'])
 memory_config = tomllib.loads((initial_home / 'config.toml').read_text()) if (initial_home / 'config.toml').exists() else {}
+(initial_home / 'web-path').write_text(os.environ['PATH'].split(os.pathsep)[0])
 class Handler(http.server.BaseHTTPRequestHandler):
     def reply(self, value, status=200):
         body = json.dumps(value).encode()
@@ -3490,6 +4023,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/api/v1/healthz':
             home = pathlib.Path(os.environ['KIMI_CODE_HOME'])
+            delay_file = home / 'healthz-delay'
+            if delay_file.exists():
+                secs, status = delay_file.read_text().strip().split(':')
+                (home / 'healthz-delay-started').write_text('started')
+                time.sleep(float(secs))
+                status = int(status)
+                self.reply({'ok': True} if status == 200 else {'error': 'injected slow failure'}, status)
+                return
             counter_file = home / 'healthz-fail-remaining'
             remaining = int(counter_file.read_text()) if counter_file.exists() else 0
             if remaining > 0:
@@ -3654,6 +4195,7 @@ server.serve_forever()
 
         let denied = plugin_file(
             State(app.clone()),
+            caller(),
             Json(PluginFile {
                 path: second.join("replacement.txt").to_str().unwrap().into(),
             }),
@@ -3663,6 +4205,7 @@ server.serve_forever()
         assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
         let moved_denied = plugin_file(
             State(app.clone()),
+            caller(),
             Json(PluginFile {
                 path: fixture
                     .root
@@ -3690,6 +4233,7 @@ server.serve_forever()
         assert_eq!(app.projects().await.unwrap().len(), 2);
         let restored = plugin_file(
             State(app.clone()),
+            caller(),
             Json(PluginFile {
                 path: second.join("replacement.txt").to_str().unwrap().into(),
             }),
@@ -3755,6 +4299,23 @@ server.serve_forever()
         let first = fixture.root.path().join("first");
         let second = fixture.root.path().join("second");
         let initial = start_running(&app).await;
+        let git_dir =
+            PathBuf::from(fs::read_to_string(app.config.kimi_home.join("web-path")).unwrap());
+        assert_eq!(git_dir, app.config.kimi_home.join("web-git"));
+        assert_eq!(
+            fs::canonicalize(git_dir.join("git")).unwrap(),
+            fs::canonicalize("/bin/true").unwrap()
+        );
+        let git_authorized = |project: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(project).unwrap();
+            let entry = format!("{}:{}\0{}\0", meta.dev(), meta.ino(), project.display());
+            fs::read_to_string(git_dir.join("mounts"))
+                .unwrap()
+                .contains(&entry)
+        };
+        assert!(git_authorized(&first));
+        assert!(!git_authorized(&app.config.kimi_home));
 
         fs::write(first.join("note.txt"), "content change").unwrap();
         project(
@@ -3799,6 +4360,7 @@ server.serve_forever()
         let mounted = sandbox_project_paths(&app);
         assert!(mounted.contains(&first.to_str().unwrap().to_owned()));
         assert!(mounted.contains(&second.to_str().unwrap().to_owned()));
+        assert!(git_authorized(&second));
 
         remove_project(
             State(app.clone()),
@@ -3816,6 +4378,8 @@ server.serve_forever()
         assert!(!initial.closed.is_cancelled());
         assert_eq!(app.projects().await.unwrap().len(), 1);
         assert!(!sandbox_project_paths(&app).contains(&second.to_str().unwrap().to_owned()));
+        assert!(!git_authorized(&second));
+        assert!(git_authorized(&first));
 
         app.stop(None).await.unwrap();
         project(
@@ -4007,41 +4571,562 @@ server.serve_forever()
         app.shutdown().await;
     }
 
+    fn health_watch_level_at(state: &Runtime, now: Instant) -> (&'static str, u64) {
+        (
+            state.health.level.name(),
+            state.health.duration_seconds(now),
+        )
+    }
+
+    async fn status_health_json(app: &App) -> serde_json::Value {
+        let response = status(State(app.clone()), caller()).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["service"], json!("running"));
+        value["health"].clone()
+    }
+
+    #[test]
+    fn health_watch_thresholds_and_transitions_are_deterministic() {
+        let base = Instant::now();
+        let mut watch = HealthWatch::default();
+        watch.sync_instance("instance-a");
+
+        let logs = watch.record_failure("http_status", Some(503), "healthz", "response", 12, base);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(watch.level, HealthLevel::Ok);
+        assert_eq!(watch.failures, 1);
+        assert_eq!(watch.snapshot(base)["duration_seconds"], json!(0));
+
+        let logs = watch.record_failure(
+            "http_status",
+            Some(503),
+            "healthz",
+            "response",
+            15,
+            base + Duration::from_millis(14_999),
+        );
+        assert!(logs.is_empty());
+        assert_eq!(watch.level, HealthLevel::Ok);
+        assert_eq!(
+            watch.duration_seconds(base + Duration::from_millis(14_999)),
+            14
+        );
+        assert_eq!(watch.failures, 2);
+
+        assert_eq!(
+            watch
+                .record_failure(
+                    "http_status",
+                    Some(503),
+                    "healthz",
+                    "response",
+                    20,
+                    base + Duration::from_secs(15)
+                )
+                .len(),
+            1
+        );
+        assert_eq!(watch.level, HealthLevel::Slow);
+        assert!(
+            watch
+                .record_failure(
+                    "http_status",
+                    Some(503),
+                    "healthz",
+                    "response",
+                    18,
+                    base + Duration::from_secs(59)
+                )
+                .is_empty()
+        );
+        assert_eq!(watch.level, HealthLevel::Slow);
+        assert_eq!(watch.failures, 4);
+
+        assert_eq!(
+            watch
+                .record_failure(
+                    "request_timeout",
+                    None,
+                    "meta",
+                    "response",
+                    3001,
+                    base + Duration::from_secs(60)
+                )
+                .len(),
+            1
+        );
+        assert_eq!(watch.level, HealthLevel::Unresponsive);
+        assert_eq!(watch.reason, Some("request_timeout"));
+        assert_eq!(watch.http_status, None);
+
+        assert_eq!(
+            watch
+                .record_failure(
+                    "request_timeout",
+                    None,
+                    "meta",
+                    "response",
+                    3000,
+                    base + Duration::from_secs(180)
+                )
+                .len(),
+            1
+        );
+        assert_eq!(watch.level, HealthLevel::Stalled);
+        let recovered = watch.record_success(base + Duration::from_secs(185));
+        assert!(
+            recovered
+                .as_deref()
+                .is_some_and(|line| line.contains("185"))
+        );
+        let snapshot = watch.snapshot(base + Duration::from_secs(185));
+        assert_eq!(
+            snapshot,
+            json!({
+                "level": "ok",
+                "transient_failed": false,
+                "failures": 0,
+                "duration_seconds": 0,
+                "reason": null,
+                "http_status": null,
+                "target": null,
+                "stage": null,
+                "probe_ms": 0,
+            })
+        );
+
+        watch.record_failure(
+            "http_status",
+            Some(503),
+            "healthz",
+            "response",
+            9,
+            base + Duration::from_secs(200),
+        );
+        watch.record_failure(
+            "http_status",
+            Some(503),
+            "healthz",
+            "response",
+            11,
+            base + Duration::from_secs(220),
+        );
+        assert_eq!(watch.level, HealthLevel::Slow);
+        watch.sync_instance("instance-b");
+        assert_eq!(watch.instance.as_deref(), Some("instance-b"));
+        assert_eq!(watch.failed_since, None);
+        assert_eq!(watch.level, HealthLevel::Ok);
+        assert_eq!(watch.failures, 0);
+    }
+
     #[tokio::test]
-    async fn monitor_tolerates_transient_health_blips_until_consecutive_threshold() {
+    async fn monitor_keeps_service_and_logs_only_transitions_for_200s_of_503() {
+        let fixture = fake_engine_fixture(&["first"]).await;
+        let app = fixture.app.clone();
+        let initial = start_running(&app).await;
+        fs::write(
+            app.config.kimi_home.join("healthz-fail-remaining"),
+            b"1000000",
+        )
+        .unwrap();
+        let base = Instant::now();
+        let steps = [
+            (0, "ok"),
+            (5, "ok"),
+            (10, "ok"),
+            (16, "slow"),
+            (35, "slow"),
+            (65, "unresponsive"),
+            (125, "unresponsive"),
+            (200, "stalled"),
+        ];
+        for (offset, expected_level) in steps {
+            assert!(
+                !app.monitor_tick_at(base + Duration::from_secs(offset))
+                    .await
+            );
+            let state = app.state.lock().await;
+            assert!(matches!(state.service, Service::Running));
+            assert!(state.upstream.is_some());
+            assert!(state.group.is_some());
+            let (level, duration) =
+                health_watch_level_at(&state, base + Duration::from_secs(offset));
+            assert_eq!(level, expected_level, "offset {offset}");
+            assert_eq!(duration, offset);
+            assert_eq!(
+                state.health.failures,
+                steps.iter().take_while(|(o, _)| *o <= offset).count() as u32
+            );
+            assert_eq!(state.health.reason, Some("http_status"));
+            assert_eq!(state.health.http_status, Some(503));
+        }
+        assert!(!initial.closed.is_cancelled());
+        assert!(app.upstream().await.is_ok());
+
+        let health = status_health_json(&app).await;
+        assert!(health["level"].is_string());
+        assert_eq!(health["transient_failed"], json!(true));
+        assert_eq!(health["http_status"], json!(503));
+        assert_eq!(health["reason"], json!("http_status"));
+        assert_eq!(health["failures"], json!(8));
+        assert_eq!(health["target"], json!("healthz"));
+        assert_eq!(health["stage"], json!("response"));
+        assert!(health["probe_ms"].as_u64().is_some());
+
+        let state = app.state.lock().await;
+        let health_lines: Vec<&str> = state
+            .logs
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .filter(|line| line.contains("Kimi 健康探测"))
+            .collect();
+        assert_eq!(health_lines.len(), 4);
+        for line in &health_lines {
+            assert!(!line.contains("fake-token-1234567890"));
+            assert!(!line.contains("Bearer"));
+            assert!(!line.contains("injected"));
+        }
+        drop(state);
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn monitor_recovers_on_one_success_and_restarts_timer_on_next_failure() {
         let fixture = fake_engine_fixture(&["first"]).await;
         let app = fixture.app.clone();
         let initial = start_running(&app).await;
         let counter = app.config.kimi_home.join("healthz-fail-remaining");
-        let mut failures = 0u8;
+        fs::write(&counter, b"1000").unwrap();
+        let base = Instant::now();
 
-        fs::write(&counter, b"2").unwrap();
-        assert!(!app.monitor_tick(&mut failures).await);
-        assert!(!app.monitor_tick(&mut failures).await);
-        assert_eq!(failures, 2);
-        assert!(matches!(app.state.lock().await.service, Service::Running));
-        assert!(!initial.closed.is_cancelled());
-
-        assert!(!app.monitor_tick(&mut failures).await);
-        assert_eq!(failures, 0);
-        assert!(matches!(app.state.lock().await.service, Service::Running));
-
-        fs::write(&counter, b"3").unwrap();
-        assert!(!app.monitor_tick(&mut failures).await);
-        assert!(!app.monitor_tick(&mut failures).await);
-        assert_eq!(failures, 2);
-        assert!(matches!(app.state.lock().await.service, Service::Running));
-        assert!(!app.monitor_tick(&mut failures).await);
+        assert!(!app.monitor_tick_at(base).await);
+        assert!(!app.monitor_tick_at(base + Duration::from_secs(20)).await);
         {
             let state = app.state.lock().await;
-            assert!(matches!(
-                state.service,
-                Service::Error(reason) if reason == HEALTH_FAILED_REASON
-            ));
+            assert_eq!(state.health.level, HealthLevel::Slow);
+            assert_eq!(state.health.failures, 2);
+            assert_eq!(
+                state
+                    .health
+                    .duration_seconds(base + Duration::from_secs(20)),
+                20
+            );
+        }
+        let seq_before_recovery = app.state.lock().await.log_seq;
+
+        fs::remove_file(&counter).unwrap();
+        assert!(!app.monitor_tick_at(base + Duration::from_secs(25)).await);
+        {
+            let state = app.state.lock().await;
+            assert!(matches!(state.service, Service::Running));
+            assert_eq!(state.health.level, HealthLevel::Ok);
+            assert_eq!(state.health.failed_since, None);
+            assert_eq!(state.health.failures, 0);
+            assert_eq!(state.health.reason, None);
+            assert_eq!(state.health.http_status, None);
+            let recovery_lines: Vec<_> = state
+                .logs
+                .iter()
+                .filter(|(seq, _)| *seq >= seq_before_recovery)
+                .map(|(_, line)| line.as_str())
+                .filter(|line| line.contains("Kimi 健康探测已恢复"))
+                .collect();
+            assert_eq!(recovery_lines.len(), 1);
+            assert!(recovery_lines[0].contains("25"));
+        }
+        assert_eq!(
+            status_health_json(&app).await,
+            json!({
+                "level": "ok",
+                "transient_failed": false,
+                "failures": 0,
+                "duration_seconds": 0,
+                "reason": null,
+                "http_status": null,
+                "target": null,
+                "stage": null,
+                "probe_ms": 0,
+            })
+        );
+
+        fs::write(&counter, b"1000").unwrap();
+        assert!(!app.monitor_tick_at(base + Duration::from_secs(40)).await);
+        assert!(!app.monitor_tick_at(base + Duration::from_secs(45)).await);
+        {
+            let state = app.state.lock().await;
+            assert_eq!(
+                state.health.failed_since,
+                Some(base + Duration::from_secs(40))
+            );
+            assert_eq!(state.health.level, HealthLevel::Ok);
+            assert_eq!(state.health.failures, 2);
+            assert_eq!(
+                state
+                    .health
+                    .duration_seconds(base + Duration::from_secs(45)),
+                5
+            );
+        }
+        assert!(!initial.closed.is_cancelled());
+        app.stop(None).await.unwrap();
+        assert_eq!(app.state.lock().await.service.name(), "stopped");
+        let health = status(State(app.clone()), caller()).await.unwrap();
+        let bytes = axum::body::to_bytes(health.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            value["health"],
+            json!({
+                "level": "ok",
+                "transient_failed": false,
+                "failures": 0,
+                "duration_seconds": 0,
+                "reason": null,
+                "http_status": null,
+                "target": null,
+                "stage": null,
+                "probe_ms": 0,
+            })
+        );
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn monitor_resets_health_timer_when_upstream_instance_changes() {
+        let fixture = fake_engine_fixture(&["first"]).await;
+        let app = fixture.app.clone();
+        let initial = start_running(&app).await;
+        fs::write(
+            app.config.kimi_home.join("healthz-fail-remaining"),
+            b"100000",
+        )
+        .unwrap();
+        let base = Instant::now();
+        assert!(!app.monitor_tick_at(base).await);
+        assert!(!app.monitor_tick_at(base + Duration::from_secs(70)).await);
+        assert_eq!(
+            app.state.lock().await.health.level,
+            HealthLevel::Unresponsive
+        );
+
+        let mut replacement = initial.clone();
+        replacement.instance = "replacement-instance-1.3.4".into();
+        replacement.closed = tokio_util::sync::CancellationToken::new();
+        app.state.lock().await.upstream = Some(replacement.clone());
+
+        assert!(!app.monitor_tick_at(base + Duration::from_secs(75)).await);
+        {
+            let state = app.state.lock().await;
+            assert_eq!(
+                state.health.instance.as_deref(),
+                Some("replacement-instance-1.3.4")
+            );
+            assert_eq!(state.health.level, HealthLevel::Ok);
+            assert_eq!(state.health.failures, 1);
+            assert_eq!(
+                state.health.failed_since,
+                Some(base + Duration::from_secs(75))
+            );
+        }
+        assert!(!replacement.closed.is_cancelled());
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn monitor_keeps_running_when_listener_unreachable_but_process_alive() {
+        let fixture = fake_engine_fixture(&["first"]).await;
+        let app = fixture.app.clone();
+        let initial = start_running(&app).await;
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unused_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let base = Instant::now();
+        for index in 0..8u32 {
+            app.state.lock().await.upstream.as_mut().unwrap().addr = unused_addr;
+            let at = base + Duration::from_secs(u64::from(index) * 40);
+            assert!(!app.monitor_tick_at(at).await);
+            let state = app.state.lock().await;
+            assert!(matches!(state.service, Service::Running));
+            assert!(state.group.is_some());
+            assert!(state.upstream.is_some());
+            assert_eq!(state.health.reason, Some("listener_missing"));
+            assert_eq!(state.health.http_status, None);
+            assert_eq!(state.health.target, Some("healthz"));
+            assert_eq!(state.health.stage, Some("connect"));
+        }
+        assert!(initial.process_alive());
+        assert!(!initial.closed.is_cancelled());
+        app.stop(None).await.unwrap();
+        assert_eq!(app.state.lock().await.service.name(), "stopped");
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn monitor_cleans_up_real_exited_engine_without_restart_or_harming_sentinel() {
+        let fixture = fake_engine_fixture(&["first"]).await;
+        let app = fixture.app.clone();
+        let initial = start_running(&app).await;
+        let engine_pid = initial.pid_for_test();
+        let mut sentinel = tokio::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+
+        unsafe {
+            libc::kill(engine_pid, libc::SIGKILL);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while initial.process_alive() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "引擎子进程退出后仍被 process_alive 判定为存活"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let base = Instant::now();
+        assert!(!app.monitor_tick_at(base).await);
+        for offset in [0, 10, 60, 300] {
+            if offset > 0 {
+                assert!(
+                    !app.monitor_tick_at(base + Duration::from_secs(offset))
+                        .await
+                );
+            }
+            let state = app.state.lock().await;
+            assert!(
+                matches!(state.service, Service::Error(reason) if reason == ENGINE_EXITED_REASON),
+                "引擎退出后应进入规定错误态，实际 {:?}",
+                state.service.name()
+            );
             assert!(state.upstream.is_none());
             assert!(state.group.is_none());
+            assert!(!should_restore_service(&state));
+            assert!(
+                state
+                    .exit_detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("SIGKILL") && d.contains('9')),
+                "应记录 SIGKILL 退出详情，实际 {:?}",
+                state.exit_detail
+            );
+            assert!(
+                sentinel.try_wait().unwrap().is_none(),
+                "无关哨兵进程不得受影响"
+            );
         }
         assert!(initial.closed.is_cancelled());
+        {
+            let state = app.state.lock().await;
+            assert!(
+                state
+                    .logs
+                    .iter()
+                    .any(|(_, line)| line.contains(ENGINE_EXITED_REASON))
+            );
+            assert!(state.logs.iter().any(
+                |(_, line)| line.contains("Kimi 引擎进程退出详情") && line.contains("SIGKILL")
+            ));
+        }
+        let status_resp = status(State(app.clone()), caller()).await.unwrap();
+        let bytes = axum::body::to_bytes(status_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            value["error_detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("SIGKILL")),
+            "status error_detail 应包含退出信号: {value}"
+        );
+
+        sentinel.kill().await.unwrap();
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn manual_stop_handler_is_not_blocked_by_inflight_slow_probe() {
+        let fixture = fake_engine_fixture(&["first"]).await;
+        let app = fixture.app.clone();
+        start_running(&app).await;
+        fs::write(app.config.kimi_home.join("healthz-delay"), b"6:503").unwrap();
+
+        let tick_app = app.clone();
+        let tick = tokio::spawn(async move { tick_app.monitor_tick_at(Instant::now()).await });
+        let marker = app.config.kimi_home.join("healthz-delay-started");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "慢探测未及时进入上游请求"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let status_result =
+            tokio::time::timeout(Duration::from_secs(2), stop(State(app.clone()), caller()))
+                .await
+                .expect("手动停服不应被慢健康探测阻塞")
+                .unwrap();
+        assert_eq!(status_result, StatusCode::NO_CONTENT);
+        assert_eq!(app.state.lock().await.service.name(), "stopped");
+        assert!(app.state.lock().await.upstream.is_none());
+        assert!(!tick.await.unwrap());
+
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slow_stale_probe_identity_error_does_not_stop_replacement_instance() {
+        let fixture = fake_engine_fixture(&["first"]).await;
+        let app = fixture.app.clone();
+        let initial = start_running(&app).await;
+        fs::write(app.config.kimi_home.join("healthz-delay"), b"4:200").unwrap();
+
+        let tick_app = app.clone();
+        let tick = tokio::spawn(async move { tick_app.monitor_tick_at(Instant::now()).await });
+        let marker = app.config.kimi_home.join("healthz-delay-started");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "慢探测未及时进入上游请求"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut replacement = initial.clone();
+        replacement.instance = "concurrently-replaced-instance".into();
+        replacement.closed = tokio_util::sync::CancellationToken::new();
+        {
+            let _operation = app.operation.lock().await;
+            app.state.lock().await.upstream = Some(replacement.clone());
+        }
+        fs::write(app.config.kimi_home.join("dangerous-bypass"), b"1").unwrap();
+
+        let tick_finished = tokio::time::timeout(Duration::from_secs(6), tick)
+            .await
+            .expect("旧探测应在自身超时前结束")
+            .unwrap();
+        assert!(!tick_finished);
+        {
+            let state = app.state.lock().await;
+            assert!(matches!(state.service, Service::Running));
+            assert_eq!(
+                state.upstream.as_ref().map(|u| u.instance.as_str()),
+                Some("concurrently-replaced-instance")
+            );
+            assert!(state.group.is_some());
+        }
+        assert!(!replacement.closed.is_cancelled());
+        assert!(!initial.closed.is_cancelled());
+
+        fs::remove_file(app.config.kimi_home.join("dangerous-bypass")).unwrap();
         app.shutdown().await;
     }
 
@@ -4060,22 +5145,48 @@ server.serve_forever()
             .map(|e| e.release.version.clone());
 
         fs::write(app.config.kimi_home.join("wrong-version"), b"1").unwrap();
-        assert_eq!(
+        assert!(matches!(
             upstream.probe_health(version.as_deref()).await.unwrap_err(),
-            process::HealthCheckError::Identity
-        );
+            process::HealthCheckError::Identity {
+                kind: "version_mismatch",
+                ..
+            }
+        ));
         fs::remove_file(app.config.kimi_home.join("wrong-version")).unwrap();
 
+        fs::write(app.config.kimi_home.join("wrong-version"), b"1").unwrap();
+        assert!(!app.monitor_tick_at(Instant::now()).await);
+        assert!(matches!(
+            app.state.lock().await.service,
+            Service::Error(reason) if reason == VERSION_MISMATCH_REASON
+        ));
+        assert!(
+            app.state
+                .lock()
+                .await
+                .logs
+                .iter()
+                .any(|(_, line)| line.contains("Kimi 实例身份异常详情：期望版本")
+                    && line.contains("实际版本"))
+        );
+
+        app.shutdown().await;
+        drop(fixture);
+
+        let fixture = fake_engine_fixture(&["first"]).await;
+        let app = fixture.app.clone();
+        let initial = start_running(&app).await;
         fs::write(app.config.kimi_home.join("dangerous-bypass"), b"1").unwrap();
-        let mut failures = 0u8;
-        assert!(!app.monitor_tick(&mut failures).await);
+        assert!(!app.monitor_tick_at(Instant::now()).await);
         {
             let state = app.state.lock().await;
             assert!(matches!(
                 state.service,
-                Service::Error(reason) if reason == HEALTH_FAILED_REASON
+                Service::Error(reason) if reason == BYPASS_AUTH_REASON
             ));
             assert!(state.upstream.is_none());
+            assert!(state.group.is_none());
+            assert_eq!(state.health.level, HealthLevel::Ok);
         }
         assert!(initial.closed.is_cancelled());
         app.shutdown().await;
@@ -4410,5 +5521,357 @@ server.serve_forever()
         );
         headers.remove(header::REFERER);
         assert!(same_origin(&headers, &development).is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "真实 72 秒 503 故障注入与持续 WS 隔离实测，单独运行"]
+    async fn isolated_real_72s_503_keeps_proxy_and_websocket_alive_until_recovery() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{client_async, tungstenite::client::IntoClientRequest};
+
+        let root = tempfile::TempDir::new().unwrap();
+        let binary = root.path().join("fake-kimi-ws");
+        fs::write(
+            &binary,
+            r#"#!/usr/bin/python3
+import base64, hashlib, http.server, json, os, pathlib, struct, sys
+if sys.argv[1:2] == ['--version']:
+    print('9.9.9')
+    raise SystemExit(0)
+
+def read_exact(rfile, count):
+    data = b''
+    while len(data) < count:
+        chunk = rfile.read(count - len(data))
+        if not chunk:
+            raise EOFError()
+        data += chunk
+    return data
+
+def send_frame(wfile, opcode, payload):
+    header = bytes([0x80 | opcode])
+    n = len(payload)
+    if n < 126:
+        header += bytes([n])
+    elif n < 65536:
+        header += bytes([126]) + struct.pack('!H', n)
+    else:
+        header += bytes([127]) + struct.pack('!Q', n)
+    wfile.write(header + payload)
+    wfile.flush()
+
+roots = []
+home_env = pathlib.Path(os.environ['KIMI_CODE_HOME'])
+memory_config = {}
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def reply(self, value, status=200):
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.headers.get('Upgrade', '').lower() == 'websocket':
+            key = self.headers['Sec-WebSocket-Key']
+            accept = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+            self.send_response(101)
+            self.send_header('Upgrade', 'websocket')
+            self.send_header('Connection', 'Upgrade')
+            self.send_header('Sec-WebSocket-Accept', accept)
+            self.end_headers()
+            self.close_connection = True
+            try:
+                while True:
+                    b1, b2 = read_exact(self.rfile, 2)
+                    opcode = b1 & 0x0f
+                    length = b2 & 0x7f
+                    if length == 126:
+                        length = struct.unpack('!H', read_exact(self.rfile, 2))[0]
+                    elif length == 127:
+                        length = struct.unpack('!Q', read_exact(self.rfile, 8))[0]
+                    mask = read_exact(self.rfile, 4) if (b2 & 0x80) else b''
+                    payload = read_exact(self.rfile, length)
+                    if mask:
+                        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                    if opcode == 8:
+                        send_frame(self.wfile, 8, payload)
+                        break
+                    if opcode == 9:
+                        send_frame(self.wfile, 10, payload)
+                    elif opcode == 1:
+                        send_frame(self.wfile, 1, payload)
+            except Exception:
+                pass
+            return
+        if self.path == '/api/v1/healthz':
+            if (home_env / 'fail-healthz').exists():
+                self.reply({'error': 'injected 503 outage'}, 503)
+            else:
+                self.reply({'ok': True})
+        elif self.path == '/api/v1/meta':
+            self.reply({'code': 0, 'data': {'dangerous_bypass_auth': False, 'server_version': '9.9.9'}})
+        elif self.path == '/api/v1/workspaces':
+            self.reply({'code': 0, 'data': {'items': [{'root': r} for r in roots]}})
+        elif self.path == '/api/v1/config':
+            self.reply({'code': 0, 'data': {'environments': memory_config.get('environments', {})}})
+        else:
+            self.reply({'error': 'not found'}, 404)
+    def do_POST(self):
+        length = int(self.headers.get('Content-Length', '0'))
+        raw = json.loads(self.rfile.read(length) or b'{}')
+        if self.path == '/api/v1/workspaces':
+            r = raw.get('root')
+            if isinstance(r, str) and r not in roots:
+                roots.append(r)
+            self.reply({'code': 0, 'data': {'root': r}})
+        elif self.path == '/api/v1/config':
+            self.reply({'code': 0, 'data': {'environments': {}}})
+        else:
+            self.reply({'error': 'not found'}, 404)
+    def log_message(self, *args):
+        pass
+server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+origin = 'http://127.0.0.1:' + str(server.server_port)
+print(json.dumps({'origin': origin, 'ws_url': origin.replace('http://', 'ws://') + '/api/v1/ws', 'token': 'fake-token-1234567890'}), flush=True)
+server.serve_forever()
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let helper = root.path().join("engine-helper.py");
+        fs::write(
+            &helper,
+            "import json\nprint(json.dumps({'sandbox_status': 'verified', 'node_installer': {'available': True}}))\n",
+        )
+        .unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        config.binary = Some(binary.clone());
+        config.sandbox = Some(PathBuf::from("/bin/true"));
+        config.executor = Some(binary);
+        let project_dir = root.path().join("first");
+        fs::create_dir(&project_dir).unwrap();
+        let saved = Saved {
+            projects: vec![Project::select(project_dir.to_str().unwrap(), &config).unwrap()],
+            ..Saved::default()
+        };
+        let state_path = config.data.join("state.json");
+        fs::write(&state_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let env = EngineEnv::set(&helper);
+        let app = App::new(config).await.unwrap();
+        let initial = start_running(&app).await;
+        let engine_pid = initial.pid_for_test();
+
+        let monitor_task = tokio::spawn(app.clone().monitor());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_server = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+
+        let ws_url = format!("ws://{proxy_addr}/app/kimicode/web/api/v1/ws");
+        let mut ws_request = ws_url.into_client_request().unwrap();
+        ws_request.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_str(&format!("http://{proxy_addr}")).unwrap(),
+        );
+        ws_request
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        ws_request
+            .headers_mut()
+            .insert("x-trim-userid", HeaderValue::from_static("1000"));
+        ws_request
+            .headers_mut()
+            .insert("x-trim-username", HeaderValue::from_static("admin"));
+        ws_request
+            .headers_mut()
+            .insert("x-trim-isadmin", HeaderValue::from_static("true"));
+        let stream = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let (mut ws, _) = client_async(ws_request, stream).await.unwrap();
+
+        let http_client = reqwest::Client::new();
+        let http_proxy_url = format!("http://{proxy_addr}/app/kimicode/web/api/v1/workspaces");
+        let http_ok = |url: String| {
+            let client = http_client.clone();
+            async move {
+                client
+                    .get(&url)
+                    .header(
+                        "host",
+                        url.trim_start_matches("http://")
+                            .split('/')
+                            .next()
+                            .unwrap()
+                            .to_owned(),
+                    )
+                    .header("origin", format!("http://{proxy_addr}"))
+                    .header("sec-fetch-site", "same-origin")
+                    .header("x-trim-userid", "1000")
+                    .header("x-trim-username", "admin")
+                    .header("x-trim-isadmin", "true")
+                    .send()
+                    .await
+            }
+        };
+        assert_eq!(http_ok(http_proxy_url.clone()).await.unwrap().status(), 200);
+
+        fs::write(app.config.kimi_home.join("fail-healthz"), b"1").unwrap();
+        let started = std::time::Instant::now();
+        let mut saw_slow = false;
+        let mut saw_unresponsive = false;
+        for step in 0..24u32 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let text = format!("{{\"type\":\"probe\",\"seq\":{step}}}");
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                text.clone().into(),
+            ))
+            .await
+            .expect("503 期间 WS 发送失败");
+            let echoed = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("503 期间 WS 接收超时（连接中断）")
+                .expect("503 期间 WS 流意外关闭")
+                .expect("503 期间 WS 返回错误帧");
+            assert_eq!(echoed.into_text().unwrap().as_str(), text);
+
+            let status_text = reqwest::Client::new()
+                .get(format!("http://{proxy_addr}/app/kimicode/api/status"))
+                .header("host", proxy_addr.to_string())
+                .header("x-trim-userid", "1000")
+                .header("x-trim-username", "admin")
+                .header("x-trim-isadmin", "true")
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            let status_value: serde_json::Value = serde_json::from_str(&status_text).unwrap();
+            assert_eq!(status_value["service"], json!("running"));
+            let level = status_value["health"]["level"].as_str().unwrap().to_owned();
+            let elapsed = started.elapsed().as_secs();
+            if (24..=56).contains(&elapsed) {
+                assert_eq!(level, "slow", "elapsed {elapsed}s, health {status_value}");
+            }
+            if level == "slow" {
+                saw_slow = true;
+            }
+            if level == "unresponsive" {
+                saw_unresponsive = true;
+            }
+            if elapsed >= 70 {
+                assert_eq!(
+                    level, "unresponsive",
+                    "elapsed {elapsed}s, health {status_value}"
+                );
+                assert_eq!(http_ok(http_proxy_url.clone()).await.unwrap().status(), 200);
+            }
+            assert_eq!(initial.pid_for_test(), engine_pid);
+            assert!(initial.process_alive());
+            assert!(!initial.closed.is_cancelled());
+        }
+        assert!(saw_slow && saw_unresponsive);
+
+        fs::remove_file(app.config.kimi_home.join("fail-healthz")).unwrap();
+        let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let health = app.state.lock().await.health.clone();
+            if health.level == HealthLevel::Ok && health.failed_since.is_none() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < recover_deadline,
+                "503 结束后 10 秒内未恢复为 ok"
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(http_ok(http_proxy_url).await.unwrap().status(), 200);
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            "{\"type\":\"after-recovery\"}".into(),
+        ))
+        .await
+        .unwrap();
+        let after = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.into_text().unwrap().as_str(),
+            "{\"type\":\"after-recovery\"}"
+        );
+        assert_eq!(initial.pid_for_test(), engine_pid);
+
+        let _ = ws.close(None).await;
+        monitor_task.abort();
+        let _ = monitor_task.await;
+        proxy_server.abort();
+        let _ = proxy_server.await;
+        drop(env);
+        app.shutdown().await;
+    }
+
+    #[test]
+    fn picker_bridge_store_requires_issued_state_and_consumes_grants_once() {
+        let mut store = PickerBridgeStore::default();
+        let now = Instant::now();
+        assert!(!store.publish(
+            "f".repeat(64).as_str(),
+            "?status=success&appName=kimicode&state=x&path=[]",
+            now
+        ));
+
+        let state = store.begin(now).unwrap();
+        assert!(valid_pick_state(&state));
+        let forged_query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("status", "success")
+            .append_pair("appName", "kimicode")
+            .append_pair("method", "pickUserFile")
+            .append_pair("state", &state)
+            .append_pair("path", r#"["/vol1/a.txt"]"#)
+            .finish();
+        let forged_search = format!("?{forged_query}");
+        // Wrong query state never grants paths even with a real pending state,
+        // and still consumes the state once so it cannot be replayed.
+        assert!(!store.publish(&state, &forged_search.replace(&state, &"0".repeat(64)), now));
+        assert!(!store.take_grant("/vol1/a.txt", now));
+        assert!(store.take_result(&state, now).is_none());
+        assert!(!store.publish(&state, &forged_search, now));
+
+        let state = store.begin(now).unwrap();
+        let other_app = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("status", "success")
+            .append_pair("appName", "other-app")
+            .append_pair("state", &state)
+            .append_pair("path", r#"["/vol1/b.txt"]"#)
+            .finish();
+        assert!(store.publish(&state, &format!("?{other_app}"), now));
+        assert!(store.take_result(&state, now).is_some());
+        assert!(store.take_result(&state, now).is_none());
+        assert!(!store.take_grant("/vol1/b.txt", now));
+
+        let state = store.begin(now).unwrap();
+        let ok_query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("status", "success")
+            .append_pair("appName", "kimicode")
+            .append_pair("method", "pickUserFile")
+            .append_pair("state", &state)
+            .append_pair("path", r#"["/vol1/a.txt", ".hidden", ""]"#)
+            .finish();
+        assert!(store.publish(&state, &format!("?{ok_query}"), now));
+        assert!(store.take_grant("/vol1/a.txt", now));
+        assert!(!store.take_grant("/vol1/a.txt", now));
+        assert!(!store.take_grant(".hidden", now));
+
+        let expiring = store.begin(now).unwrap();
+        assert!(!store.publish(
+            &expiring,
+            &format!("?status=cancel&state={expiring}"),
+            now + PICKER_STATE_TTL + Duration::from_secs(1),
+        ));
     }
 }

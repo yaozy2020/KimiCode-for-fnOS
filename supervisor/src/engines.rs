@@ -533,8 +533,11 @@ pub async fn helper_cancellable(
     // package. The path always comes from this process's own configuration,
     // never from the caller's environment.
     let baseline = base.package_root.as_ref().map(|root| root.join("kimi-web"));
+    let tmp = base.sandbox_tmp()?;
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", &tmp)
+        .env("KIMICODE_SANDBOX_TMP", &tmp)
         .envs(baseline.map(|path| ("KIMICODE_BASELINE_WEB", path)))
         .envs(base.sandbox.as_ref().map(|path| ("KIMICODE_SANDBOX", path)));
     run_helper(&mut cmd, cancel, Duration::from_secs(240)).await
@@ -670,6 +673,7 @@ mod tests {
     #[test]
     fn verify_binary_rejects_tampered_npm_and_native_entries() {
         let (_root, mut config) = fixture().unwrap();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
         let sha256 = |path: &Path| {
             let output = std::process::Command::new("/usr/bin/sha256sum")
                 .arg(path)

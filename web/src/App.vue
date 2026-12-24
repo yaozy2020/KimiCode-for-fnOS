@@ -14,6 +14,7 @@ import ActionLink from './components/ActionLink.vue'
 import KimiIcon from './views/KimiIcon.vue'
 import { authorizeProject, readProjectAuthorization } from './projectPicker'
 import { getSetupStep } from './setup'
+import { formatHealthDuration, healthAdviceKey, healthHasIssue, healthReasonKey, healthStageKey, healthTitleKey, parseServiceHealth } from './health'
 import { resolveConsoleView } from './viewRouting'
 import type { ConsoleRequestedView as RequestedView, ConsoleView as View } from './viewRouting'
 import { t } from './i18n'
@@ -185,6 +186,32 @@ const serviceState = computed(() => {
   if (statusError.value) return ''
   const state = status.value?.service
   return state === 'running' ? 'running' : state === 'starting' || state === 'stopping' ? 'degraded' : 'stopped'
+})
+const runtimeHealth = computed(() => parseServiceHealth(status.value?.health))
+const runtimeHealthIssue = computed(() => healthHasIssue(runtimeHealth.value))
+const runtimeHealthTitle = computed(() => t(healthTitleKey(runtimeHealth.value)))
+const runtimeHealthAdvice = computed(() => {
+  const key = healthAdviceKey(runtimeHealth.value)
+  return key ? t(key) : ''
+})
+const runtimeHealthReason = computed(() => {
+  const health = runtimeHealth.value
+  const key = healthReasonKey(health.reason)
+  const reasonText = key ? t(key) : health.reason || ''
+  if (!reasonText) return ''
+  const targetPath = health.target === 'healthz' ? '/api/v1/healthz' : health.target === 'meta' ? '/api/v1/meta' : ''
+  const stageKey = healthStageKey(health.stage)
+  const context = [
+    targetPath ? t('health.targetPrefix', { target: targetPath }) : '',
+    stageKey ? t(stageKey) : '',
+  ].filter(Boolean).join(' · ')
+  return context ? `${context}：${reasonText}` : reasonText
+})
+const runtimeHealthDuration = computed(() => {
+  const { minutes, seconds } = formatHealthDuration(runtimeHealth.value.duration_seconds)
+  return minutes > 0
+    ? t('health.durationMinutes', { minutes, seconds })
+    : t('health.durationSeconds', { seconds })
 })
 
 watch(pageTitle, title => { document.title = `${title} · Kimi Code` }, { immediate: true })
@@ -710,6 +737,23 @@ onUnmounted(() => {
             </div>
             <p v-else-if="status.service === 'error'" class="card-note">{{ t('overview.error') }}</p>
             <p v-else class="card-note">{{ t('overview.needProject') }}</p>
+            <div v-if="!statusError && status.service === 'running' && runtimeHealthIssue" class="health-status" data-testid="runtime-health" :data-level="runtimeHealth.level" :data-transient="runtimeHealth.transient_failed ? 'true' : 'false'">
+              <div class="health-head">
+                <span class="health-dot" aria-hidden="true"></span>
+                <span class="health-kind">{{ t('health.kind') }}</span>
+                <strong class="health-title" role="status" aria-live="polite" aria-atomic="true">{{ runtimeHealthTitle }}</strong>
+              </div>
+              <div class="health-details">
+                <div class="health-meta">
+                  <span>{{ runtimeHealthDuration }}</span>
+                  <span v-if="runtimeHealth.failures > 0">{{ t('health.failures', { count: runtimeHealth.failures }) }}</span>
+                  <span v-if="runtimeHealth.http_status !== null">HTTP {{ runtimeHealth.http_status }}</span>
+                  <span v-if="runtimeHealth.probe_ms > 0">{{ t('health.probeElapsed', { ms: runtimeHealth.probe_ms }) }}</span>
+                </div>
+                <p v-if="runtimeHealthReason" class="health-reason">{{ t('health.reasonLabel', { reason: runtimeHealthReason }) }}</p>
+                <p v-if="runtimeHealthAdvice" class="health-advice">{{ runtimeHealthAdvice }}</p>
+              </div>
+            </div>
           </div>
           <div class="card-actions">
             <ActionLink v-if="canOpen && !status.native_web" :href="WORKSPACE_URL" variant="primary">{{ t('overview.enter') }}</ActionLink>
@@ -773,7 +817,7 @@ onUnmounted(() => {
             <p class="section-label">{{ t('overview.recentErrors') }}</p>
             <div v-if="status.error" class="notice notice-warn">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
-              <span>{{ status.error }}</span>
+              <span>{{ status.error_detail ? `${status.error}（${status.error_detail}）` : status.error }}</span>
             </div>
             <p v-else class="card-note">{{ t(statusError ? 'overview.cannotQuery' : 'overview.noErrors') }}</p>
             <div v-if="status.error" class="actions">
@@ -799,7 +843,7 @@ onUnmounted(() => {
           <p class="card-note">{{ t('logs.note') }}</p>
           <div v-if="status?.error" class="notice notice-warn">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
-            <span>{{ status.error }}</span>
+            <span>{{ status.error_detail ? `${status.error}（${status.error_detail}）` : status.error }}</span>
           </div>
           <div v-if="logsError" class="notice notice-danger" role="alert">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5m0 3h.01"/></svg>
@@ -858,3 +902,86 @@ onUnmounted(() => {
     </div>
   </dialog>
 </template>
+
+<style scoped>
+.health-status {
+  min-width: 0;
+  padding: 10px var(--sp-3);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-footnote1);
+  line-height: 1.6;
+  overflow-wrap: break-word;
+}
+.health-status[data-level="ok"] {
+  background: var(--token-bg);
+  border-color: var(--divider);
+}
+.health-status[data-level="slow"] {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+}
+.health-status[data-level="unresponsive"] {
+  background: var(--health-orange-bg);
+  border-color: var(--health-orange-border);
+}
+.health-status[data-level="stalled"] {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+.health-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px var(--sp-2);
+  min-width: 0;
+}
+.health-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--success);
+}
+.health-status[data-level="slow"] .health-dot {
+  background: var(--warning);
+}
+.health-status[data-level="unresponsive"] .health-dot {
+  background: var(--health-orange);
+}
+.health-status[data-level="stalled"] .health-dot {
+  background: var(--danger-text);
+}
+.health-kind {
+  color: var(--text-sub);
+}
+.health-title {
+  color: var(--text-main);
+  font-size: var(--fs-body2);
+  font-weight: 600;
+}
+.health-details {
+  margin-top: var(--sp-1);
+  min-width: 0;
+}
+.health-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--sp-3);
+  color: var(--text-sub);
+}
+.health-reason,
+.health-advice {
+  margin-top: 2px;
+  color: var(--text-main);
+  text-wrap: pretty;
+}
+@media (forced-colors: active) {
+  .health-status {
+    border-color: CanvasText;
+  }
+  .health-dot {
+    background: CanvasText;
+  }
+}
+</style>
