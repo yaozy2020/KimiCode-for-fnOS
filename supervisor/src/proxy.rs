@@ -323,8 +323,8 @@ async fn native_file(
     let base = format!("{PREFIX}/instance/{}", upstream.instance);
     let bootstrap = format!(r#"<head><script src="{base}/_origin.js"></script>"#);
     let html = html
-        .replace("src=\"/", &format!("src=\"{base}/"))
-        .replace("href=\"/", &format!("href=\"{base}/"))
+        .replace("src=\"", &format!("src=\"{base}/"))
+        .replace("href=\"", &format!("href=\"{base}/"))
         .replacen("<head>", &bootstrap, 1);
     let mut response = axum::response::Html(html).into_response();
     static_files::protect_page(&mut response);
@@ -364,7 +364,12 @@ async fn workspace_file(
         } else if gateway {
             "<script src=\"/app/kimicode/plugins/fnos/client.js\"></script>"
         } else {
-            ""
+            "<script src=\"/app/kimicode/web/_plugins/fnos/client.js\"></script>"
+        };
+        let entry_meta = if gateway {
+            "<meta name=\"fnos-entry\" content=\"gateway\">"
+        } else {
+            "<meta name=\"fnos-entry\" content=\"lan\">"
         };
         let console_style = if gateway { CONSOLE_SAFE_TOP_STYLE } else { "" };
         // 工作台页面的写操作令牌：页面内同步可取，WebSocket 握手也能带上。
@@ -380,7 +385,7 @@ async fn workspace_file(
         let html = html.replacen(
                 "<head>",
                 &format!(
-                    "<head><meta name=\"fnos-instance\" content=\"{instance}\">{token_meta}{MOBILE_TRANSCRIPT_STYLE}{console_style}{plugin}"
+                    "<head><meta name=\"fnos-instance\" content=\"{instance}\">{entry_meta}{token_meta}{MOBILE_TRANSCRIPT_STYLE}{console_style}{plugin}"
                 ),
                 1,
             );
@@ -1300,11 +1305,20 @@ mod tests {
                 csp.contains("style-src 'self' 'unsafe-inline'"),
                 "注入的内联样式需要 CSP 放行"
             );
-            assert_eq!(
-                body.windows(b"plugins/fnos".len())
-                    .any(|part| part == b"plugins/fnos"),
-                gateway
-            );
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            let client_tag = if gateway {
+                "<script src=\"/app/kimicode/plugins/fnos/client.js\"></script>"
+            } else {
+                "<script src=\"/app/kimicode/web/_plugins/fnos/client.js\"></script>"
+            };
+            assert!(text.contains(client_tag), "{text}");
+            assert!(!text.contains("projects.js"), "普通布局不加载 projects.js");
+            let entry = if gateway {
+                "<meta name=\"fnos-entry\" content=\"gateway\">"
+            } else {
+                "<meta name=\"fnos-entry\" content=\"lan\">"
+            };
+            assert!(text.contains(entry), "缺少入口标记: {text}");
             assert_eq!(
                 body.windows(b"--safe-top:0px".len())
                     .any(|part| part == b"--safe-top:0px"),
@@ -1320,6 +1334,57 @@ mod tests {
                 .unwrap();
             assert_eq!(head.headers()[header::CONTENT_LENGTH], length);
             assert!(to_bytes(head.into_body(), 4096).await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn lan_package_entry_loads_only_restricted_client() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("package/web-dist");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("index.html"),
+            "<html><head></head><body></body></html>",
+        )
+        .unwrap();
+        for (gateway, expected) in [
+            (true, "<meta name=\"fnos-entry\" content=\"gateway\">"),
+            (false, "<meta name=\"fnos-entry\" content=\"lan\">"),
+        ] {
+            let response = workspace_file(
+                &root,
+                "/",
+                Request::new(Body::empty()),
+                "abc-123",
+                gateway,
+                None,
+            )
+            .await
+            .unwrap();
+            let body = to_bytes(response.into_body(), 16384).await.unwrap();
+            let html = String::from_utf8(body.to_vec()).unwrap();
+            assert!(html.contains(expected), "{html}");
+            assert!(html.contains("fnos-web\" content=\"npm\""));
+            assert!(!html.contains("kimi-csrf"));
+            if gateway {
+                assert!(
+                    html.contains("<script src=\"/app/kimicode/plugins/fnos/client.js\"></script>")
+                );
+                assert!(
+                    html.contains(
+                        "<script src=\"/app/kimicode/plugins/fnos/projects.js\"></script>"
+                    )
+                );
+            } else {
+                assert!(html.contains(
+                    "<script src=\"/app/kimicode/web/_plugins/fnos/client.js\"></script>"
+                ));
+                assert!(
+                    !html.contains("projects.js"),
+                    "内网入口不加载授权表单适配: {html}"
+                );
+                assert!(!html.contains("src=\"/app/kimicode/plugins/fnos/"));
+            }
         }
     }
 
