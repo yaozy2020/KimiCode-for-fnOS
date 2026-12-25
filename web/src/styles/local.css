@@ -714,6 +714,11 @@ header {
   justify-content: flex-end;
 
   margin-top: var(--sp-4); }
+.about-runtime {
+
+  margin-top: var(--sp-3);
+
+  font-size: var(--fs-footnote1); }
 /* 升级终端弹窗 */
 #upgradeModal .modal-box {
 
@@ -1037,7 +1042,7 @@ dialog.modal-overlay::backdrop {
    Kimi 专属结构，不再对表面色做强制覆盖。
    ============================================================ */
 
-/* /* 合并自 /tmp/kcx/miuix.css */ */
+/* 历史合并的 Miuix 本地差异 */
 html[data-ui-style="miuix"][data-theme="light"] {
 
   --bg: #f4f3f0;
@@ -1184,30 +1189,7 @@ html[data-ui-style="miuix"][data-theme="dark"] {
   --shadow-pop: 0 12px 30px rgba(0, 0, 0, 0.44);
 
   --shadow-modal: 0 22px 58px rgba(0, 0, 0, 0.56);
-}
-html[data-ui-style="miuix"][data-theme="dark"] .log-level-btn[aria-pressed="true"] {
-
-  background: #3a3d44;
-
-  color: #ffffff;
-
-  box-shadow: none;
-}
-html[data-ui-style="miuix"] .btn-secondary {
-
-  background: var(--token-bg);
-
-  border-color: transparent;
-
-  color: var(--text-main);
-}
-html[data-ui-style="miuix"] .btn-secondary:hover:not(:disabled) {
-
-  background: var(--card-hover);
-
-  border-color: transparent;
-}
-html[data-ui-style="miuix"] .about-dialog {
+}html[data-ui-style="miuix"] .about-dialog {
 
   border-color: transparent;
 
@@ -1216,28 +1198,7 @@ html[data-ui-style="miuix"] .about-dialog {
 html[data-ui-style="miuix"] .about-close-btn {
 
   border-radius: var(--r-full);
-}
-html[data-ui-style="miuix"] .terminal-card {
-
-  padding: 10px 10px;
-
-  gap: 6px;
-
-  border-radius: 18px;
-}
-html[data-ui-style="miuix"] .page-header {
-
-  background: transparent;
-
-  border: 0;
-
-  box-shadow: none;
-
-  backdrop-filter: none;
-
-  -webkit-backdrop-filter: none;
-}
-html[data-ui-style="fnos"] .page-header {
+}html[data-ui-style="fnos"] .page-header {
 
   background: var(--card-bg);
 
@@ -1247,63 +1208,8 @@ html[data-ui-style="fnos"] .page-header {
 
   padding: var(--sp-3) var(--sp-4);
 }
-@media (max-width: 768px) {
-  html[data-ui-style="miuix"] body {
-
-    padding-left: max(var(--sp-3), env(safe-area-inset-left, 0px));
-
-    padding-right: max(var(--sp-3), env(safe-area-inset-right, 0px));
-  }
-  /* 悬浮胶囊底栏：位置由共享层的 --nav-inset 决定，这里补安全区与五列栅格。 */
-  html[data-ui-style="miuix"] .section-nav {
-
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-  }
-  html[data-ui-style="miuix"] .section-nav a {
-
-    min-height: 52px;
-
-    padding: 5px 2px 4px;
-
-    gap: 4px;
-
-    color: var(--text-sub);
-
-    font-size: var(--fs-caption);
-
-    line-height: 1.2;
-
-    white-space: nowrap;
-  }
-  html[data-ui-style="miuix"] .section-nav a[aria-current="page"] {
-
-    background: var(--primary-soft);
-
-    box-shadow: inset 0 0 0 1px var(--primary-border);
-
-    color: var(--text-main);
-  }
-  html[data-ui-style="miuix"] .section-nav a[aria-current="page"] svg {
-
-    color: var(--primary-text);
-  }
-  /* 弹窗在窄屏从底部升起。 */
-  html[data-ui-style="miuix"] .modal-overlay {
-
-    align-items: flex-end;
-
-    padding: 12px;
-
-    padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
-  }
-  html[data-ui-style="miuix"] .modal-box {
-
-    margin-top: 0;
-
-    border-radius: 26px;
-  }
-}
-/* /* 合并自 /tmp/kcx/kimi.css */ */
+@media (max-width: 768px) {}
+/* 历史合并的 Kimi 本地差异 */
 
 html, body {
 
@@ -1406,35 +1312,7 @@ h2 {
   display: block; }
 @media (min-width: 769px) { .page-brand {
 
-    display: none; } }
-.skip {
-
-  position: fixed;
-
-  z-index: 2147483000;
-
-  inset: var(--sp-2) auto auto var(--sp-2);
-
-  padding: var(--sp-2) var(--sp-3);
-
-  border: 1px solid var(--card-border);
-
-  border-radius: var(--r-sm);
-
-  background: var(--card-bg);
-
-  color: var(--text-main);
-
-  text-decoration: none;
-
-  transform: translateY(-160%);
-}
-.skip:focus {
-
-  transform: none;
-
-  box-shadow: var(--shadow-pop); }
-.sr-only {
+    display: none; } }.sr-only {
 
   position: absolute;
 
@@ -1511,7 +1389,7 @@ h2 {
   padding: 0;
 
   list-style: none; }
-.workspace-row {
+.workspace-list .workspace-row {
 
   display: grid;
 
@@ -1566,15 +1444,15 @@ html[data-ui-style="miuix"] .workspace-actions button:hover:enabled {
 
   background: var(--token-bg); }
 @media (max-width: 900px) {
-  .workspace-row {
+  .workspace-list .workspace-row {
 
     grid-template-columns: minmax(5em, 1fr) auto;
 
     gap: 2px 6px; }
-  .workspace-row code {
+  .workspace-list .workspace-row code {
 
     grid-column: 1 / -1; }
-  html[data-ui-style="miuix"] .workspace-row {
+  html[data-ui-style="miuix"] .workspace-list .workspace-row {
 
     padding-block: 12px 4px; }
   .workspace-actions {
@@ -2180,53 +2058,7 @@ pre {
 
   line-height: 1.55;
 }
-@media (max-width: 768px) {
-  html[data-ui-style="miuix"] {
-
-    --miuix-card-radius: 16px;
-
-    --miuix-card-padding-block: var(--sp-3);
-
-    --miuix-card-padding-inline: clamp(12px, 3.75vw, 16px);
-
-    --miuix-nav-radius: var(--r-full);
-
-    --miuix-nav-item-height: 44px;
-
-    --miuix-nav-padding: 6px;
-
-    --miuix-nav-bottom: calc(var(--nav-inset, 36px) + env(safe-area-inset-bottom, 0px));
-
-    --miuix-nav-space: calc(var(--miuix-nav-bottom) + var(--miuix-nav-item-height) + 2 * var(--miuix-nav-padding) + 2px + var(--sp-4));
-
-    scroll-padding-bottom: var(--miuix-nav-space);
-  }
-  /* 切换外观时，页面、导航文字与卡片同帧换色，保留按压反馈。 */
-  html[data-ui-style="miuix"] body, html[data-ui-style="miuix"] {
-
-    transition: none; }
-  .section-nav a, .btn, button {
-
-    transition-property: transform; }
-  html[data-ui-style="miuix"] .section-nav a {
-
-    min-height: var(--miuix-nav-item-height);
-
-    gap: 2px;
-
-    padding: 3px 2px;
-
-    border-radius: var(--r-full);
-  }
-  html[data-ui-style="miuix"] .section-nav a svg {
-
-    width: 19px;
-
-    height: 19px; }
-  html[data-ui-style="miuix"] .section-nav a[aria-current="page"] {
-
-    box-shadow: none; }
-  .desktop-nav-label {
+@media (max-width: 768px) {  .desktop-nav-label {
 
     display: none; }
   .section-nav .mobile-nav-label {
@@ -2292,11 +2124,7 @@ pre {
 
     gap: 2px 6px;
 
-    min-width: 0; }
-  .page-header h1 {
-
-    font-size: var(--fs-title3); }
-  .page-header > div > p {
+    min-width: 0; }  .page-header > div > p {
 
     flex-basis: 100%;
 
@@ -2307,7 +2135,10 @@ pre {
   .page-header .engine-intro {
 
     display: none; }
-  html[data-ui-style="miuix"] .card, .card-body {
+  /* 两个选择器都要带风格属性：共享层 base.css 的 .card-body 与 miuix.css 的 .card
+     在本文件之后加载，裸选择器压不过它们，窄屏卡片间距会退回 12px / 16px。 */
+  html[data-ui-style="miuix"][data-theme] .card,
+  html[data-ui-style="miuix"][data-theme] .card-body {
 
     gap: var(--sp-2); }
   html[data-ui-style="miuix"] .card-title, #startup-title {
@@ -2345,20 +2176,20 @@ pre {
     margin-top: 0;
 
     padding-top: var(--sp-2); }
-  .workspace-row {
+  .workspace-list .workspace-row {
 
     row-gap: 0;
 
     scroll-margin-bottom: 0; }
-  html[data-ui-style="miuix"] .workspace-row {
+  html[data-ui-style="miuix"] .workspace-list .workspace-row {
 
     padding-block: var(--sp-2) 0; }
   .engine-list {
 
-    gap: 6px; }
+    gap: 4px; }
   .engine-row {
 
-    padding: 8px 10px;
+    padding: 6px 10px;
 
     row-gap: 6px;
 
@@ -2398,6 +2229,12 @@ pre {
     inset: -4px 0;
 
     margin: -1px;
+  }
+  /* 共享层的 html[data-ui-style="miuix"] button 在本文件之后加载，同权重会压回 38px；
+     启动方式按钮按本文件声明保持 44px 触控高度。 */
+  html[data-ui-style="miuix"][data-theme] .startup-options button {
+
+    min-height: 44px;
   }
   .field input, .field select {
 
@@ -2759,21 +2596,58 @@ html[data-ui-style="miuix"][data-theme="dark"] .modal-input {
 .empty .kimi-icon {
 
   margin-block-end: var(--sp-1); }
-
-/* 跳到主要内容：聚焦前移出视口，键盘聚焦时回到左上角，
-   避免无障碍入口常态遮挡页面内容。 */
+/* tabindex="-1" 仅作程序化聚焦锚点（切换分区后的标题、错误摘要等），不画焦点框；
+   iOS WebKit 点按链接不移 DOM 焦点，随后的 focus() 会命中 :focus-visible。
+   tabindex="0" 的可交互区域（如日志列表）保留键盘焦点框。 */
+html[data-ui-style][data-theme] [tabindex="-1"]:focus,
+html[data-ui-style][data-theme] [tabindex="-1"]:focus-visible {
+  outline: none;
+}
+@media (max-width: 768px) {  html[data-ui-style="miuix"][data-theme] .section-nav a,
+  html[data-ui-style="miuix"][data-theme] .btn,
+  html[data-ui-style="miuix"][data-theme] button {
+    transition-property: transform;
+  }
+  /* 切换外观时页面与导航同帧换色，避免卡片已变色而页面底色还停在浅色。 */
+  html[data-ui-style="miuix"][data-theme],
+  html[data-ui-style="miuix"][data-theme] body {
+    transition: none;
+  }
+}
+/* 锁定的共享层 base.css 移动端底栏只有四列，五个分区会把第五项折到第二行；
+   悬浮胶囊本身已由 --nav-inset 抬离home 指示条，不需要再叠加安全区，
+   去掉列间距才能在 320px 下保住 44px 触控宽度。其余几何与表面继续交给共享层。 */
+@media (max-width: 768px) {
+  html[data-ui-style][data-theme] {
+    scroll-padding-bottom: 120px;
+  }
+  /* 滚到底时内容也要让开固定底栏：共享层只留 68px，而底栏在窄屏标签换行后占 103px。 */
+  html[data-ui-style][data-theme] body {
+    padding-bottom: calc(104px + env(safe-area-inset-bottom, 0px));
+  }
+  html[data-ui-style="miuix"][data-theme] .section-nav {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 0;
+    bottom: var(--nav-inset);
+    padding-bottom: 5px;
+  }
+}
+/* 跳到主要内容：聚焦前移出视口，键盘聚焦时回到左上角；
+   不给样式时它会留在文档流里，常态占掉页面顶部一条。 */
 .skip {
   position: fixed;
-  top: -100px;
-  left: var(--sp-3);
-  z-index: 7000;
-  padding: 10px 14px;
-  border-radius: var(--r-md);
+  z-index: 2147483000;
+  inset: var(--sp-2) auto auto var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--card-border);
+  border-radius: var(--r-sm);
   background: var(--card-bg);
-  color: var(--primary);
-  box-shadow: var(--shadow-pop, none);
+  color: var(--text-main);
+  text-decoration: none;
+  transform: translateY(-160%);
 }
 .skip:focus,
 .skip:focus-visible {
-  top: var(--sp-3);
+  transform: none;
+  box-shadow: var(--shadow-pop);
 }
