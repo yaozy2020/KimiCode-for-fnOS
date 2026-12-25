@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import KimiIcon from './KimiIcon.vue'
 import { authorizedFetch, type ServiceState } from '../api'
 import { t, type MessageKey } from '../i18n'
@@ -21,6 +21,13 @@ const pendingSwitch = ref<SwitchTarget | null>(null)
 const list = ref<HTMLUListElement | null>(null)
 function supportsWorktree(row: Release) {
   return row.runtime === 'node' && row.adaptation === 'fnos-worktree-v1'
+}
+const o2NodeIds = new Set(['2.11.0-o2-node', '2.11.0-o2-node-basic'])
+const legacyO1NodeIds = new Set(['2.11.0-o1-node', '2.11.0-o1-node-basic'])
+function adaptationTag(row: Release) {
+  if (o2NodeIds.has(row.id)) return t('engines.meta.o2Node')
+  if (legacyO1NodeIds.has(row.id)) return t('engines.meta.o1Legacy')
+  return ''
 }
 interface Tool { id: string; name: string; available: boolean; path: string | null; version: string | null; reason: string | null }
 interface Environment { host: Tool[]; sandbox: Tool[] | null; sandbox_status: string; node_installer: { available: boolean; path: string | null; version: string | null; reason: string | null } }
@@ -53,10 +60,14 @@ function installLabel(row: Release) {
   return `${method} · ${sourceLabel(row.download_source || '')}`
 }
 function changeRuntime() {
-  void run(t('engines.stage.loadList'), async () => {
-    available.value = []
-    adaptationErrors.value = {}
-    notice.value = t('engines.notice.runtimeChanged')
+  const selected = runtime.value
+  catalogRequestId += 1
+  available.value = []
+  adaptationErrors.value = {}
+  notice.value = t('engines.notice.runtimeChanged')
+  error.value = ''
+  void enqueueRefresh().catch((reason) => {
+    if (runtime.value === selected) error.value = reason instanceof Error ? reason.message : t('engines.error.operationFailed')
   })
 }
 interface Row extends Release { installed: boolean }
@@ -77,6 +88,13 @@ const totalRows = computed(() => releases.value.length)
 const pageCount = computed(() => Math.max(1, Math.ceil(totalRows.value / PAGE_SIZE)))
 const rows = computed(() => releases.value.slice(page.value * PAGE_SIZE, (page.value + 1) * PAGE_SIZE))
 const currentOnPage = computed(() => rows.value.some(item => item.id === current.value))
+const showAdaptationHelp = computed(() =>
+  releases.value.some(item => o2NodeIds.has(item.id) || legacyO1NodeIds.has(item.id)),
+)
+const installHelpIds = computed(() => {
+  if (runtime.value !== 'node') return 'engine-install-help'
+  return showAdaptationHelp.value ? 'engine-install-form-help engine-install-help' : 'engine-install-form-help'
+})
 const firstActivation = computed(() => stopped.value && !current.value && items.value.length === 1)
 const canChoose = computed(() => !busy.value && (stopped.value || (props.service === 'running' && !!current.value)))
 const feedback = computed(() => error.value || (busy.value ? stage.value : notice.value))
@@ -98,6 +116,9 @@ async function call(path = '', body?: BodyInit) {
         && Number.isSafeInteger(data.affected_sessions) && data.affected_sessions > 0) {
       throw new WorktreeImpact(data.error, data.affected_sessions)
     }
+    if (path === '/download' && (response.status === 502 || response.status === 504)) {
+      throw new DownloadInterrupted()
+    }
     if (path === '/download' && typeof data.error === 'string' && data.error.includes('[adaptation_unsupported]')) {
       throw new EngineAdaptationFailure(data.error)
     }
@@ -117,9 +138,18 @@ async function refresh(target = page.value): Promise<void> {
     installed.push(...next.items)
   }
   items.value = installed
+  activeDownload = data.downloading
   current.value = data.current || ''
   page.value = Math.min(target, pageCount.value - 1)
   loaded.value = true
+}
+
+let catalogRequestId = 0
+let refreshQueue: Promise<void> = Promise.resolve()
+function enqueueRefresh(target = page.value): Promise<void> {
+  const task = refreshQueue.then(() => refresh(target), () => refresh(target))
+  refreshQueue = task.then(() => undefined, () => undefined)
+  return task
 }
 
 async function run(stageText: string, fn: () => Promise<void>, refreshAfter = true) {
@@ -127,7 +157,7 @@ async function run(stageText: string, fn: () => Promise<void>, refreshAfter = tr
   busy.value = true; stage.value = stageText; notice.value = ''; error.value = ''
   try {
     await fn()
-    if (refreshAfter) await refresh()
+    if (refreshAfter && !disposed) await enqueueRefresh()
   } catch (reason) {
     error.value = reason instanceof Error ? reason.message : t('engines.error.operationFailed')
   } finally {
@@ -137,30 +167,69 @@ async function run(stageText: string, fn: () => Promise<void>, refreshAfter = tr
 
 function reload() { void run(t('engines.stage.loadList'), async () => {}) }
 function check() {
+  const requestedRuntime = runtime.value
+  const requestId = ++catalogRequestId
   void run(t('engines.stage.fetchCatalog'), async () => {
     adaptationErrors.value = {}
+    const isCurrent = () => requestId === catalogRequestId && runtime.value === requestedRuntime
     try {
-      const data = await call(`/catalog?offset=0&limit=10&runtime=${runtime.value}`)
+      const data = await call(`/catalog?offset=0&limit=10&runtime=${requestedRuntime}`)
+      if (!isCurrent()) return
       available.value = data.items
       page.value = 0
     } catch {
+      if (!isCurrent()) return
       // 官方目录不可用时仍展示本地版本，保留离线管理入口。
-      await refresh()
+      await enqueueRefresh()
+      if (!isCurrent()) return
       throw new Error(t('engines.error.catalogUnavailable'))
     }
-    notice.value = t('engines.notice.catalogFetched')
+    if (isCurrent()) notice.value = t('engines.notice.catalogFetched')
   })
 }
 const pendingDownload = ref<string | null>(null)
 const cancellingDownload = ref(false)
 let cancelRequested = false
+let activeDownload: string | null | undefined
+let disposed = false
+let wakePoll: (() => void) | undefined
+onUnmounted(() => { disposed = true; wakePoll?.() })
+class DownloadInterrupted extends Error {}
+
+async function installRelease(id: string): Promise<Release | undefined> {
+  const previousBasic = items.value.some(item => item.id === `${id}-basic`)
+  try {
+    return await call('/download', JSON.stringify({id, download_source: downloadSource.value}))
+  } catch (reason) {
+    if (!(reason instanceof DownloadInterrupted || reason instanceof TypeError)) throw reason
+  }
+  // The installer owns the task after a disconnect. Only replay reads.
+  stage.value = t('engines.stage.confirmDownload', { id })
+  const deadline = performance.now() + 600_000
+  while (!disposed && !cancelRequested && performance.now() < deadline) {
+    try { await enqueueRefresh() } catch { break }
+    if (disposed || cancelRequested) return
+    if (activeDownload !== id) {
+      const published = items.value.find(item => item.id === id || (!previousBasic && item.id === `${id}-basic`))
+      if (published) return published
+      break
+    }
+    await new Promise<void>(resolve => {
+      const timer = window.setTimeout(resolve, 5000)
+      wakePoll = () => { window.clearTimeout(timer); resolve() }
+    })
+    wakePoll = undefined
+  }
+  if (!disposed && !cancelRequested) throw new Error(t('engines.error.downloadUnknown'))
+}
 function download(id: string) {
+  if (busy.value) return
   pendingDownload.value = id
   delete adaptationErrors.value[id]
   void run(t('engines.stage.download', { id }), async () => {
     try {
-      const installed: Release = await call('/download', JSON.stringify({id, download_source: downloadSource.value}))
-      if (cancelRequested) return
+      const installed = await installRelease(id)
+      if (!installed || cancelRequested || disposed) return
       if (installed.id !== id) available.value = available.value.filter(item => item.id !== id)
       emit('changed')
       if (installed.id === `${id}-basic`) {
@@ -217,7 +286,7 @@ function submitSwitch({ id, from, impact }: SwitchTarget) {
       await call('/select', JSON.stringify({ id, restart_from: from, confirm_worktree_loss: impact?.count }))
     } catch (reason) {
       // A failed restart can still leave a new version selected. Reconcile both views.
-      await refresh().catch(() => { loaded.value = false })
+      await enqueueRefresh().catch(() => { loaded.value = false })
       if (!(reason instanceof WorktreeImpact) || !loaded.value) throw reason
       await askSwitch({ id, from, impact: reason })
       return
@@ -227,7 +296,7 @@ function submitSwitch({ id, from, impact }: SwitchTarget) {
     notice.value = from ? t('engines.notice.switched', { id })
       : rows.value.some(row => row.id === id && row.runtime === 'native') ? t('engines.notice.nativeEnabled')
       : props.hasProjects ? t('engines.notice.enabledStopped') : t('engines.notice.enabledNeedProject')
-    try { await refresh() }
+    try { await enqueueRefresh() }
     catch { throw new Error(t('engines.notice.refreshFailed', { notice: notice.value })) }
   }, false)
 }
@@ -292,24 +361,24 @@ onMounted(() => {
       <form class="engine-install-options" :action="catalogAction" method="get" :aria-label="t('engines.form.aria')" @submit.prevent="check">
         <div class="field">
           <label class="field-label" for="engine-runtime">{{ t('engines.form.runtime') }}</label>
-          <select id="engine-runtime" v-model="runtime" name="runtime" :disabled="busy" aria-describedby="engine-install-help" @change="changeRuntime">
+          <select id="engine-runtime" v-model="runtime" name="runtime" :disabled="busy" :aria-describedby="installHelpIds" @change="changeRuntime">
             <option value="node">{{ t('engines.form.runtimeNode') }}</option>
             <option value="native">{{ t('engines.form.runtimeNative') }}</option>
           </select>
         </div>
         <div class="field">
           <label class="field-label" for="engine-download-source">{{ t('engines.form.source') }}</label>
-          <select v-if="runtime === 'node'" id="engine-download-source" v-model="npmSource" name="download_source" :disabled="busy" aria-describedby="engine-install-help">
+          <select v-if="runtime === 'node'" id="engine-download-source" v-model="npmSource" name="download_source" :disabled="busy" :aria-describedby="installHelpIds">
             <option value="npmjs">{{ t('engines.source.npmjs') }}</option>
             <option value="npmmirror">{{ t('engines.source.npmmirror') }}</option>
           </select>
-          <select v-else id="engine-download-source" name="download_source" disabled aria-describedby="engine-install-help">
+          <select v-else id="engine-download-source" name="download_source" disabled :aria-describedby="installHelpIds">
             <option value="official">{{ t('engines.source.official') }}</option>
           </select>
         </div>
         <button class="btn-sm" :class="firstActivation ? 'btn-outline' : 'btn-primary'" type="submit" :disabled="busy">{{ t('engines.form.check') }}</button>
       </form>
-      <p id="engine-install-help" class="card-note" role="status">{{ t(runtime === 'node' ? 'engines.form.helpNode' : 'engines.form.helpNative') }}</p>
+      <p v-if="runtime === 'node'" id="engine-install-form-help" class="card-note" role="status">{{ t('engines.form.helpNodeBrief') }}</p>
       <template v-if="!loaded && !error">
         <div v-if="busy" class="busy-state">
           <span class="progress-track" aria-hidden="true"><span class="progress-bar"></span></span>
@@ -339,8 +408,8 @@ onMounted(() => {
                   <span class="engine-version">{{ row.id }}</span>
                   <span v-if="row.installed" class="engine-tags" :class="{ 'is-active': row.id === current }">{{ t(row.id === current ? 'engines.tag.active' : 'engines.tag.installed') }}</span>
                 </div>
-                <span v-if="row.installed" class="release-meta"><span>{{ installLabel(row) }}</span> · <span>{{ t(row.runtime === 'native' ? 'engines.meta.nativeOnly' : supportsWorktree(row) ? 'engines.meta.worktree' : 'engines.meta.basic') }}</span></span>
-                <span v-else-if="row.source === 'official'" class="release-meta">{{ t(row.runtime === 'native' ? 'engines.method.native' : 'engines.method.node') }} · {{ sourceLabel(downloadSource) }}</span>
+                <span v-if="row.installed" class="release-meta"><span>{{ installLabel(row) }}</span> · <span>{{ t(row.runtime === 'native' ? 'engines.meta.nativeOnly' : supportsWorktree(row) ? 'engines.meta.worktree' : 'engines.meta.basic') }}</span><template v-if="adaptationTag(row)"> · <span>{{ adaptationTag(row) }}</span></template></span>
+                <span v-else-if="row.source === 'official'" class="release-meta">{{ t(row.runtime === 'native' ? 'engines.method.native' : 'engines.method.node') }} · {{ sourceLabel(downloadSource) }}<template v-if="adaptationTag(row)"> · <span>{{ adaptationTag(row) }}</span></template></span>
               </div>
               <button v-if="!row.installed" class="btn-outline btn-sm" type="button" :disabled="busy" :aria-label="t('engines.downloadAria', { id: row.id })" :aria-describedby="adaptationErrors[row.id] ? `engine-download-error-${row.id}` : undefined" @click="download(row.id)">{{ t('engines.download') }}</button>
               <div v-else-if="row.id !== current" class="engine-actions">
@@ -350,7 +419,7 @@ onMounted(() => {
               <p v-if="adaptationErrors[row.id]" class="engine-row-error" role="alert" :id="`engine-download-error-${row.id}`">{{ adaptationErrors[row.id] }}</p>
               <div v-if="pendingDownload === row.id" class="engine-download-progress">
                 <div class="engine-download-heading">
-                  <span class="card-note" role="status">{{ t(cancellingDownload ? 'engines.cancelling' : 'engines.downloading', { id: row.id }) }}</span>
+                  <span class="card-note" role="status">{{ cancellingDownload ? t('engines.cancelling', { id: row.id }) : stage }}</span>
                   <button class="btn-outline btn-sm" type="button" :disabled="cancellingDownload" @click="cancelDownload">{{ t(cancellingDownload ? 'engines.cancellingShort' : 'engines.cancelDownload') }}</button>
                 </div>
                 <span class="progress-track" aria-hidden="true"><span class="progress-bar"></span></span>
@@ -365,6 +434,7 @@ onMounted(() => {
           <p class="card-note">{{ t('engines.shareNote') }}</p>
         </template>
       </template>
+      <p v-if="runtime !== 'node' || showAdaptationHelp" id="engine-install-help" class="card-note">{{ t(runtime === 'node' ? 'engines.form.helpNode' : 'engines.form.helpNative') }}</p>
     </div>
     <Teleport to="body">
       <div v-if="loaded && feedback && (!pendingDownload || error)" class="engine-feedback" :class="{ 'is-error': error }">
