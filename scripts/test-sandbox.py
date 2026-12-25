@@ -503,7 +503,7 @@ assert p1.returncode == 0 and (p1.stdout or p1.stderr) == (p3.stdout or p3.stder
                 env=env, capture_output=True, text=True, timeout=20,
             )
             self.assertEqual(second.returncode, 0,
-                             f'stdout={result.stdout!r} stderr={result.stderr!r}')
+                             f'stdout={second.stdout!r} stderr={second.stderr!r}')
             self.assertEqual(
                 (shared / 'attachments' / 'report.md').read_text(), 'report-body',
             )

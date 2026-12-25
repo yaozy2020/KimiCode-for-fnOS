@@ -323,8 +323,8 @@ async fn native_file(
     let base = format!("{PREFIX}/instance/{}", upstream.instance);
     let bootstrap = format!(r#"<head><script src="{base}/_origin.js"></script>"#);
     let html = html
-        .replace("src=\"", &format!("src=\"{base}/"))
-        .replace("href=\"", &format!("href=\"{base}/"))
+        .replace("src=\"/", &format!("src=\"{base}/"))
+        .replace("href=\"/", &format!("href=\"{base}/"))
         .replacen("<head>", &bootstrap, 1);
     let mut response = axum::response::Html(html).into_response();
     static_files::protect_page(&mut response);
