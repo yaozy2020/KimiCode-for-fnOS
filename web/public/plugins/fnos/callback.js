@@ -2,7 +2,7 @@
   const STORE_KEY = 'kimicode.fnos-pick-result'
   const RESULT_API = location.pathname.startsWith('/app/kimicode/web/')
     ? '/app/kimicode/web/api/plugin/fnos/auth-result'
-    : '/app/kimicode/api/plugin/fnos/auth-result' 
+    : '/app/kimicode/api/plugin/fnos/auth-result'
   const params = new URLSearchParams(location.search)
   let paths = []
   try {

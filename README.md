@@ -89,7 +89,7 @@ python3 -B scripts/test-admin-ui.py --case engine_o2_coexistence
 python3 -B scripts/test-admin-ui.py --chromium /path/to/chromium
 ```
 
-不带参数运行全部 19 个用例。`--case` 指定单个用例函数名（如 `engine_o2_coexistence` 核对 2.11.0 新旧适配条目并存展示、旧条目保持「使用中」与新条目下载请求参数；安装 Playwright 后可用 `python3 -B scripts/test-admin-ui.py --help` 查看全部可选值）。`--chromium` 指定其他位置的 Chromium 可执行文件。缺少 `web/dist/index.html` 或任一用例失败时脚本以非零状态退出；该结果不替代真实引擎切换或真机验收。
+不带参数运行全部 21 个用例。`--case` 指定单个用例函数名（如 `engine_o2_coexistence` 核对 2.11.0 新旧适配条目并存展示、旧条目保持「使用中」与新条目下载请求参数；安装 Playwright 后可用 `python3 -B scripts/test-admin-ui.py --help` 查看全部可选值）。`--chromium` 指定其他位置的 Chromium 可执行文件。缺少 `web/dist/index.html` 或任一用例失败时脚本以非零状态退出；该结果不替代真实引擎切换或真机验收。
 
 ## 安全与数据边界（摘要）
 
@@ -157,4 +157,4 @@ python3 -B scripts/test-admin-ui.py --chromium /path/to/chromium
 - npm 安装方式复用本机 Node.js 24.16+，目录提供自包含的 2.8+；2.8.x 与原生二进制方式不支持 Worktree，2.9+ 需适配校验通过。
 - 「服务版本 → 本机环境」显示 Node/npm、Python/pip、Git、GitHub CLI（`gh`）、Shell 和已安装时的 Go/Rust/Java/PHP 在后台与沙箱的实际路径、版本和状态；识别的飞牛运行时套件只读复用，不自动安装环境。`gh` 只做离线 `gh --version` 版本探测：后台探测使用独立临时 `HOME`，沙箱内 `HOME` 为私有临时目录且不挂载宿主个人配置与密钥，因此版本检测可用但不继承宿主的 `gh` 登录状态。项目已有依赖保留在授权项目目录中。
 - npm 2.11.0 启动慢或预检提示「执行器握手超时」时，可在「服务版本」下载 `2.11.0-o2-node`（或列表中的对应新适配条目）并手动「切换到此版本」，预检最长等待 75 秒；失败会保留原版本并给出阶段原因，旧 `2.11.0-o1-node` 安装不会被删除。
-- 1.4.0 的真实网关、包账号授权/撤权、飞牛应用中心从 1.3.0 升级、工作区外文件 ACL、运行指标与启动日志真机表现、真实网关 504 断连恢复与真实模型聊天审批等真机验收按交付批次单独记录，此处不宣称已通过；运行指标与 504 下载确认已有本地 Node 单元测试核对，启动日志摘要已对照源码与既有测试断言（本次未运行 Rust 回归），1.3.0 及更早版本的历史验收结论也不直接套用到本包。
+- 在 fnOS 1.2.1202 虚拟机中，同证书开发者签名版 1.3.0 已原位升级到 1.4.0，项目授权和暗色设置保留。应用中心拒绝用开发者签名包直接覆盖商店版 1.3.0。商店用户请等待应用中心提供在线更新，无需为测试升级而卸载应用。详见[验收记录](./KimiCode-for-fnOS-设计方案.md#五开发顺序和验收)。
