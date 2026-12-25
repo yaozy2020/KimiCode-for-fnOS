@@ -18,7 +18,7 @@ Copyright 2026 KimiCode-for-fnOS contributors
 
 ### fnos-console-ui（Apache-2.0）
 
-管理页通过 npm 依赖引入 `fnos-console-ui`，使用其主题模块与飞牛原生风格层。
+管理页通过 npm 依赖引入 `fnos-console-ui`，使用其主题模块与飞牛风格层。
 该库本身又派生自 QwenPaw 与 KimiCode 两个控制台的共享样式，详见其 NOTICE。
 
 来源仓库：https://github.com/yaozy2020/fnos-console-ui
