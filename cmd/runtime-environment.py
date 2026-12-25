@@ -15,6 +15,7 @@ RUNTIME_ROOT = re.compile(r'vol[1-9][0-9]*/@appcenter/'
 SYSTEM_BINS = (Path('/usr/local/bin'), Path('/usr/bin'), Path('/bin'))
 SYSTEM_LIBS = tuple(map(Path, ('/lib/x86_64-linux-gnu', '/usr/lib/x86_64-linux-gnu',
                                '/lib64', '/usr/lib64', '/lib', '/usr/lib')))
+SANDBOX_PROBE_TIMEOUT = 45
 TOOLS = (
     ('node', 'Node.js', ('node',), ('--version',)),
     ('npm', 'npm', ('npm',), ('--version',)),
@@ -131,23 +132,40 @@ def report(sandbox, parent):
     host = probe()
     sandbox_tools = None
     sandbox_status = 'unavailable'
+    sandbox_reason = None
     if sandbox and Path(sandbox).is_file():
         with tempfile.TemporaryDirectory(prefix='.environment-', dir=parent) as folder:
             # The script itself is sent as code, no project or runtime file is
             # executed from a user-supplied location.
             code = Path(__file__).read_text()
-            result = subprocess.run([sandbox, '--project', folder, '--', '/usr/bin/python3', '-I', '-B', '-c', code, '--probe'],
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25,
-                                    env={'PATH': '/usr/bin:/bin', 'KIMI_CODE_CACHE_DIR': folder})
-            if result.returncode == 0:
-                try:
-                    sandbox_tools = json.loads(result.stdout)
-                    sandbox_status = 'verified'
-                except (ValueError, UnicodeError):
+            try:
+                result = subprocess.run(
+                    [sandbox, '--project', folder, '--', '/usr/bin/python3', '-I', '-B', '-c', code, '--probe'],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    timeout=SANDBOX_PROBE_TIMEOUT,
+                    env={'PATH': '/usr/bin:/bin', 'KIMI_CODE_CACHE_DIR': folder})
+                if result.returncode != 0:
                     sandbox_status = 'probe_failed'
-            else:
+                    sandbox_reason = 'exit_nonzero'
+                else:
+                    try:
+                        parsed = json.loads(result.stdout)
+                        if not isinstance(parsed, list):
+                            raise ValueError('probe result is not a list')
+                    except (ValueError, UnicodeError):
+                        sandbox_status = 'probe_failed'
+                        sandbox_reason = 'invalid_output'
+                    else:
+                        sandbox_tools = parsed
+                        sandbox_status = 'verified'
+            except subprocess.TimeoutExpired:
                 sandbox_status = 'probe_failed'
-    return {'host': host, 'sandbox': sandbox_tools, 'sandbox_status': sandbox_status}
+                sandbox_reason = 'timeout'
+            except (OSError, subprocess.SubprocessError):
+                sandbox_status = 'probe_failed'
+                sandbox_reason = 'spawn_failed'
+    return {'host': host, 'sandbox': sandbox_tools, 'sandbox_status': sandbox_status,
+            'sandbox_reason': sandbox_reason}
 
 
 if __name__ == '__main__':

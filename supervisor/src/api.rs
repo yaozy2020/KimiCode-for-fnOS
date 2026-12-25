@@ -615,6 +615,14 @@ impl App {
     }
 
     async fn stop(&self, reason: Option<&'static str>) -> Result<(), ApiError> {
+        self.stop_with_log(reason, None).await
+    }
+
+    async fn stop_with_log(
+        &self,
+        reason: Option<&'static str>,
+        diagnostic: Option<String>,
+    ) -> Result<(), ApiError> {
         let group = {
             let mut state = self.state.lock().await;
             if let Some(upstream) = state.upstream.take() {
@@ -638,6 +646,9 @@ impl App {
                 const MESSAGE: &str = "无法确认 Kimi 进程组已停止";
                 state.service = Service::Error(MESSAGE);
                 state.group = Some(group);
+                if let Some(line) = diagnostic {
+                    state.log(line);
+                }
                 state.log(MESSAGE);
                 return Err(unavailable(MESSAGE));
             }
@@ -647,7 +658,7 @@ impl App {
         if let Some(reason) = reason {
             let mut state = self.state.lock().await;
             state.service = Service::Error(reason);
-            state.log(reason);
+            state.log(diagnostic.unwrap_or_else(|| reason.to_owned()));
         }
         Ok(())
     }
@@ -2711,20 +2722,86 @@ async fn start(
     start_locked(app, operation).await
 }
 
-async fn startup_check(app: &App, engine: &Engine) -> Result<(), &'static str> {
+fn sandbox_startup_error(report: &serde_json::Value) -> Option<&'static str> {
+    if report["sandbox_status"] == "verified" {
+        return None;
+    }
+    Some(
+        match (
+            report["sandbox_status"].as_str(),
+            report["sandbox_reason"].as_str(),
+        ) {
+            (Some("probe_failed"), Some("timeout")) => {
+                "项目沙箱自检超时：沙箱探测超过 45 秒未完成，冷启动阶段系统资源紧张时可能出现，请稍后手动重新启动服务"
+            }
+            (Some("probe_failed"), Some("spawn_failed")) => {
+                "项目沙箱自检启动失败：无法启动沙箱隔离进程，请检查沙箱组件状态与运行权限"
+            }
+            (Some("probe_failed"), Some("exit_nonzero")) => {
+                "项目沙箱自检退出异常：沙箱隔离进程非正常退出，请检查系统隔离环境与资源状态"
+            }
+            (Some("probe_failed"), Some("invalid_output")) => {
+                "项目沙箱自检输出损坏：沙箱探测结果无法解析，请检查沙箱组件与运行环境完整性"
+            }
+            _ => "项目沙箱自检未通过，请检查系统隔离环境",
+        },
+    )
+}
+
+struct StartupPhase {
+    label: &'static str,
+    started: Instant,
+}
+
+impl StartupPhase {
+    fn new(label: &'static str) -> Self {
+        Self {
+            label,
+            started: Instant::now(),
+        }
+    }
+
+    async fn fail(&self, app: &App, reason: &'static str) {
+        let line = format!(
+            "启动失败 [{}]（阶段耗时 {} 毫秒）{}",
+            self.label,
+            self.started.elapsed().as_millis(),
+            reason
+        );
+        let _ = app.stop_with_log(Some(reason), Some(line)).await;
+    }
+}
+
+fn node_startup_error(report: &serde_json::Value) -> &'static str {
+    match report["node_installer"]["reason"].as_str() {
+        Some("node_missing") => "未找到 Node.js，请安装并启用 Node.js 24.16 或更高版本",
+        Some("node_permission") => "无法执行 Node.js，请检查应用对套件的访问权限",
+        Some("node_version") => "Node.js 版本过低，请升级至 24.16 或更高版本",
+        Some("node_probe_failed") => "无法读取 Node.js 版本，请检查套件运行状态",
+        _ => "Node.js 自检未通过，请安装或启用 Node.js 24.16 及以上版本",
+    }
+}
+
+async fn startup_check(
+    app: &App,
+    engine: &Engine,
+    phase: &mut StartupPhase,
+) -> Result<(), &'static str> {
     let report = engines::helper(&app.config, "environment", &[])
         .await
         .map_err(|_| "启动自检失败，请在服务版本页重新探测本机环境")?;
-    if report["sandbox_status"] != "verified" {
-        return Err("项目沙箱自检未通过，请检查系统隔离环境");
+    if let Some(reason) = sandbox_startup_error(&report) {
+        return Err(reason);
     }
     if engine.release.runtime.as_deref() == Some("node")
         && report["node_installer"]["available"] != true
     {
-        return Err("Node.js 自检未通过，请安装或启用 Node.js 24.16 及以上版本");
+        return Err(node_startup_error(&report));
     }
-    if process::version(&engine.config).await.as_deref() != Some(&engine.release.version) {
-        return Err("Kimi 服务版本自检未通过，请检查已启用的版本");
+    *phase = StartupPhase::new("引擎版本");
+    let actual = process::checked_version(&engine.config).await?;
+    if actual != engine.release.version {
+        return Err("Kimi 实际版本与已启用的版本不符，请核对服务版本");
     }
     Ok(())
 }
@@ -2846,7 +2923,6 @@ async fn prepare_projects_inner(
         return Err(ApiError::new(StatusCode::CONFLICT, "请先完成设备登录"));
     }
     state.service = Service::Starting;
-    state.log("正在自检 Kimi 服务版本和项目沙箱");
     Ok(Some(PreparedStart {
         projects,
         directories,
@@ -2862,17 +2938,25 @@ async fn launch_checked(app: &App, prepared: PreparedStart) {
     let Some(engine) = app.state.lock().await.engine.clone() else {
         return;
     };
-    if let Err(reason) = startup_check(app, &engine).await {
-        let _ = app.stop(Some(reason)).await;
+    let started = Instant::now();
+    let mut phase = StartupPhase::new("运行环境");
+    if let Err(reason) = startup_check(app, &engine, &mut phase).await {
+        phase.fail(app, reason).await;
         return;
     }
+    phase = StartupPhase::new("工作区授权");
     if !app.valid_projects(&projects).await {
-        let _ = app.stop(Some("启动自检期间工作区授权或访问权限失效")).await;
+        phase
+            .fail(app, "启动自检期间工作区授权或访问权限失效")
+            .await;
         return;
     }
-    app.state.lock().await.log("自检通过，正在启动 Kimi");
+    phase = StartupPhase::new("引擎启动");
     let result = process::spawn_web(&engine.config, &cwd, &projects, None, &engine.release).await;
     drop(directories);
+    if result.is_ok() {
+        phase = StartupPhase::new("工作区复核");
+    }
     match result {
         Ok((group, upstream)) if app.valid_projects(&projects).await => {
             let mut state = app.state.lock().await;
@@ -2881,16 +2965,19 @@ async fn launch_checked(app: &App, prepared: PreparedStart) {
             state.active_projects = projects;
             state.service = Service::Running;
             state.exit_detail = None;
-            state.log("Kimi 实例已通过健康检查");
+            state.log(format!(
+                "Kimi 启动成功，已通过自检和健康检查（共 {} 毫秒）",
+                started.elapsed().as_millis()
+            ));
         }
         Ok((group, upstream)) => {
             upstream.closed.cancel();
             app.state.lock().await.group = Some(group);
-            let _ = app.stop(Some("Kimi 启动期间项目授权或访问权限失效")).await;
+            phase.fail(app, "Kimi 启动期间项目授权或访问权限失效").await;
         }
         Err((message, group)) => {
             app.state.lock().await.group = group.map(|group| *group);
-            let _ = app.stop(Some(message)).await;
+            phase.fail(app, message).await;
         }
     }
 }
@@ -4135,6 +4222,188 @@ server.serve_forever()
         restart_checked(app).await.unwrap();
         drop(operation);
         app.state.lock().await.upstream.clone().unwrap()
+    }
+
+    #[test]
+    fn sandbox_startup_error_maps_fixed_labels() {
+        let generic = "项目沙箱自检未通过，请检查系统隔离环境";
+        let expected = [
+            (
+                "timeout",
+                "项目沙箱自检超时：沙箱探测超过 45 秒未完成，冷启动阶段系统资源紧张时可能出现，请稍后手动重新启动服务",
+            ),
+            (
+                "spawn_failed",
+                "项目沙箱自检启动失败：无法启动沙箱隔离进程，请检查沙箱组件状态与运行权限",
+            ),
+            (
+                "exit_nonzero",
+                "项目沙箱自检退出异常：沙箱隔离进程非正常退出，请检查系统隔离环境与资源状态",
+            ),
+            (
+                "invalid_output",
+                "项目沙箱自检输出损坏：沙箱探测结果无法解析，请检查沙箱组件与运行环境完整性",
+            ),
+        ];
+        let mut messages = std::collections::HashSet::new();
+        for (label, message) in expected {
+            let report = serde_json::json!({
+                "sandbox_status": "probe_failed",
+                "sandbox_reason": label,
+            });
+            let got = sandbox_startup_error(&report).unwrap();
+            assert_eq!(got, message);
+            assert_ne!(got, generic);
+            assert!(messages.insert(got));
+            assert!(!got.contains('/'));
+            assert!(!got.contains('\n'));
+        }
+        for report in [
+            serde_json::json!({"sandbox_status": "probe_failed"}),
+            serde_json::json!({"sandbox_status": "probe_failed", "sandbox_reason": serde_json::Value::Null}),
+            serde_json::json!({"sandbox_status": "probe_failed", "sandbox_reason": 45}),
+            serde_json::json!({"sandbox_status": "probe_failed", "sandbox_reason": "unknown_label"}),
+            serde_json::json!({"sandbox_status": "unavailable", "sandbox_reason": "timeout"}),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(sandbox_startup_error(&report), Some(generic));
+        }
+        assert_eq!(
+            sandbox_startup_error(&serde_json::json!({
+                "sandbox_status": "verified",
+                "sandbox_reason": "timeout",
+            })),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_check_reports_sandbox_reason_and_only_allows_verified() {
+        let fixture = fake_engine_fixture(&["project"]).await;
+        let engine = fixture
+            .app
+            .state
+            .lock()
+            .await
+            .engine
+            .clone()
+            .expect("fixture resolves bundled engine");
+        let helper = fixture.root.path().join("engine-helper.py");
+        let report_file = fixture.root.path().join("environment-report.json");
+        fs::write(
+            &helper,
+            "import pathlib\nprint(pathlib.Path(__file__).with_name('environment-report.json').read_text())\n",
+        )
+        .unwrap();
+        let generic = "项目沙箱自检未通过，请检查系统隔离环境";
+        let cases = [
+            (
+                "timeout",
+                "项目沙箱自检超时：沙箱探测超过 45 秒未完成，冷启动阶段系统资源紧张时可能出现，请稍后手动重新启动服务",
+            ),
+            (
+                "spawn_failed",
+                "项目沙箱自检启动失败：无法启动沙箱隔离进程，请检查沙箱组件状态与运行权限",
+            ),
+            (
+                "exit_nonzero",
+                "项目沙箱自检退出异常：沙箱隔离进程非正常退出，请检查系统隔离环境与资源状态",
+            ),
+            (
+                "invalid_output",
+                "项目沙箱自检输出损坏：沙箱探测结果无法解析，请检查沙箱组件与运行环境完整性",
+            ),
+        ];
+        for (label, expected) in cases {
+            let payload = serde_json::json!({
+                "sandbox_status": "probe_failed",
+                "sandbox_reason": label,
+                "node_installer": {"available": true},
+            });
+            fs::write(&report_file, payload.to_string()).unwrap();
+            let result =
+                startup_check(&fixture.app, &engine, &mut StartupPhase::new("运行环境")).await;
+            assert_eq!(result, Err(expected));
+            let state = fixture.app.state.lock().await;
+            assert!(matches!(state.service, Service::Stopped));
+            assert!(state.group.is_none());
+            drop(state);
+        }
+        for payload in [
+            serde_json::json!({"sandbox_status": "probe_failed", "node_installer": {"available": true}}),
+            serde_json::json!({"sandbox_status": "unavailable", "node_installer": {"available": true}}),
+            serde_json::json!({"sandbox_status": "probe_failed", "sandbox_reason": "unexpected", "node_installer": {"available": true}}),
+        ] {
+            fs::write(&report_file, payload.to_string()).unwrap();
+            assert_eq!(
+                startup_check(&fixture.app, &engine, &mut StartupPhase::new("运行环境")).await,
+                Err(generic)
+            );
+        }
+        fs::write(
+            &report_file,
+            serde_json::json!({
+                "sandbox_status": "verified",
+                "sandbox_reason": serde_json::Value::Null,
+                "node_installer": {"available": true},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            startup_check(&fixture.app, &engine, &mut StartupPhase::new("运行环境")).await,
+            Ok(())
+        );
+        fixture.app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn startup_log_only_reports_summary_or_blocking_phase() {
+        let fixture = fake_engine_fixture(&["project"]).await;
+        let app = &fixture.app;
+        let helper = fixture.root.path().join("engine-helper.py");
+        let original = fs::read(&helper).unwrap();
+        fs::write(&helper, r#"print('{"sandbox_status":"probe_failed","sandbox_reason":"timeout","stderr":"private-sentinel"}')"#).unwrap();
+        let before = app.state.lock().await.logs.len();
+        assert!(restart_checked(app).await.is_err());
+        {
+            let state = app.state.lock().await;
+            assert_eq!(state.logs.len(), before + 1);
+            let line = &state.logs.back().unwrap().1;
+            assert!(
+                line.contains("运行环境")
+                    && line.contains("沙箱")
+                    && line.contains("45 秒")
+                    && line.contains("毫秒")
+            );
+            assert!(!line.contains("private-sentinel"));
+            assert!(matches!(state.service, Service::Error(_)));
+        }
+        fs::write(&helper, original).unwrap();
+        start_running(app).await;
+        {
+            let state = app.state.lock().await;
+            assert_eq!(state.logs.len(), before + 2);
+            let line = &state.logs.back().unwrap().1;
+            assert!(line.contains("启动成功") && line.contains("毫秒"));
+            assert!(!line.contains("阶段"));
+        }
+        app.shutdown().await;
+    }
+
+    #[test]
+    fn startup_node_reasons_never_log_helper_text() {
+        for (reason, expected) in [
+            ("node_missing", "未找到"),
+            ("node_version", "过低"),
+            ("node_permission", "访问权限"),
+            ("node_probe_failed", "无法读取"),
+            ("private-sentinel", "自检未通过"),
+        ] {
+            let text = node_startup_error(&json!({"node_installer": {"reason": reason}}));
+            assert!(text.contains(expected));
+            assert!(!text.contains("private-sentinel"));
+        }
     }
 
     async fn wait_no_instance(app: &App) {

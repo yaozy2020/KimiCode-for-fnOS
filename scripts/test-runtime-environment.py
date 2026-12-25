@@ -68,6 +68,96 @@ class RuntimeTest(unittest.TestCase):
         self.assertIn('/usr/bin', path.split(os.pathsep))
         self.assertNotIn('', path.split(os.pathsep))
 
+    def test_sandbox_overall_budget_is_45s_and_tool_budget_stays_5s(self):
+        self.assertEqual(runtime.SANDBOX_PROBE_TIMEOUT, 45)
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            parent = base / 'engines'
+            parent.mkdir(mode=0o700)
+            sandbox = base / 'sandbox'
+            sandbox.write_text(''); sandbox.chmod(0o700)
+            timeouts = []
+
+            def fake_run(command, **kwargs):
+                self.assertEqual(command[:2], [str(sandbox), '--project'])
+                self.assertEqual(command[3:6], ['--', '/usr/bin/python3', '-I'])
+                self.assertEqual(command[-1], '--probe')
+                self.assertNotIn('--tmp-root', command)
+                self.assertEqual(kwargs['env']['PATH'], '/usr/bin:/bin')
+                self.assertEqual(kwargs['env']['KIMI_CODE_CACHE_DIR'], command[2])
+                timeouts.append(kwargs['timeout'])
+                return subprocess.CompletedProcess(command, 0, stdout=b'[]', stderr=b'')
+
+            with patch.object(runtime, 'probe', return_value=[{'id': 'host'}]), \
+                    patch.object(runtime.subprocess, 'run', side_effect=fake_run):
+                result = runtime.report(str(sandbox), str(parent))
+            self.assertEqual(result, {'host': [{'id': 'host'}], 'sandbox': [],
+                                      'sandbox_status': 'verified', 'sandbox_reason': None})
+            self.assertEqual(timeouts, [45])
+            self.assertEqual(list(parent.iterdir()), [])
+
+            tool_file = base / 'tool'
+            tool_file.write_text('')
+            tool_file.chmod(0o755)
+            probe_kwargs = []
+
+            def fake_tool_run(command, **kwargs):
+                probe_kwargs.append(kwargs['timeout'])
+                return subprocess.CompletedProcess(command, 0, b'1.2.3')
+
+            with patch.object(runtime.subprocess, 'run', side_effect=fake_tool_run):
+                item = runtime.probe_tool(('tool', 'Tool', ('tool',), ('--version',)), {'PATH': str(base)})
+            self.assertTrue(item['available'])
+            self.assertEqual(probe_kwargs, [5])
+
+    def test_report_sandbox_failures_are_contained_and_cleaned_up(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            parent = base / 'engines'
+            parent.mkdir(mode=0o700)
+            sandbox = base / 'sandbox'
+            sandbox.write_text(''); sandbox.chmod(0o700)
+            secret_path = str(base / 'private-sandbox-launcher')
+
+            with patch.object(runtime, 'probe', return_value=[{'id': 'host'}]), \
+                    patch.object(runtime.subprocess, 'run') as run:
+                unavailable = runtime.report(None, str(parent))
+                unavailable_missing = runtime.report(str(base / 'missing-sandbox'), str(parent))
+                run.assert_not_called()
+            for item in (unavailable, unavailable_missing):
+                self.assertEqual(item, {'host': [{'id': 'host'}], 'sandbox': None,
+                                        'sandbox_status': 'unavailable', 'sandbox_reason': None})
+
+            outcomes = [
+                (subprocess.TimeoutExpired(cmd=secret_path, timeout=45), 'timeout'),
+                (OSError(f'spawn failed at {secret_path}'), 'spawn_failed'),
+                (PermissionError(f'denied {secret_path}'), 'spawn_failed'),
+                (subprocess.SubprocessError(f'pipe error {secret_path}'), 'spawn_failed'),
+                (subprocess.CompletedProcess([], 1, stdout=b'[]', stderr=secret_path.encode()), 'exit_nonzero'),
+                (subprocess.CompletedProcess([], -9, stdout=b'', stderr=b'killed'), 'exit_nonzero'),
+                (subprocess.CompletedProcess([], 0, stdout=b'not-json', stderr=b''), 'invalid_output'),
+                (subprocess.CompletedProcess([], 0, stdout=b'\xff', stderr=b''), 'invalid_output'),
+                (subprocess.CompletedProcess([], 0, stdout=b'null', stderr=b''), 'invalid_output'),
+                (subprocess.CompletedProcess([], 0, stdout=b'{"ok": true}', stderr=b''), 'invalid_output'),
+            ]
+            labels = {label for _, label in outcomes}
+            self.assertEqual(labels, {'timeout', 'spawn_failed', 'exit_nonzero', 'invalid_output'})
+            for outcome, expected_reason in outcomes:
+                with self.subTest(reason=expected_reason, outcome=outcome), \
+                        patch.object(runtime, 'probe', return_value=[{'id': 'host'}]), \
+                        patch.object(runtime.subprocess, 'run',
+                                     side_effect=outcome if isinstance(outcome, BaseException) else None,
+                                     return_value=None if isinstance(outcome, BaseException) else outcome) as run:
+                    result = runtime.report(str(sandbox), str(parent))
+                    self.assertEqual(run.call_args.kwargs['timeout'], 45)
+                    self.assertEqual(result['sandbox_status'], 'probe_failed')
+                    self.assertEqual(result['sandbox_reason'], expected_reason)
+                    self.assertIsNone(result['sandbox'])
+                    self.assertEqual(result['host'], [{'id': 'host'}])
+                    self.assertNotIn(secret_path, json.dumps(result))
+                    self.assertNotIn(str(sandbox), json.dumps(result))
+                    self.assertEqual(list(parent.iterdir()), [])
+
     def test_sandbox_paths_and_system_openssl_match_host(self):
         with tempfile.TemporaryDirectory(prefix='.runtime-test-', dir=ROOT) as folder:
             env = {'PATH': '/usr/bin:/bin', 'KIMI_CODE_CACHE_DIR': folder}

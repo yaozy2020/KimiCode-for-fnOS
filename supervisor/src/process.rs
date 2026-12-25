@@ -28,6 +28,11 @@ use url::{Host, Url};
 
 use crate::config::{Config, parse_origin};
 
+// Both commands load the full engine on cold start. Keep these deadlines
+// independent of the shorter probes used once the server is running.
+const VERSION_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const WEB_BOOT_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub struct Group {
     child: Child,
     pid: i32,
@@ -960,10 +965,27 @@ pub async fn spawn_web(
     )
     .map_err(|_| ("无法启动 Kimi 进程", None))?;
     let mut stdout = BufReader::new(group.child().stdout.take().expect("piped stdout"));
-    let boot = timeout(Duration::from_secs(10), read_line(&mut stdout, 8192)).await;
+    let boot = timeout(WEB_BOOT_TIMEOUT, read_line(&mut stdout, 8192)).await;
     let upstream = match boot {
         Ok(Ok(Some(line))) => Upstream::read_boot(&line, &group),
-        _ => None,
+        Err(_) => {
+            return Err((
+                "等待 Kimi 启动信息超时（上限 60 秒），请检查系统负载",
+                Some(Box::new(group)),
+            ));
+        }
+        Ok(Ok(None)) => {
+            return Err((
+                "Kimi 在返回启动信息前关闭了输出，请检查引擎运行日志",
+                Some(Box::new(group)),
+            ));
+        }
+        Ok(Err(_)) => {
+            return Err((
+                "无法读取 Kimi 启动信息，请检查引擎版本与运行环境",
+                Some(Box::new(group)),
+            ));
+        }
     };
     let Some(mut upstream) = upstream else {
         return Err(("Kimi 未提供有效的本地启动信息", Some(Box::new(group))));
@@ -976,8 +998,26 @@ pub async fn spawn_web(
     upstream.worktree_root = release
         .worktrees_supported()
         .then(|| config.kimi_home.join("worktrees"));
-    if !upstream.health(Some(version)).await {
-        return Err(("Kimi 实例身份、版本或健康检查失败", Some(Box::new(group))));
+    if let Err(error) = upstream.probe_health(Some(version)).await {
+        let message = match error {
+            HealthCheckError::Identity {
+                kind: "bypass_auth",
+                ..
+            } => "Kimi 报告已绕过鉴权，已拒绝启用该实例",
+            HealthCheckError::Identity { .. } => "Kimi 实例身份或版本与已启用的引擎不符",
+            HealthCheckError::Transient {
+                code: "connect_timeout" | "request_timeout",
+                ..
+            } => "Kimi 首次健康检查超时，请检查系统负载和本地服务响应",
+            HealthCheckError::Transient {
+                stage: "connect", ..
+            } => "无法连接到 Kimi 启动时登记的本地监听端口",
+            HealthCheckError::Transient { target: "meta", .. } => {
+                "无法核验 Kimi 实例元数据，请检查引擎版本与鉴权配置"
+            }
+            HealthCheckError::Transient { .. } => "Kimi 首次健康检查未通过，请检查引擎运行日志",
+        };
+        return Err((message, Some(Box::new(group))));
     }
     for project in projects.iter().map(|p| p.path.as_path()).chain(probe) {
         if upstream.ensure_authorized_workspace(project).await.is_err() {
@@ -988,7 +1028,15 @@ pub async fn spawn_web(
 }
 
 pub async fn version(config: &Config) -> Option<String> {
-    timeout(Duration::from_secs(5), async {
+    checked_version(config).await.ok()
+}
+
+pub(crate) async fn checked_version(config: &Config) -> Result<String, &'static str> {
+    version_with_timeout(config, VERSION_READ_TIMEOUT).await
+}
+
+async fn version_with_timeout(config: &Config, deadline: Duration) -> Result<String, &'static str> {
+    timeout(deadline, async {
         let mut command = config.command().ok()?;
         let mut group = Group::spawn(
             command
@@ -1016,7 +1064,8 @@ pub async fn version(config: &Config) -> Option<String> {
         Some(version.into())
     })
     .await
-    .ok()?
+    .map_err(|_| "读取 Kimi 版本超时（上限 30 秒），请检查系统负载")?
+    .ok_or("无法读取有效的 Kimi 版本，请检查引擎文件与执行权限")
 }
 
 pub async fn read_line(
@@ -1041,6 +1090,64 @@ pub async fn read_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn version_fixture(script: &str) -> (tempfile::TempDir, Config) {
+        let root = tempfile::TempDir::new().unwrap();
+        let data = root.path().join("private");
+        crate::storage::private_dir(&data).unwrap();
+        let binary = data.join("engine-probe-with-secret-name");
+        fs::write(&binary, script).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let config = Config {
+            listen: crate::config::Listen::Development("127.0.0.1:0".parse().unwrap()),
+            data: data.clone(),
+            kimi_home: data.join("kimi"),
+            binary: Some(binary),
+            binary_sha256: None,
+            static_root: None,
+            workspace_root: None,
+            sandbox: None,
+            executor: None,
+            public_origin: None,
+            package_root: None,
+            web_listen: None,
+        };
+        (root, config)
+    }
+
+    #[tokio::test]
+    async fn version_probe_accepts_semver_and_rejects_untrusted_output() {
+        let (_root, mut config) = version_fixture("#!/bin/sh\nprintf '2.10.1\\n'\n");
+        assert_eq!(version(&config).await.as_deref(), Some("2.10.1"));
+        assert_eq!(VERSION_READ_TIMEOUT, Duration::from_secs(30));
+
+        for body in [
+            "#!/bin/sh\nprintf '2.10\\n'\n",
+            "#!/bin/sh\nprintf '2.10.1; echo injected\\n'\n",
+            "#!/bin/sh\nprintf '/secret/engine/path/version\\n'\n",
+            "#!/bin/sh\nprintf '/secret/engine/path/version' >&2\nexit 1\n",
+        ] {
+            fs::write(config.binary.as_ref().unwrap(), body).unwrap();
+            let result = version(&config).await;
+            assert!(result.is_none(), "{body}");
+            let debug = format!("{result:?}");
+            assert!(!debug.contains("secret"), "{debug}");
+            assert!(!debug.contains(&config.binary.as_ref().unwrap().display().to_string()));
+        }
+        config.binary = None;
+        assert!(version(&config).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn version_probe_timeout_returns_fixed_reason_without_leaking_paths() {
+        let (_root, config) = version_fixture("#!/bin/sh\nsleep 30\n");
+        let binary_path = config.binary.as_ref().unwrap().display().to_string();
+        let started = Instant::now();
+        let result = version_with_timeout(&config, Duration::from_millis(200)).await;
+        assert!(result.as_ref().unwrap_err().contains("超时"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!format!("{result:?}").contains(&binary_path));
+    }
 
     #[test]
     fn global_search_is_only_enabled_for_supported_engines() {
