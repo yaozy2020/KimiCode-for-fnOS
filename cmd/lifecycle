@@ -238,6 +238,25 @@ reap_legacy_supervisor() {
     done
 }
 
+prepare_temp() {
+    local parent=${TRIM_PKGTMP-/var/apps/kimicode/tmp}
+    if [[ -n ${KIMICODE_TEST_ROOT:-} && -z ${TRIM_UID:-} && $cmd_dir != /var/apps/kimicode/cmd ]]; then
+        parent=${TRIM_PKGTMP-"$KIMICODE_TEST_ROOT/tmp"}
+        [[ $parent == "$KIMICODE_TEST_ROOT/tmp" ]] || fail '测试临时目录无效。'
+        private_directory "$parent"
+    fi
+    [[ $parent == /* ]] || fail '飞牛应用临时目录无效。'
+    parent=$(realpath -e -- "$parent") || fail '找不到飞牛分配的临时目录。'
+    if [[ -n ${TRIM_UID:-} || $cmd_dir == /var/apps/kimicode/cmd || -z ${KIMICODE_TEST_ROOT:-} ]]; then
+        [[ $parent =~ ^/vol[1-9][0-9]*/@apptemp/kimicode$ ]] || fail '应用临时路径与飞牛安装位置不符。'
+    else
+        [[ $parent == "$KIMICODE_TEST_ROOT/tmp" ]] || fail '测试临时目录无效。'
+    fi
+    [[ -d $parent && -O $parent && -w $parent && -x $parent ]] || fail '飞牛临时目录的类型、所有者或权限无效。'
+    private_directory "$parent/sandbox"
+    export KIMICODE_SANDBOX_TMP="$parent/sandbox" TMPDIR="$parent/sandbox"
+}
+
 start_supervisor() {
     if read_identity && supervisor_alive && socket_ready; then
         return 0
@@ -245,6 +264,7 @@ start_supervisor() {
     stop_supervisor
     check_programs
     prepare_data
+    prepare_temp
     app_target=$(realpath -e -- "$app_target") || fail '无法定位应用程序目录。'
     gateway_socket="$app_target/app.sock"
     export TRIM_APPDEST="$app_target"
@@ -266,7 +286,7 @@ start_supervisor() {
             read -r -a fields <<< "${stat##*) }"
             [[ ${fields[2]} == "$$" && ${fields[3]} == "$$" ]] || exit 1
             printf "%s %s %s %s\n" "$1" "$$" "${fields[19]}" "$2" > "$3" || exit 1
-            chmod '=0600' -- "$3" || exit 1
+            chmod '\''=0600'\'' -- "$3" || exit 1
             mv -T -- "$3" "$4" || exit 1
             exec "$5"
         ' kimicode-session "$boot_id" "$executable" "$temp" "$pid_file" "$supervisor"
@@ -325,7 +345,7 @@ with (root / "state.json").open("rb") as f:
     engine = json.loads(f.read(65537)).get("engine")
 if engine is None:
     print("keep")
-elif isinstance(engine, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-(r[0-9]+|o1(-node(-basic)?|-native)?)", engine):
+elif isinstance(engine, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-(r[0-9]+|o1(-node(-basic)?|-native)?|o2-node(-basic)?)", engine):
     try:
         os.lstat(root / "engine-homes" / engine)
     except FileNotFoundError:
