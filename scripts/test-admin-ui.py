@@ -7,6 +7,7 @@ Build the management UI before running this script.
 import argparse
 import functools
 import json
+import re
 import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -64,13 +65,17 @@ def fixtures(page, local_count=11, catalog_count=3):
     local = [release(index) for index in range(local_count)]
     remote = [{**release(100 + index), 'installed': False} for index in range(catalog_count)]
     state = {'logs': '2026-12-16 12:00:00 管理服务已启动\n', 'hold_logs': False,
-             'pending_logs': [], 'catalog_error': False, 'status': {**STATUS}, 'local': local, 'remote': remote}
+             'pending_logs': [], 'catalog_error': False, 'status_error': False,
+             'status': {**STATUS}, 'local': local, 'remote': remote}
 
     def api(route):
         path = urlsplit(route.request.url).path.removeprefix(BASE + 'api')
         query = parse_qs(urlsplit(route.request.url).query)
         offset = int(query.get('offset', ['0'])[0])
         if path == '/status':
+            if state['status_error']:
+                route.fulfill(status=503, content_type='application/json', body='{"error":"status fixture unavailable"}')
+                return
             data = state['status']
         elif path == '/csrf':
             data = {'token': 'ui-fixture', 'expires_in': 300}
@@ -212,6 +217,32 @@ def adaptation_failure(page, origin):
     assert download.get_attribute('aria-describedby') is None
 
 
+def engine_o2_coexistence(page, origin):
+    state = fixtures(page, local_count=1)
+    installed_o1 = {'id': '2.11.0-o1-node', 'version': '2.11.0', 'runtime': 'node',
+                    'adaptation': 'fnos-worktree-v1', 'source': 'official', 'download_source': 'npmmirror'}
+    state['local'][:] = [installed_o1]
+    state['remote'][:] = [{'id': '2.11.0-o2-node', 'version': '2.11.0', 'runtime': 'node',
+                           'source': 'official', 'installed': False}]
+    downloads = []
+    def download_body(route):
+        downloads.append(json.loads(route.request.post_data))
+        route.fulfill(status=503, json={'error': 'download body recorded'})
+    page.route('**/api/engines/download', download_body)
+    page.goto(origin + BASE + '#configuration')
+    page.get_by_role('button', name='检查官方更新', exact=True).click()
+    expect(page.locator('.engine-version')).to_have_text(['2.11.0-o1-node', '2.11.0-o2-node'])
+    old_row = page.locator('.engine-row').filter(has_text='2.11.0-o1-node')
+    new_row = page.locator('.engine-row').filter(has_text='2.11.0-o2-node')
+    expect(old_row).to_contain_text('使用中')
+    expect(old_row.get_by_role('button', name='切换到此版本')).to_have_count(0)
+    download = new_row.get_by_role('button', name='下载 2.11.0-o2-node', exact=True)
+    expect(download).to_be_enabled()
+    download.click()
+    expect(page.get_by_role('alert')).to_contain_text('download body recorded')
+    assert downloads == [{'id': '2.11.0-o2-node', 'download_source': 'npmjs'}], downloads
+
+
 def rapid_logs_navigation(page, origin):
     state = fixtures(page)
     state['hold_logs'] = True
@@ -324,7 +355,7 @@ def mobile_density(page, origin):
         expect(target).to_be_visible()
         box = target.bounding_box()
         assert box['y'] >= 0 and box['y'] + box['height'] <= nav.bounding_box()['y'], (
-            f'{target} covered or below first screen', box, nav.bounding_box())
+            f'{target} covered by bottom nav or out of view', box, nav.bounding_box())
 
     page.goto(origin + BASE + '#configuration')
     expect(page.locator('.engine-row')).to_have_count(2)
@@ -336,28 +367,36 @@ def mobile_density(page, origin):
       return [-21.5, 21.5].every(dy => document.elementFromPoint(
         rect.x + rect.width / 2, rect.y + rect.height / 2 + dy) === el);
     }'''), 'Version switch does not receive touches at both edges'
+    # Below-fold controls inside later cards must land clear above the fixed nav once scrolled into view.
     nav.locator('[data-section="overview"]').click()
-    above_nav(page.locator('.web-access-details summary'))
+    summary = page.locator('.web-access-details summary')
+    summary.scroll_into_view_if_needed()
+    above_nav(summary)
     nav.locator('[data-section="providers"]').click()
-    above_nav(page.get_by_role('button', name='新增供应商', exact=True))
+    add_button = page.get_by_role('button', name='新增供应商', exact=True)
+    add_button.scroll_into_view_if_needed()
+    above_nav(add_button)
     expect(page.get_by_role('button', name='新增第一个供应商')).not_to_be_visible()
     for width in (375, 320):
         page.set_viewport_size({'width': width, 'height': 660})
         padding = page.evaluate('parseFloat(getComputedStyle(document.documentElement).scrollPaddingBottom)')
         assert padding >= max(80, 660 - nav.bounding_box()['y']), (width, padding)
-        for selector, count in (('.theme-option', 3), ('.startup-options button', 2), ('.section-nav a', 5)):
+        theme_options = 'label.theme-option:has(input[name="theme"])'
+        for selector, count in ((theme_options, 3), ('label.theme-option:has(input[name="ui-style"])', 2),
+                                ('label.theme-option:has(input[name="ui-locale"])', 2),
+                                ('.startup-options button', 2), ('.section-nav a', 5)):
             items = page.locator(selector)
             expect(items).to_have_count(count)
             boxes = items.evaluate_all('items => items.map(el => el.getBoundingClientRect().toJSON())')
-            assert all(b['height'] >= 44 and b['width'] >= 44 and b['top'] == boxes[0]['top'] for b in boxes), boxes
-        page.locator('.theme-option').last.click()
+            assert all(b['height'] >= 44 and b['width'] >= 44 and b['top'] == boxes[0]['top'] for b in boxes), (width, selector, boxes)
+        page.locator(theme_options).last.click()
         expect(page.locator('html')).to_have_attribute('data-theme', 'dark')
         # Cards change instantly. The page and its controls must not retain light colors behind them.
         transitions = page.evaluate('''() => [...document.querySelectorAll('html,body,.section-nav a,.startup-options button')]
           .flatMap(el => el.getAnimations().filter(a => ['color', 'background-color'].includes(a.transitionProperty))
           .map(a => [el.tagName, a.transitionProperty, a.effect.getTiming().duration]))''')
         assert not transitions, transitions
-        page.locator('.theme-option').first.click()
+        page.locator(theme_options).first.click()
     nav.locator('[data-section="authorization"]').click()
     last = page.get_by_role('button', name='核对并新增工作区')
     last.wait_for()
@@ -368,6 +407,73 @@ def mobile_density(page, origin):
     guide = page.locator('.setup-guide')
     above_nav(guide.get_by_role('button', name='安装服务版本'))
     assert guide.bounding_box()['height'] < 660 * 0.4, 'Quick setup occupies too much of the narrow screen'
+
+
+def mobile_safe_area(page, origin):
+    state = fixtures(page, local_count=2)
+    state['status'].update(service='running', startup='follow', web_source='npm', authenticated=True)
+    cdp = page.context.new_cdp_session(page)
+    insets = {'top': 0, 'left': 0, 'bottom': 34, 'right': 0}
+    page.goto(origin + BASE + '#overview')
+    page.locator('.card').first.wait_for()
+    for style in ('miuix', 'fnos'):
+        page.evaluate(f"localStorage.setItem('kimicode.uistyle', '{style}'); localStorage.setItem('kimicode.locale', 'zh-CN')")
+        for width, height in ((390, 844), (320, 660)):
+            page.set_viewport_size({'width': width, 'height': height})
+            cdp.send('Emulation.setSafeAreaInsetsOverride', {'insets': insets})
+            page.goto(origin + BASE + '#providers')
+            page.locator('.card').first.wait_for()
+            probe_height = page.evaluate('''() => {
+              const probe = document.createElement('div');
+              probe.style.height = 'env(safe-area-inset-bottom, 0px)';
+              document.body.appendChild(probe);
+              const h = probe.getBoundingClientRect().height;
+              probe.remove();
+              return h;
+            }''')
+            assert abs(probe_height - 34) < 0.5, (style, width, 'safe-area probe', probe_height)
+            # iOS touch on a link leaves DOM focus on body, so programmatic heading focus matches :focus-visible.
+            page.locator('.section-nav [data-section="overview"]').evaluate('el => el.click()')
+            expect(page.locator('.page-header h1')).to_have_text('服务概览')
+            focus = page.locator('.page-header h1').evaluate('''el => ({
+              focused: document.activeElement === el,
+              focusVisible: el.matches(':focus-visible'),
+              outlineStyle: getComputedStyle(el).outlineStyle,
+            })''')
+            assert focus['focused'] and focus['focusVisible'] and focus['outlineStyle'] == 'none', (style, width, focus)
+            metrics = page.evaluate('''() => {
+              const r = document.querySelector('.section-nav').getBoundingClientRect();
+              const links = [...document.querySelectorAll('.section-nav a')].map(a => {
+                const b = a.getBoundingClientRect();
+                return {left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height};
+              });
+              const btn = document.querySelector('.page-header .header-actions .btn-outline:last-of-type') || document.querySelector('.page-header > .btn-outline');
+              return {top: r.top, bottom: r.bottom, left: r.left, right: r.right, links, innerWidth,
+                scrollPaddingBottom: parseFloat(getComputedStyle(document.documentElement).scrollPaddingBottom),
+                btnBg: btn ? getComputedStyle(btn).backgroundColor : null,
+                bodyBg: getComputedStyle(document.body).backgroundColor,
+                scrollWidth: document.documentElement.scrollWidth};
+            }''')
+            assert metrics['scrollWidth'] <= width, (style, width, metrics['scrollWidth'])
+            links = metrics['links']
+            assert len(links) == 5, links
+            assert all(l['height'] >= 44 and l['width'] >= 44 for l in links), (style, width, links)
+            assert all(abs(l['top'] - links[0]['top']) < 1 for l in links), (style, width, links)
+            assert all(metrics['top'] - 1 <= l['top'] and l['bottom'] <= metrics['bottom'] + 1
+                       and metrics['left'] - 1 <= l['left'] and l['right'] <= metrics['right'] + 1 for l in links), (style, width, metrics)
+            assert metrics['bottom'] <= height + 1 and metrics['top'] >= 0, (style, width, metrics)
+            assert metrics['scrollPaddingBottom'] >= max(80, height - metrics['top']), (style, width, metrics)
+            if style == 'miuix':
+                assert abs((height - metrics['bottom']) - 36) < 1, (style, width, 'nav bottom offset', metrics)
+                assert 4 <= metrics['bottom'] - links[0]['bottom'] <= 12, (style, width, 'capsule bottom padding', metrics)
+                assert metrics['btnBg'] not in (None, 'rgba(0, 0, 0, 0)') and metrics['btnBg'] != metrics['bodyBg'], metrics
+            page.evaluate('window.scrollTo(0, document.documentElement.scrollHeight)')
+            clearance = page.evaluate('''() => {
+              const nav = document.querySelector('.section-nav').getBoundingClientRect();
+              const cards = [...document.querySelectorAll('.main-content .card')].filter(el => el.getClientRects().length);
+              return nav.top - cards[cards.length - 1].getBoundingClientRect().bottom;
+            }''')
+            assert clearance >= 0, (style, width, 'last card covered by nav at scroll bottom', clearance)
 
 
 def mobile_layout(page, origin):
@@ -455,8 +561,10 @@ def mobile_switch(page, origin):
     expect(toast).to_have_count(0)
 
 
-def workspace_rows(page, origin):
+def workspace_rows(page, origin, style=None):
     state = fixtures(page)
+    if style:
+        page.add_init_script(f"localStorage.setItem('kimicode.uistyle', '{style}')")
     paths = ['/vol2/1000/下载', '/vol2/1000/下载/KimiCode-for-fnOS', '/vol2/1000/项目/' + 'abc' * 35,
              '/vol2/1000/下载/project', '/vol2/1000/知识库/多语言目录', PROJECT]
     state['status']['projects'] = [{'path': path, 'authorized': i != 3, 'writable': i != 4}
@@ -487,9 +595,373 @@ def workspace_rows(page, origin):
     expect(rows).to_have_count(len(paths))
 
 
+def fnos_native_appearance(page, origin):
+    fixtures(page)
+    page.goto(origin + BASE + '#providers')
+    page.get_by_role('heading', name='高级配置', exact=True).wait_for()
+    page.locator('label:has(input[name="ui-style"][value="fnos"])').click()
+    expect(page.locator('html')).to_have_attribute('data-ui-style', 'fnos')
+
+    for scheme in ('light', 'dark'):
+        page.locator(f'label:has(input[name="theme"][value="{scheme}"])').click()
+        expect(page.locator('html')).to_have_attribute('data-theme', scheme)
+        tokens = page.evaluate("""() => {
+          const s = getComputedStyle(document.documentElement);
+          return ['--primary', '--primary-fill', '--primary-soft', '--bg-glow']
+            .map(name => [name, s.getPropertyValue(name).trim()]);
+        }""")
+        values = dict(tokens)
+        assert values['--primary'] == '#1783ff', values
+        assert values['--primary-soft'].lower() in ('#e8f3ff', 'rgba(23, 131, 255, 0.16)', 'rgba(23, 131, 255, .16)'), values
+        assert values['--bg-glow'] == 'none', values
+        page.mouse.move(1200, 800)
+        page.wait_for_timeout(250)
+        primary_bg = page.locator('.btn-primary').first.evaluate('el => getComputedStyle(el).backgroundColor')
+        assert primary_bg == 'rgb(13, 110, 230)', primary_bg
+
+    page.locator('label:has(input[name="theme"][value="light"])').click()
+    page.set_viewport_size({'width': 1440, 'height': 960})
+    page.goto(origin + BASE + '#overview')
+    page.get_by_role('heading', name='服务概览', exact=True).wait_for()
+    nav = page.locator('.section-nav')
+    nav_box = nav.bounding_box()
+    assert abs(nav_box['x']) < 1 and abs(nav_box['width'] - 216) < 1, nav_box
+    assert nav.evaluate('el => getComputedStyle(el).borderRadius') == '0px'
+    page.locator('.page-header h1').evaluate('el => el.focus()')
+    assert page.locator('.page-header h1').evaluate('el => getComputedStyle(el).outlineStyle') == 'none'
+    assert page.locator('#overview').evaluate('el => getComputedStyle(el).borderRadius') == '12px'
+    expect(page.locator('html')).to_have_attribute('data-ui-style', 'fnos')
+    link_boxes = nav.locator('a').evaluate_all('items => items.map(el => el.getBoundingClientRect().toJSON())')
+    assert len(link_boxes) == 5 and all(b['bottom'] <= nav_box['height'] + 1 for b in link_boxes)
+
+    contrast_js = """() => {
+      const parse = value => (value.match(/[\\d.]+/g) || []).slice(0, 3).map(Number);
+      const lum = rgb => rgb.map(v => v / 255).map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4)
+        .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+      const ratio = (a, b) => { const [x, y] = [lum(parse(a)), lum(parse(b))].sort((p, q) => q - p); return (x + .05) / (y + .05); };
+      return [...document.querySelectorAll('.card-note, .info-label, .btn-primary:not(:disabled)')]
+        .filter(el => el.getClientRects().length && !el.closest('.sr-only')).slice(0, 30).map(el => {
+          const style = getComputedStyle(el);
+          let surface = style.backgroundColor;
+          for (let node = el.parentElement; surface === 'rgba(0, 0, 0, 0)' || surface === 'transparent'; node = node?.parentElement) {
+            surface = node ? getComputedStyle(node).backgroundColor : 'rgb(255,255,255)';
+          }
+          return { text: el.textContent.trim().slice(0, 20), ratio: ratio(style.color, surface) };
+        });
+    }"""
+    for scheme in ('light', 'dark'):
+        page.evaluate(f"localStorage.setItem('kimicode.theme', '{scheme}')")
+        page.goto(origin + BASE + '#overview')
+        page.reload()
+        expect(page.locator('html')).to_have_attribute('data-theme', scheme)
+        for width in (320, 375, 768, 769, 1280):
+            page.set_viewport_size({'width': width, 'height': 812})
+            for section in ('overview', 'configuration', 'authorization', 'providers', 'logs'):
+                page.goto(origin + BASE + '#' + section)
+                page.locator('.card, .setup-guide').first.wait_for()
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), (scheme, width, section)
+        page.set_viewport_size({'width': 375, 'height': 812})
+        page.goto(origin + BASE + '#overview')
+        page.locator('.card').first.wait_for()
+        failures = [row for row in page.evaluate(contrast_js) if row['ratio'] < 4.5]
+        assert not failures, (scheme, failures)
+        nav_box = nav.bounding_box()
+        link_boxes = nav.locator('a').evaluate_all('items => items.map(el => el.getBoundingClientRect().toJSON())')
+        assert len(link_boxes) == 5 and all(abs(b['top'] - link_boxes[0]['top']) < 1 for b in link_boxes), link_boxes
+        assert all(b['bottom'] <= nav_box['y'] + nav_box['height'] + 1 for b in link_boxes)
+        assert nav_box['y'] + nav_box['height'] <= 813, nav_box
+        assert page.evaluate('parseFloat(getComputedStyle(document.documentElement).scrollPaddingBottom)') >= 80
+
+    page.evaluate("localStorage.setItem('kimicode.locale', 'en')")
+    page.set_viewport_size({'width': 320, 'height': 660})
+    page.goto(origin + BASE + '#overview')
+    page.locator('.card').first.wait_for()
+    link_boxes = nav.locator('a').evaluate_all('items => items.map(el => el.getBoundingClientRect().toJSON())')
+    assert len(link_boxes) == 5 and all(abs(b['top'] - link_boxes[0]['top']) < 1 for b in link_boxes), link_boxes
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+    page.evaluate("localStorage.setItem('kimicode.uistyle', 'miuix'); localStorage.setItem('kimicode.locale', 'zh-CN')")
+    page.set_viewport_size({'width': 1280, 'height': 812})
+    page.goto(origin + BASE + '#overview')
+    page.reload()
+    page.locator('.card').first.wait_for()
+    expect(page.locator('html')).to_have_attribute('data-ui-style', 'miuix')
+    assert nav.evaluate('el => getComputedStyle(el).borderRadius') != '0px'
+
+
+def fnos_workspace_rows(page, origin):
+    workspace_rows(page, origin, 'fnos')
+
+
+def runtime_health(page, origin):
+    state = fixtures(page)
+    state['status'].update(service='running', workspace_available=True, web_source='npm', authenticated=True)
+    page.goto(origin + BASE + '#overview')
+    page.get_by_role('heading', name='服务概览', exact=True).wait_for()
+    health_box = page.get_by_test_id('runtime-health')
+    enter_link = page.get_by_role('link', name='进入工作台', exact=True)
+    stop_button = page.get_by_role('button', name='停止服务', exact=True)
+
+    def push_health(health):
+        if health is None:
+            state['status'].pop('health', None)
+        else:
+            state['status']['health'] = health
+        page.get_by_role('button', name='刷新状态', exact=True).click()
+
+    # 旧后端缺 health 字段与完全正常态均不额外插入告警条，服务入口与停止保持可用。
+    push_health(None)
+    expect(health_box).to_have_count(0)
+    expect(enter_link).to_be_visible()
+    expect(stop_button).to_be_enabled()
+
+    dot_colors = []
+    levels = [
+        ({'level': 'ok', 'transient_failed': True, 'failures': 1, 'duration_seconds': 3,
+          'reason': 'probe_timeout', 'http_status': None}, 'ok', '最近探测未通过', '已持续 3 秒'),
+        ({'level': 'slow', 'transient_failed': True, 'failures': 4, 'duration_seconds': 16,
+          'reason': 'request_timeout', 'http_status': None}, 'slow', '响应缓慢', '已持续 16 秒'),
+        ({'level': 'unresponsive', 'transient_failed': True, 'failures': 13, 'duration_seconds': 65,
+          'reason': 'http_status', 'http_status': 503}, 'unresponsive', '持续无响应', 'HTTP 503'),
+        ({'level': 'stalled', 'transient_failed': True, 'failures': 39, 'duration_seconds': 195,
+          'reason': 'connect_failed', 'http_status': None}, 'stalled', '长时间无响应', '已持续 3 分 15 秒'),
+    ]
+    for payload, level, title, detail in levels:
+        push_health(payload)
+        expect(health_box).to_have_attribute('data-level', level)
+        expect(health_box).to_contain_text(title)
+        expect(health_box).to_contain_text(detail)
+        expect(page.locator('.status-head')).to_contain_text('运行中')
+        expect(enter_link).to_be_visible()
+        expect(stop_button).to_be_enabled()
+        expect(page.get_by_role('alert')).to_have_count(0)
+        dot_colors.append(health_box.locator('.health-dot').evaluate('el => getComputedStyle(el).backgroundColor'))
+    assert len(set(dot_colors)) == 4, dot_colors
+    expect(health_box).to_contain_text('手动重启')
+    expect(health_box).to_contain_text('停止服务')
+    expect(health_box).to_contain_text('启动服务')
+
+    # 一次成功恢复后清零隐藏，服务状态始终未被健康告警改写。
+    push_health({'level': 'ok', 'transient_failed': False, 'failures': 0,
+                 'duration_seconds': 0, 'reason': None, 'http_status': None})
+    expect(health_box).to_have_count(0)
+    expect(enter_link).to_be_visible()
+
+    # 非运行态隐藏残留告警；/status HTTP 失败仍走原 statusError 而不显示旧健康告警。
+    push_health({'level': 'stalled', 'transient_failed': True, 'failures': 5,
+                 'duration_seconds': 300, 'reason': 'connect_failed', 'http_status': None})
+    expect(health_box).to_be_visible()
+    state['status']['service'] = 'stopped'
+    page.get_by_role('button', name='刷新状态', exact=True).click()
+    expect(health_box).to_have_count(0)
+    state['status']['service'] = 'running'
+    state['status_error'] = True
+    page.get_by_role('button', name='刷新状态', exact=True).click()
+    expect(page.get_by_role('alert')).to_be_visible()
+    expect(health_box).to_have_count(0)
+    state['status_error'] = False
+    page.get_by_role('button', name='重试', exact=True).click()
+    expect(health_box).to_be_visible()
+
+    contrast_js = """() => {
+      const effectiveBg = el => {
+        const layers = [];
+        for (let node = el; node; node = node.parentElement) {
+          const m = (getComputedStyle(node).backgroundColor.match(/[\\d.]+/g) || []).map(Number);
+          if (!m.length) continue;
+          const a = m.length === 4 ? m[3] : 1;
+          if (a > 0) layers.push({ m: m.slice(0, 3), a });
+          if (a === 1) break;
+        }
+        let out = [255, 255, 255];
+        for (let i = layers.length - 1; i >= 0; i--) {
+          out = out.map((v, j) => layers[i].m[j] * layers[i].a + v * (1 - layers[i].a));
+        }
+        return out;
+      };
+      const lin = c => { c /= 255; return c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4; };
+      const lum = rgb => rgb.reduce((sum, c, i) => sum + lin(c) * [.2126, .7152, .0722][i], 0);
+      const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + .05) / (y + .05); };
+      return [...document.querySelectorAll('.health-title, .health-advice, .health-reason, .health-meta span')]
+        .filter(el => el.getClientRects().length)
+        .map(el => ({ text: el.textContent, ratio: ratio(getComputedStyle(el).color.match(/[\\d.]+/g).map(Number), effectiveBg(el)) }));
+    }"""
+    for style in ('miuix', 'fnos'):
+        for scheme in ('light', 'dark'):
+            page.evaluate(f"localStorage.setItem('kimicode.uistyle', '{style}'); localStorage.setItem('kimicode.theme', '{scheme}')")
+            page.reload()
+            expect(health_box).to_be_visible()
+            failures = [row for row in page.evaluate(contrast_js) if row['ratio'] < 4.5]
+            assert not failures, (style, scheme, failures)
+            for width in (320, 375, 768, 1280):
+                page.set_viewport_size({'width': width, 'height': 812})
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), (style, scheme, width)
+
+    page.evaluate("localStorage.setItem('kimicode.locale', 'en')")
+    page.set_viewport_size({'width': 320, 'height': 812})
+    page.reload()
+    expect(health_box).to_contain_text('Unresponsive for a long time')
+    expect(health_box).to_contain_text('Stop service')
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+
+def runtime_metrics(page, origin):
+    state = fixtures(page)
+    metrics = {'pid': 4242, 'uptime_s': 3725, 'cpu_ticks': 1000, 'mem_kb': 1536, 'clk_tck': 100}
+    state['status'].update(service='running', startup='follow', web_source='npm',
+                           authenticated=True, metrics=dict(metrics))
+    grid = page.locator('dl.stat-grid')
+    labels = grid.locator('.stat-label')
+    values = grid.locator('.stat-value')
+    refresh_button = page.get_by_role('button', name='刷新状态', exact=True)
+
+    def refresh():
+        refresh_button.click()
+
+    def push(**changes):
+        metrics.update(changes)
+        state['status']['metrics'] = dict(metrics)
+        refresh()
+
+    page.goto(origin + BASE + '#overview')
+    page.get_by_role('heading', name='服务概览', exact=True).wait_for()
+    expect(grid).to_be_visible()
+    expect(grid).to_have_attribute('aria-label', '运行指标')
+    expect(labels).to_have_text(['CPU 使用率', '内存占用', '进程 PID', '运行时长'])
+    # 首次采样没有前值，CPU 占用只能是占位符；其余三项直接取自 /status 的 metrics。
+    expect(values).to_have_text(['—', '1.5 MB', '4242', '01:02:05'])
+
+    # 同一进程、滴答差为 0：CPU 恒为 0.0%，与两次采样的墙钟间隔无关。
+    page.wait_for_timeout(700)
+    push(uptime_s=3726)
+    expect(values).to_have_text(['0.0%', '1.5 MB', '4242', '01:02:06'])
+
+    # 滴答增长后按 (滴答差 / clk_tck) / 墙钟差 换算百分比，内存与时长跟随新采样。
+    page.wait_for_timeout(700)
+    push(cpu_ticks=1035, mem_kb=2097152)
+    expect(values.nth(1)).to_have_text('2.00 GB')
+    cpu_text = values.nth(0).inner_text().strip()
+    assert re.fullmatch(r'\d+\.\d%', cpu_text), cpu_text
+    assert float(cpu_text[:-1]) > 0, cpu_text
+
+    # 进程更换后旧样本作废，CPU 回到占位符，PID、内存与时长跟随新进程。
+    page.wait_for_timeout(700)
+    push(pid=5150, uptime_s=59, cpu_ticks=4000, mem_kb=512)
+    expect(values).to_have_text(['—', '512 KB', '5150', '00:00:59'])
+
+    # 停止服务后不再显示运行监控。
+    state['status']['service'] = 'stopped'
+    refresh()
+    expect(grid).to_have_count(0)
+    expect(page.locator('.status-head')).to_contain_text('已停止')
+
+    # 运行中但后端没给 metrics，或字段非法（缺 pid）时同样不显示。
+    state['status']['service'] = 'running'
+    state['status']['metrics'] = None
+    refresh()
+    expect(grid).to_have_count(0)
+    state['status']['metrics'] = {'uptime_s': 10, 'cpu_ticks': 5, 'mem_kb': 2048, 'clk_tck': 100}
+    refresh()
+    expect(grid).to_have_count(0)
+    state['status']['metrics'] = dict(metrics)
+    refresh()
+    expect(grid).to_be_visible()
+    expect(values.nth(2)).to_have_text('5150')
+
+    # 窄屏不溢出：两种界面风格 × 深浅色，四块指标都落在服务卡片内。
+    for style in ('miuix', 'fnos'):
+        for scheme in ('light', 'dark'):
+            page.evaluate(f"localStorage.setItem('kimicode.uistyle', '{style}'); localStorage.setItem('kimicode.theme', '{scheme}')")
+            for width in (320, 375, 390):
+                page.set_viewport_size({'width': width, 'height': 812})
+                page.goto(origin + BASE + '#overview')
+                page.reload()
+                page.locator('#overview').wait_for()
+                expect(grid).to_be_visible()
+                expect(labels).to_have_count(4)
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), (style, scheme, width)
+                assert grid.evaluate('el => el.scrollWidth <= el.clientWidth'), (style, scheme, width)
+                card = page.locator('#overview').bounding_box()
+                tiles = grid.locator('.stat').evaluate_all('items => items.map(el => el.getBoundingClientRect().toJSON())')
+                assert len(tiles) == 4, (style, scheme, width, tiles)
+                assert all(b['width'] > 0 and b['height'] > 0 for b in tiles), (style, scheme, width, tiles)
+                assert all(b['left'] >= card['x'] - 1 and b['right'] <= card['x'] + card['width'] + 1
+                           and b['right'] <= width + 1 for b in tiles), (style, scheme, width, tiles, card)
+
+    # 英文界面同样四块指标；外观里的风格名中文为「飞牛」、英文为 fnOS。
+    page.evaluate("localStorage.setItem('kimicode.locale', 'en'); localStorage.setItem('kimicode.uistyle', 'fnos'); localStorage.setItem('kimicode.theme', 'light')")
+    page.set_viewport_size({'width': 320, 'height': 812})
+    page.goto(origin + BASE + '#overview')
+    page.reload()
+    expect(grid).to_have_attribute('aria-label', 'Runtime metrics')
+    expect(labels).to_have_text(['CPU usage', 'Memory', 'Process PID', 'Uptime'])
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.goto(origin + BASE + '#providers')
+    page.reload()
+    fnos_option = page.locator('label.theme-option:has(input[name="ui-style"][value="fnos"]) strong')
+    expect(fnos_option).to_have_text('fnOS')
+    page.evaluate("localStorage.setItem('kimicode.locale', 'zh-CN')")
+    page.reload()
+    expect(fnos_option).to_have_text('飞牛')
+
+
+def mobile_density_o1_o2(page, origin):
+    o1 = {'id': '2.11.0-o1-node', 'version': '2.11.0', 'runtime': 'node', 'source': 'official',
+          'adaptation': 'fnos-worktree-v1', 'download_source': 'npmjs'}
+    o2 = {'id': '2.11.0-o2-node', 'version': '2.11.0', 'runtime': 'node', 'source': 'official',
+          'adaptation': 'fnos-worktree-v1', 'download_source': 'npmmirror'}
+    state = fixtures(page, local_count=2)
+    state['status'].update(service='running', startup='follow', web_source='npm',
+                           authenticated=True, kimi_version='2.11.0')
+    state['local'][:] = [o1, o2]
+    page.set_viewport_size({'width': 375, 'height': 740})
+    nav = page.locator('.section-nav')
+    switch = page.get_by_role('button', name='切换到此版本', exact=True)
+    brief = page.locator('#engine-install-form-help')
+    detail = page.locator('#engine-install-help')
+    engine_list = page.locator('.engine-list')
+
+    def assert_layout():
+        expect(page.locator('.engine-row')).to_have_count(2)
+        assert page.locator('.engine-row').nth(0).locator('.engine-version').inner_text() == '2.11.0-o1-node'
+        assert page.locator('.engine-row').nth(1).locator('.engine-version').inner_text() == '2.11.0-o2-node'
+        expect(page.locator('.engine-row').nth(0)).to_contain_text('旧适配 · 原条目保留')
+        expect(page.locator('.engine-row').nth(1)).to_contain_text('新适配 · 执行器握手最长 60 秒')
+        expect(switch).to_have_count(1)
+        expect(switch).to_be_visible()
+        box = switch.bounding_box()
+        nav_box = nav.bounding_box()
+        assert box['y'] >= 0 and box['y'] + box['height'] <= nav_box['y'], (box, nav_box)
+        assert box['x'] >= 0 and box['x'] + box['width'] <= 375, box
+        assert switch.evaluate('''el => {
+          const rect = el.getBoundingClientRect();
+          return [-21.5, 0, 21.5].every(dy => document.elementFromPoint(
+            rect.x + rect.width / 2, rect.y + rect.height / 2 + dy) === el);
+        }'''), 'Version switch touch target is covered at 375x740'
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'Horizontal overflow at 375px'
+        expect(brief).to_contain_text('npm 官方')
+        brief_metrics = brief.evaluate('''el => ({height: el.getBoundingClientRect().height,
+          line: parseFloat(getComputedStyle(el).lineHeight)})''')
+        assert brief_metrics['height'] <= brief_metrics['line'] * 2.2, brief_metrics
+        expect(detail).to_be_visible()
+        expect(detail).to_contain_text('60 秒')
+        expect(detail).to_contain_text('2.11.0-o1-node')
+        expect(detail).to_contain_text('手动切换')
+        list_box = engine_list.bounding_box()
+        detail_box = detail.bounding_box()
+        assert detail_box['y'] >= list_box['y'] + list_box['height'] - 1, (list_box, detail_box)
+
+    page.goto(origin + BASE + '#configuration')
+    assert_layout()
+    state['local'][:] = [o2, o1]
+    page.reload()
+    assert_layout()
+
+
 CASES = [navigation, device_navigation, pagination, pagination_boundaries, catalog_failure,
-         adaptation_failure, mobile_switch, workspace_rows, stale_logs, rapid_logs_navigation,
-         logs_error_recovery, logs_keyboard, mobile_density, mobile_layout]
+         adaptation_failure, engine_o2_coexistence, mobile_switch, workspace_rows, stale_logs, rapid_logs_navigation,
+         logs_error_recovery, logs_keyboard, mobile_density, mobile_safe_area, mobile_layout, fnos_native_appearance,
+         fnos_workspace_rows, runtime_health, runtime_metrics, mobile_density_o1_o2]
 
 
 def main():
@@ -510,7 +982,8 @@ def main():
             for case in CASES:
                 if args.case and case.__name__ != args.case:
                     continue
-                context = browser.new_context(viewport={'width': 1280, 'height': 812})
+                context = browser.new_context(viewport={'width': 1280, 'height': 812}, locale='zh-CN')
+                context.add_init_script("if (!localStorage.getItem('kimicode.locale')) localStorage.setItem('kimicode.locale', 'zh-CN')")
                 page = context.new_page()
                 page.set_default_timeout(5000)
                 errors = []

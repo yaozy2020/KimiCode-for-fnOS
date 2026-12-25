@@ -254,6 +254,121 @@ fn stat(pid: i32) -> Option<ProcessStat> {
     })
 }
 
+/// 进程运行指标：PID、已运行秒数、累计 CPU 时钟滴答、常驻内存 KB、每秒滴答数。
+/// CPU 占用由调用方按两次采样的滴答差与墙钟差计算，这里不保存任何状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RuntimeMetrics {
+    pid: i32,
+    uptime_s: u64,
+    cpu_ticks: u64,
+    mem_kb: u64,
+    clk_tck: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProcStatSample {
+    state: char,
+    utime: u64,
+    stime: u64,
+    started: u64,
+}
+
+fn parse_proc_stat_sample(stat: &str) -> Option<ProcStatSample> {
+    let end = stat.rfind(')')?;
+    let after = stat.get(end + 1..)?;
+    if !after.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    // 从 state（第 3 列）起算：utime 第 14 列、stime 第 15 列、starttime 第 22 列。
+    let fields: Vec<&str> = after.split_ascii_whitespace().collect();
+    let state_field = *fields.first()?;
+    if state_field.len() != 1 {
+        return None;
+    }
+    Some(ProcStatSample {
+        state: state_field.chars().next()?,
+        utime: fields.get(11)?.parse().ok()?,
+        stime: fields.get(12)?.parse().ok()?,
+        started: fields.get(19)?.parse().ok()?,
+    })
+}
+
+fn parse_mem_kb(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_ascii_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn parse_boot_uptime_cs(uptime: &str) -> Option<u64> {
+    let token = uptime.split_ascii_whitespace().next()?;
+    let (seconds, fraction) = token.split_once('.').unwrap_or((token, ""));
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seconds: u64 = seconds.parse().ok()?;
+    let bytes = fraction.as_bytes();
+    let tenths = bytes.first().map_or(0, |b| (b - b'0') as u64);
+    let hundredths = bytes.get(1).map_or(0, |b| (b - b'0') as u64);
+    seconds
+        .checked_mul(100)?
+        .checked_add(tenths * 10 + hundredths)
+}
+
+fn build_runtime_metrics(
+    pid: i32,
+    sample: ProcStatSample,
+    mem_kb: u64,
+    boot_cs: u64,
+    clk_tck: i64,
+) -> Option<RuntimeMetrics> {
+    if clk_tck <= 0 {
+        return None;
+    }
+    let hz = clk_tck as u64;
+    let started_cs = sample.started.checked_mul(100)? / hz;
+    Some(RuntimeMetrics {
+        pid,
+        uptime_s: boot_cs.saturating_sub(started_cs) / 100,
+        cpu_ticks: sample.utime.checked_add(sample.stime)?,
+        mem_kb,
+        clk_tck,
+    })
+}
+
+fn sample_runtime_metrics(
+    pid: i32,
+    expected_started: u64,
+    expected_executable: &Path,
+) -> Option<RuntimeMetrics> {
+    if pid <= 0 {
+        return None;
+    }
+    let dir = format!("/proc/{pid}");
+    let stat = fs::read_to_string(format!("{dir}/stat")).ok()?;
+    let sample = parse_proc_stat_sample(&stat)?;
+    if sample.started != expected_started || matches!(sample.state, 'Z' | 'X') {
+        return None;
+    }
+    let actual_executable = fs::read_link(format!("{dir}/exe")).ok()?;
+    if !executable_matches(expected_executable, &actual_executable) {
+        return None;
+    }
+    let mem_kb = parse_mem_kb(&fs::read_to_string(format!("{dir}/status")).ok()?)?;
+    let boot_cs = parse_boot_uptime_cs(&fs::read_to_string("/proc/uptime").ok()?)?;
+    let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    build_runtime_metrics(pid, sample, mem_kb, boot_cs, clk_tck)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum JsonRequestError {
+    Timeout,
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HealthCheckError {
     Transient {
@@ -294,6 +409,11 @@ pub struct Upstream {
 }
 
 impl Upstream {
+    /// 引擎主进程运行指标；不依赖监听端口，进程退出、身份不符或数据缺失时返回 None。
+    pub(crate) fn metrics(&self) -> Option<RuntimeMetrics> {
+        sample_runtime_metrics(self.pid, self.started, &self.executable)
+    }
+
     #[cfg(test)]
     pub fn test_loopback(addr: SocketAddr, token: &str) -> Self {
         let pid = unsafe { libc::getpid() };
@@ -475,30 +595,42 @@ impl Upstream {
     }
 
     pub async fn get_json(&self, path: &str) -> Result<serde_json::Value, ()> {
-        timeout(Duration::from_secs(4), async {
-            let stream = self.connect().await?;
-            let (mut sender, connection) =
-                hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                    .await
-                    .map_err(|_| ())?;
-            let _connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
-            let request = Request::get(path)
-                .header(header::HOST, &self.host)
-                .header(header::AUTHORIZATION, self.bearer.clone())
-                .header(header::CONNECTION, "close")
-                .body(Body::empty())
-                .map_err(|_| ())?;
-            let response = sender.send_request(request).await.map_err(|_| ())?;
-            if !response.status().is_success() {
-                return Err(());
-            }
-            let body = to_bytes(Body::new(response.into_body()), 1024 * 1024)
-                .await
-                .map_err(|_| ())?;
-            serde_json::from_slice(&body).map_err(|_| ())
-        })
-        .await
-        .map_err(|_| ())?
+        self.get_json_checked(path, Duration::from_secs(4))
+            .await
+            .map_err(|_| ())
+    }
+
+    pub(crate) async fn get_json_checked(
+        &self,
+        path: &str,
+        duration: Duration,
+    ) -> Result<serde_json::Value, JsonRequestError> {
+        timeout(duration, self.get_json_inner(path))
+            .await
+            .map_err(|_| JsonRequestError::Timeout)?
+            .map_err(|_| JsonRequestError::Failed)
+    }
+
+    async fn get_json_inner(&self, path: &str) -> Result<serde_json::Value, ()> {
+        let stream = self.connect().await?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|_| ())?;
+        let _connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+        let request = Request::get(path)
+            .header(header::HOST, &self.host)
+            .header(header::AUTHORIZATION, self.bearer.clone())
+            .header(header::CONNECTION, "close")
+            .body(Body::empty())
+            .map_err(|_| ())?;
+        let response = sender.send_request(request).await.map_err(|_| ())?;
+        if !response.status().is_success() {
+            return Err(());
+        }
+        let body = to_bytes(Body::new(response.into_body()), 1024 * 1024)
+            .await
+            .map_err(|_| ())?;
+        serde_json::from_slice(&body).map_err(|_| ())
     }
 
     pub(crate) async fn post_json(
@@ -516,32 +648,49 @@ impl Upstream {
         value: serde_json::Value,
         duration: Duration,
     ) -> Result<serde_json::Value, ()> {
-        timeout(duration, async {
-            let stream = self.connect().await?;
-            let (mut sender, connection) =
-                hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                    .await
-                    .map_err(|_| ())?;
-            let _connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
-            let body = serde_json::to_vec(&value).map_err(|_| ())?;
-            let request = Request::post(path)
-                .header(header::HOST, &self.host)
-                .header(header::AUTHORIZATION, self.bearer.clone())
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::CONNECTION, "close")
-                .body(Body::from(body))
-                .map_err(|_| ())?;
-            let response = sender.send_request(request).await.map_err(|_| ())?;
-            if !response.status().is_success() {
-                return Err(());
-            }
-            let body = to_bytes(Body::new(response.into_body()), 1024 * 1024)
-                .await
-                .map_err(|_| ())?;
-            serde_json::from_slice(&body).map_err(|_| ())
-        })
-        .await
-        .map_err(|_| ())?
+        self.post_json_checked(path, value, duration)
+            .await
+            .map_err(|_| ())
+    }
+
+    pub(crate) async fn post_json_checked(
+        &self,
+        path: &str,
+        value: serde_json::Value,
+        duration: Duration,
+    ) -> Result<serde_json::Value, JsonRequestError> {
+        timeout(duration, self.post_json_inner(path, value))
+            .await
+            .map_err(|_| JsonRequestError::Timeout)?
+            .map_err(|_| JsonRequestError::Failed)
+    }
+
+    async fn post_json_inner(
+        &self,
+        path: &str,
+        value: serde_json::Value,
+    ) -> Result<serde_json::Value, ()> {
+        let stream = self.connect().await?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|_| ())?;
+        let _connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+        let body = serde_json::to_vec(&value).map_err(|_| ())?;
+        let request = Request::post(path)
+            .header(header::HOST, &self.host)
+            .header(header::AUTHORIZATION, self.bearer.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONNECTION, "close")
+            .body(Body::from(body))
+            .map_err(|_| ())?;
+        let response = sender.send_request(request).await.map_err(|_| ())?;
+        if !response.status().is_success() {
+            return Err(());
+        }
+        let body = to_bytes(Body::new(response.into_body()), 1024 * 1024)
+            .await
+            .map_err(|_| ())?;
+        serde_json::from_slice(&body).map_err(|_| ())
     }
 
     pub(crate) fn exec_server_processes(&self) -> Vec<(i32, u64)> {
@@ -1445,5 +1594,188 @@ while :; do /bin/sleep 1; done
         assert_eq!(classify_tcp_connect_error(&refused), "connect_refused");
         let other = io::Error::from(io::ErrorKind::ConnectionReset);
         assert_eq!(classify_tcp_connect_error(&other), "connect_failed");
+    }
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::*;
+
+    fn stat_line(
+        pid: i32,
+        comm: &str,
+        state: &str,
+        utime: &str,
+        stime: &str,
+        started: &str,
+    ) -> String {
+        let mut fields = vec!["0".to_string(); 49];
+        fields[0] = state.to_string();
+        fields[11] = utime.to_string();
+        fields[12] = stime.to_string();
+        fields[19] = started.to_string();
+        format!("{pid} ({comm}) {}", fields.join(" "))
+    }
+
+    #[test]
+    fn stat_sample_parses_fields_after_last_paren() {
+        for comm in ["kimi", "kimi (web) worker", "tricky ) S 9 9 )"] {
+            let line = stat_line(4242, comm, "S", "1234", "567", "890123");
+            let sample = parse_proc_stat_sample(&line).expect("valid stat");
+            assert_eq!(sample.state, 'S');
+            assert_eq!(sample.utime, 1234);
+            assert_eq!(sample.stime, 567);
+            assert_eq!(sample.started, 890123);
+        }
+    }
+
+    #[test]
+    fn stat_sample_rejects_malformed_or_truncated_input() {
+        assert!(parse_proc_stat_sample("").is_none());
+        assert!(parse_proc_stat_sample("12 no-parens S").is_none());
+        assert!(parse_proc_stat_sample(&stat_line(1, "a", "SS", "1", "2", "3")).is_none());
+        assert!(parse_proc_stat_sample(&stat_line(1, "a", "S", "x", "2", "3")).is_none());
+        assert!(parse_proc_stat_sample(&stat_line(1, "a", "S", "1", "-2", "3")).is_none());
+        let valid = stat_line(1, "a", "S", "1", "2", "3");
+        let close = valid.rfind(')').unwrap();
+        let malformed = format!("{})S {}", &valid[..close], &valid[close + 2..]);
+        assert!(parse_proc_stat_sample(&malformed).is_none());
+        let truncated: String = valid
+            .split_ascii_whitespace()
+            .take(12)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(parse_proc_stat_sample(&truncated).is_none());
+    }
+
+    #[test]
+    fn mem_and_uptime_parsers_handle_valid_and_missing_values() {
+        assert_eq!(
+            parse_mem_kb("Name:\tkimi\nVmRSS:\t  20480 kB\nVmSize:\t999 kB\n"),
+            Some(20480)
+        );
+        assert_eq!(parse_mem_kb("VmHWM:\t20480 kB\n"), None);
+        assert_eq!(parse_mem_kb("VmRSS:\tunknown kB\n"), None);
+        assert_eq!(parse_boot_uptime_cs("1234.56 789.01\n"), Some(123456));
+        assert_eq!(parse_boot_uptime_cs("42"), Some(4200));
+        assert_eq!(parse_boot_uptime_cs("42.1"), Some(4210));
+        assert_eq!(parse_boot_uptime_cs(""), None);
+        assert_eq!(parse_boot_uptime_cs("abc"), None);
+        assert_eq!(parse_boot_uptime_cs("-1.00"), None);
+        assert_eq!(parse_boot_uptime_cs("18446744073709551616.00"), None);
+    }
+
+    #[test]
+    fn build_metrics_uses_real_hz_and_guards_overflow() {
+        let sample = ProcStatSample {
+            state: 'S',
+            utime: 2500,
+            stime: 500,
+            started: 25_000,
+        };
+        let metrics = build_runtime_metrics(7, sample, 4096, 15_000, 250).unwrap();
+        assert_eq!(
+            metrics,
+            RuntimeMetrics {
+                pid: 7,
+                uptime_s: 50,
+                cpu_ticks: 3000,
+                mem_kb: 4096,
+                clk_tck: 250,
+            }
+        );
+        assert_eq!(build_runtime_metrics(7, sample, 1, 15_000, 0), None);
+        assert_eq!(build_runtime_metrics(7, sample, 1, 15_000, -1), None);
+        let overflowing = ProcStatSample {
+            utime: u64::MAX,
+            stime: 1,
+            ..sample
+        };
+        assert_eq!(build_runtime_metrics(7, overflowing, 1, 15_000, 100), None);
+        let huge_start = ProcStatSample {
+            started: u64::MAX,
+            ..sample
+        };
+        assert_eq!(build_runtime_metrics(7, huge_start, 1, 15_000, 100), None);
+        let future = build_runtime_metrics(7, sample, 1, 10, 250).unwrap();
+        assert_eq!(future.uptime_s, 0);
+    }
+
+    #[test]
+    fn upstream_metrics_samples_current_process_without_listener() {
+        let upstream = Upstream::test_loopback("127.0.0.1:9".parse().unwrap(), "0123456789abcdef");
+        let metrics = upstream.metrics().expect("current process metrics");
+        let real_hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        assert_eq!(metrics.pid, std::process::id() as i32);
+        assert_eq!(metrics.clk_tck, real_hz);
+        assert!(metrics.mem_kb > 0);
+        assert!(metrics.cpu_ticks > 0);
+
+        let value = serde_json::to_value(metrics).unwrap();
+        let object = value.as_object().unwrap();
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["clk_tck", "cpu_ticks", "mem_kb", "pid", "uptime_s"]);
+        assert_eq!(object["pid"], serde_json::json!(std::process::id()));
+    }
+
+    #[test]
+    fn upstream_metrics_rejects_pid_reuse_wrong_exe_and_bad_pid() {
+        let upstream = Upstream::test_loopback("127.0.0.1:9".parse().unwrap(), "0123456789abcdef");
+
+        let mut reused = upstream.clone();
+        reused.started = upstream.started.wrapping_add(1);
+        assert!(reused.metrics().is_none());
+        reused.started = upstream.started.saturating_sub(1);
+        assert!(reused.metrics().is_none());
+
+        let mut wrong_exe = upstream.clone();
+        wrong_exe.executable = PathBuf::from("/nonexistent/other-engine-binary");
+        assert!(wrong_exe.metrics().is_none());
+
+        let mut bad_pid = upstream.clone();
+        bad_pid.pid = 0;
+        assert!(bad_pid.metrics().is_none());
+        bad_pid.pid = -1;
+        assert!(bad_pid.metrics().is_none());
+    }
+
+    #[test]
+    fn upstream_metrics_rejects_zombie_and_reaped_process() {
+        let template = Upstream::test_loopback("127.0.0.1:9".parse().unwrap(), "0123456789abcdef");
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id() as i32;
+        let started = stat(pid).expect("child stat").started;
+        let mut target = template;
+        target.pid = pid;
+        target.started = started;
+        target.executable =
+            fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_else(|_| PathBuf::from("/bin/sh"));
+
+        let mut saw_zombie = false;
+        for _ in 0..200 {
+            if let Some(s) = stat(pid) {
+                if matches!(s.state, 'Z' | 'X') {
+                    saw_zombie = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_zombie, "child did not become zombie before timeout");
+        assert!(
+            target.metrics().is_none(),
+            "zombie process must not be sampled"
+        );
+
+        child.wait().expect("reap child");
+        assert!(
+            target.metrics().is_none(),
+            "reaped process must return None"
+        );
     }
 }

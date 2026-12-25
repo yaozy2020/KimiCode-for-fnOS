@@ -33,7 +33,15 @@ printf '%s\n' '检查 Rust supervisor'
     cd supervisor
     cargo fmt --check
     cargo check --locked
-    cargo test --locked
+    (
+        # Development fixtures select projects and serve files by absolute path.
+        # /var is restricted, and hidden components such as .local-dev are rejected.
+        # The fnOS sandbox provides a private /tmp tmpfs without volume ACLs.
+        umask 077
+        test_tmp=$(mktemp -d /tmp/kimicode-test.XXXXXXXX)
+        trap 'rm -rf -- "$test_tmp"' EXIT
+        TMPDIR="$test_tmp" cargo test --locked
+    )
     cargo clippy --locked -- -D warnings
 )
 

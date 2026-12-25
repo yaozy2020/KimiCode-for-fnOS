@@ -10,11 +10,13 @@ import SetupGuide from './views/SetupGuide.vue'
 import EnginesPanel from './views/EnginesPanel.vue'
 import ProvidersPanel from './views/ProvidersPanel.vue'
 import WebAccessPanel from './views/WebAccessPanel.vue'
+import AboutDialog from './views/AboutDialog.vue'
 import ActionLink from './components/ActionLink.vue'
 import KimiIcon from './views/KimiIcon.vue'
-import { authorizeProject, readProjectAuthorization } from './projectPicker'
+import { authorizeProject, clearProjectDraft, readProjectAuthorization, readProjectDraft, saveProjectDraft } from './projectPicker'
 import { getSetupStep } from './setup'
 import { formatHealthDuration, healthAdviceKey, healthHasIssue, healthReasonKey, healthStageKey, healthTitleKey, parseServiceHealth } from './health'
+import { cpuPercent, formatMemory, formatPercent, formatUptime, type MetricSample } from './metrics'
 import { resolveConsoleView } from './viewRouting'
 import type { ConsoleRequestedView as RequestedView, ConsoleView as View } from './viewRouting'
 import { t } from './i18n'
@@ -45,8 +47,21 @@ const serviceLabels = computed<Record<ServiceState, string>>(() => ({
 }))
 // 外壳版本由构建脚本从 app/manifest 注入；本地未注入时隐藏该行，不显示占位版本。
 const appVersion = String(import.meta.env.VITE_APP_VERSION ?? '')
+const aboutDialog = ref<InstanceType<typeof AboutDialog>>()
 
 const status = ref<Status | null>(null)
+const metricSample = ref<MetricSample | null>(null)
+const cpuLoad = ref<number | null>(null)
+const metricTiles = computed(() => {
+  const metrics = status.value?.metrics
+  if (!metrics || status.value?.service !== 'running') return []
+  return [
+    { key: 'cpu', label: t('overview.metrics.cpu'), value: formatPercent(cpuLoad.value) },
+    { key: 'memory', label: t('overview.metrics.memory'), value: formatMemory(metrics.mem_kb) },
+    { key: 'pid', label: t('overview.metrics.pid'), value: String(metrics.pid) },
+    { key: 'uptime', label: t('overview.metrics.uptime'), value: formatUptime(metrics.uptime_s) },
+  ]
+})
 const statusError = ref('')
 const statusLoading = ref(false)
 const action = ref<Action | null>(null)
@@ -68,6 +83,8 @@ const projectPath = ref('')
 const confirmedPath = ref('')
 const pickedPaths = ref<string[]>([])
 const projectError = ref('')
+const projectNotice = ref('')
+const picking = ref(false)
 const dialogError = ref('')
 const engineLogUrl = `${import.meta.env.BASE_URL}api/logs/engine`
 const engineLogStreamUrl = `${import.meta.env.BASE_URL}api/logs/stream`
@@ -215,6 +232,12 @@ const runtimeHealthDuration = computed(() => {
 })
 
 watch(pageTitle, title => { document.title = `${title} · Kimi Code` }, { immediate: true })
+watch(projectPath, value => { saveProjectDraft(value) })
+
+const pickingLabel = computed(() => t('project.picking'))
+const pickingHint = computed(() => t('project.pickingHint'))
+const pickCancelledText = computed(() => t('project.pickCancelled'))
+const pickSelectedText = computed(() => t('project.pickSelected'))
 
 watch(view, async (next, previous) => {
   notice.value = ''
@@ -244,6 +267,15 @@ function refreshStatus(): Promise<boolean> {
       const fresh = await getStatus()
       if (fresh.authenticated && requestedView.value === 'device') showSection('overview', '#overview', true)
       status.value = fresh
+      const metrics = fresh.metrics ?? null
+      if (metrics) {
+        const next: MetricSample = { metrics, at: Date.now() }
+        cpuLoad.value = cpuPercent(metricSample.value, next)
+        metricSample.value = next
+      } else {
+        metricSample.value = null
+        cpuLoad.value = null
+      }
       statusError.value = ''
       return true
     } catch (error) {
@@ -378,6 +410,7 @@ async function copyCode(): Promise<void> {
 
 // 页内按钮与导航保持地址栏一致：刷新、收藏和浏览器前进后退都能回到同一入口。
 function showSection(next: RequestedView, hash: string, replace = false): void {
+  if (next !== 'project') projectNotice.value = ''
   navigated.value = true
   requestedView.value = next
   if (location.hash !== hash) {
@@ -388,8 +421,10 @@ function showSection(next: RequestedView, hash: string, replace = false): void {
 
 function editProject(): void {
   projectError.value = ''
+  projectNotice.value = ''
   projectPath.value = ''
   pickedPaths.value = []
+  clearProjectDraft()
   showSection('project', '#authorization')
 }
 
@@ -423,16 +458,26 @@ function navigateSection(id: NavSection): void {
 }
 
 function pickProject(path?: string): void {
+  if (picking.value || action.value || statusError.value) return
   projectError.value = ''
+  projectNotice.value = ''
+  picking.value = true
   try {
-    authorizeProject(path)
+    authorizeProject(path, projectPath.value)
   } catch {
+    picking.value = false
     projectError.value = t('project.pickerFailed')
   }
 }
 
+function onPageShow(): void {
+  // 浏览器后退从 bfcache 恢复页面时，解除跳转加载态避免按钮永久禁用。
+  picking.value = false
+}
+
 function reviewProject(): void {
   projectError.value = ''
+  projectNotice.value = ''
   const path = projectPath.value
   if (!path.startsWith('/') || path.includes('\0') || path.split('/').includes('..')) {
     projectError.value = t('project.pathInvalid')
@@ -452,6 +497,8 @@ async function confirmProject(): Promise<void> {
     actionError.value = ''
     return
   }
+  clearProjectDraft()
+  projectNotice.value = ''
   const firstProject = requestedView.value !== 'project'
   showSection('overview', '#overview')
   dialog.value?.close()
@@ -527,12 +574,18 @@ onMounted(async () => {
   window.addEventListener('focus', tick)
   window.addEventListener('hashchange', syncNavigation)
   window.addEventListener('popstate', syncNavigation)
+  window.addEventListener('pageshow', onPageShow)
   const result = readProjectAuthorization()
   if (result) {
     showSection('project', '#authorization')
     pickedPaths.value = result.paths
-    projectPath.value = result.paths[0] ?? ''
-    projectError.value = result.error
+    projectPath.value = result.paths[0] ?? result.draft
+    projectError.value = result.cancelled ? '' : result.error
+    if (result.cancelled) projectNotice.value = pickCancelledText.value
+    else if (!result.error && !result.renewPath) projectNotice.value = pickSelectedText.value
+  } else {
+    const draft = readProjectDraft()
+    if (draft) projectPath.value = draft
   }
   const path = result?.renewPath
   if (path) {
@@ -556,6 +609,7 @@ onUnmounted(() => {
   window.removeEventListener('focus', tick)
   window.removeEventListener('hashchange', syncNavigation)
   window.removeEventListener('popstate', syncNavigation)
+  window.removeEventListener('pageshow', onPageShow)
 })
 </script>
 
@@ -575,7 +629,16 @@ onUnmounted(() => {
           <p v-else-if="view === 'providers'">{{ t('app.desc.providers') }}</p>
           <p v-else-if="view === 'logs'">{{ t('app.desc.logs') }}</p>
         </div>
-        <button v-if="view === 'overview'" class="btn-outline btn-xs" type="button" :disabled="!!action || statusLoading" @click="refreshStatus">{{ t('app.refreshStatus') }}</button>
+        <div class="header-actions">
+          <button class="btn-outline btn-xs" type="button" :aria-label="t('header.aboutTitle')" :title="t('header.aboutTitle')" aria-haspopup="dialog" aria-controls="aboutDialog" @click="aboutDialog?.open()">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
+            <span class="btn-label">{{ t('header.about') }}</span>
+          </button>
+          <button v-if="view === 'overview'" class="btn-outline btn-xs" type="button" :disabled="!!action || statusLoading" :aria-label="t('app.refreshStatus')" :title="t('app.refreshStatus')" @click="refreshStatus">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"/></svg>
+            <span class="btn-label">{{ t('app.refreshStatus') }}</span>
+          </button>
+        </div>
       </header>
 
       <div v-if="statusError" class="notice notice-danger" role="alert">
@@ -676,7 +739,7 @@ onUnmounted(() => {
               <code :id="`workspace-${index}`" dir="ltr">{{ item.path }}</code>
               <span class="workspace-state" :class="{ 'is-invalid': !item.authorized || !item.writable }">{{ t(!item.authorized ? 'project.state.needRenew' : item.writable ? 'project.state.writable' : 'project.state.unavailable') }}</span>
               <div class="workspace-actions">
-                <button v-if="!item.authorized || !item.writable" class="btn-outline btn-sm renew" type="button" :disabled="!!action || !!statusError" :aria-label="t('project.renewAria', { path: item.path })" @click="pickProject(item.path)">{{ t('project.renew') }}</button>
+                <button v-if="!item.authorized || !item.writable" class="btn-outline btn-sm renew" type="button" :disabled="picking || !!action || !!statusError" :aria-label="t('project.renewAria', { path: item.path })" @click="pickProject(item.path)">{{ t('project.renew') }}</button>
                 <button class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" :aria-describedby="`workspace-${index}`" @click="reviewRemoval(item.path)">{{ t('project.removeAuth') }}</button>
               </div>
             </li>
@@ -684,9 +747,14 @@ onUnmounted(() => {
           <p class="card-note">{{ t('project.switchNote') }}</p>
         </div>
         <form class="card-body" @submit.prevent="reviewProject">
-          <div class="actions">
-            <button class="btn-outline btn-sm" type="button" :disabled="!!action || !!statusError" @click="pickProject()">{{ t('project.pickDir') }}</button>
+          <div v-if="projectNotice" class="notice notice-info" role="status">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
+            <span>{{ projectNotice }}</span>
           </div>
+          <div class="actions">
+            <button class="btn-outline btn-sm" type="button" :disabled="picking || !!action || !!statusError" :aria-busy="picking" @click="pickProject()">{{ picking ? pickingLabel : t('project.pickDir') }}</button>
+          </div>
+          <p v-if="picking" class="card-note" role="status">{{ pickingHint }}</p>
           <div v-if="pickedPaths.length > 1" class="field">
             <label class="field-label" for="authorized-path">{{ t('project.currentPath') }}</label>
             <select id="authorized-path" v-model="projectPath">
@@ -737,6 +805,12 @@ onUnmounted(() => {
             </div>
             <p v-else-if="status.service === 'error'" class="card-note">{{ t('overview.error') }}</p>
             <p v-else class="card-note">{{ t('overview.needProject') }}</p>
+            <dl v-if="metricTiles.length" class="stat-grid" :aria-label="t('overview.metrics.label')">
+              <div v-for="tile in metricTiles" :key="tile.key" class="stat">
+                <dt class="stat-label">{{ tile.label }}</dt>
+                <dd class="stat-value">{{ tile.value }}</dd>
+              </div>
+            </dl>
             <div v-if="!statusError && status.service === 'running' && runtimeHealthIssue" class="health-status" data-testid="runtime-health" :data-level="runtimeHealth.level" :data-transient="runtimeHealth.transient_failed ? 'true' : 'false'">
               <div class="health-head">
                 <span class="health-dot" aria-hidden="true"></span>
@@ -885,6 +959,8 @@ onUnmounted(() => {
       <button class="btn-primary" type="button" :disabled="!!action || !!statusError || serviceChanging" @click="confirmProject">{{ t(action === 'project' ? 'project.saving' : existingWorkspace ? 'project.confirmBtn' : 'project.confirmAddBtn') }}</button>
     </div>
   </dialog>
+
+  <AboutDialog ref="aboutDialog" :app-version="appVersion" :status="status" />
 
   <dialog ref="removalDialog" class="dialog-confirm" aria-labelledby="remove-project-title" aria-describedby="remove-project-description" @cancel="preventCancelDuringRemoval">
     <div class="modal-title" id="remove-project-title">{{ t('project.confirmRemoveTitle') }}</div>

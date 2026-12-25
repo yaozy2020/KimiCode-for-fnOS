@@ -68,7 +68,8 @@ def client(origin):
 
 def install(request, version, source):
     runtime = 'node'
-    engine = f'{version}-o1-{runtime}'
+    suffix = 'o2-node' if version == '2.11.0' and runtime == 'node' else f'o1-{runtime}'
+    engine = f'{version}-{suffix}'
     before = request('/api/engines')['current']
     item = request(DOWNLOAD, {'id': engine, 'download_source': source})
     assert item['version'] == version and item['runtime'] == runtime and item['download_source'] == source
@@ -112,7 +113,8 @@ def simulate_layout_change(root, request, version, source):
         item = install(request, version, source)
     finally:
         helper.write_text(original)
-    assert item['id'].endswith('-o1-node-basic')
+    basic_id = f'{version}-o2-node-basic' if version == '2.11.0' else f'{version}-o1-node-basic'
+    assert item['id'] == basic_id
     ids = {row['id'] for row in request('/api/engines')['items']}
     assert {item['id'], item['id'].removesuffix('-basic')} <= ids
     request(DOWNLOAD, {'id': item['id'], 'download_source': source}, expected=400)
@@ -262,7 +264,34 @@ def workbench(browser, origin, project, script):
             page.locator('.fnos-workspace summary').wait_for()
             page.locator('.fnos-workspace code').filter(has_text=str(project)).first.wait_for(state='attached')
             page.locator('[contenteditable=true]').first.wait_for(state='visible')
-            page.get_by_role('button', name='从 NAS 选择', exact=True).wait_for()
+            overlay = page.locator('.ui-dialog__overlay')
+            page.add_locator_handler(overlay, lambda: candidate.accept_test_project(page), no_wait_after=True)
+            settle_deadline = time.monotonic() + 25
+            quiet_until = time.monotonic() + 1.0
+            while time.monotonic() < settle_deadline:
+                if overlay.count() and overlay.is_visible():
+                    candidate.accept_test_project(page)
+                    quiet_until = time.monotonic() + 1.0
+                    continue
+                skip = page.get_by_role('button', name=re.compile('^(Skip|跳过)$'))
+                if skip.count() and skip.first.is_visible():
+                    skip.first.click()
+                    quiet_until = time.monotonic() + 1.0
+                    continue
+                if time.monotonic() >= quiet_until:
+                    break
+                page.wait_for_timeout(100)
+            page.wait_for_function('''() => {
+                const a = [...document.querySelectorAll('.composer-attach')].find(el => el.getClientRects().length)
+                return !!a && !a.closest('[inert]')
+            }''', timeout=20000)
+            assert page.locator('.toolbar-left .fnos-nas-button').count() == 0
+            page.locator('.composer-attach:visible').first.click()
+            nas_item = page.locator('.add-menu:visible .fnos-nas-button, .msheet-add:visible .fnos-nas-button').first
+            nas_item.wait_for(state='visible')
+            assert nas_item.evaluate("el => { const row = el.closest('.fnos-nas-entry'); return row && row.parentElement.children[1] === row; }")
+            page.keyboard.press('Escape')
+            page.locator('.add-menu, .msheet-add').wait_for(state='hidden')
             deadline = time.monotonic() + 22
             while len(frames) < 2 and time.monotonic() < deadline:
                 page.wait_for_timeout(200)

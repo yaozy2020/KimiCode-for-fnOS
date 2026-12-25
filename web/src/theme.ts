@@ -21,7 +21,7 @@ const preference = ref<ThemePreference>(
 )
 const resolved = ref<ResolvedTheme>(theme.currentTheme.value)
 
-/** 界面风格：Miuix（默认）、飞牛原生、默认风格。 */
+/** 界面风格：Miuix（默认）、飞牛、默认风格。 */
 export const uiStyle = readonly(theme.uiStyle)
 
 function syncMetaTheme(value: ResolvedTheme): void {

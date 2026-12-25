@@ -125,7 +125,20 @@ pub(crate) fn response(relative: &str, body: Vec<u8>, head: bool) -> Result<Resp
             HeaderValue::from_static("same-origin"),
         );
     }
+    if revalidate_asset(relative) {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
     Ok(response)
+}
+
+fn revalidate_asset(relative: &str) -> bool {
+    !relative.starts_with("assets/")
+        && matches!(
+            relative.rsplit_once('.').map(|(_, extension)| extension),
+            Some("html" | "htm" | "js")
+        )
 }
 
 pub(crate) fn protect_page(response: &mut Response) {
@@ -298,5 +311,68 @@ mod tests {
                 .headers()
                 .contains_key(header::CONTENT_SECURITY_POLICY)
         );
+    }
+
+    #[tokio::test]
+    async fn fixed_pages_and_scripts_revalidate_while_hashed_assets_keep_cache_policy() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("plugins/fnos")).unwrap();
+        std::fs::create_dir_all(root.path().join("assets")).unwrap();
+        for relative in [
+            "index.html",
+            "plugins/fnos/callback.html",
+            "plugins/fnos/client.js",
+            "plugins/fnos/projects.js",
+            "plugins/fnos/callback.js",
+            "boot.js",
+        ] {
+            let path = root.path().join(relative);
+            std::fs::write(&path, b"v1").unwrap();
+            let response = serve(root.path(), relative, false).unwrap();
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL),
+                Some(&HeaderValue::from_static("no-cache")),
+                "{relative} must revalidate instead of heuristically caching"
+            );
+            std::fs::write(&path, b"v2-longer").unwrap();
+            let refreshed = serve(root.path(), relative, false).unwrap();
+            assert_eq!(
+                axum::body::to_bytes(refreshed.into_body(), 64)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"v2-longer",
+                "{relative} must serve upgraded bytes"
+            );
+
+            let head = serve(root.path(), relative, true).unwrap();
+            assert_eq!(
+                head.headers().get(header::CACHE_CONTROL),
+                Some(&HeaderValue::from_static("no-cache"))
+            );
+            assert_eq!(head.headers()[header::CONTENT_LENGTH], "9");
+            assert!(
+                axum::body::to_bytes(head.into_body(), 64)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        let bridge = response("_fnos.js", b"bridge".to_vec(), false).unwrap();
+        assert_eq!(
+            bridge.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-cache"))
+        );
+
+        for relative in ["assets/index-AbCdEf12.js", "assets/index-AbCdEf12.css"] {
+            let path = root.path().join(relative);
+            std::fs::write(&path, b"hashed").unwrap();
+            let asset = serve(root.path(), relative, false).unwrap();
+            assert!(
+                !asset.headers().contains_key(header::CACHE_CONTROL),
+                "hashed asset {relative} must keep its existing cache policy"
+            );
+        }
     }
 }

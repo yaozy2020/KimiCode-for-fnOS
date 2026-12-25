@@ -1,4 +1,5 @@
 import { parseServiceHealth, type ServiceHealth } from './health'
+import { parseRuntimeMetrics, type RuntimeMetrics } from './metrics'
 
 const API = `${import.meta.env.BASE_URL}api`
 export const WORKSPACE_URL = `${import.meta.env.BASE_URL}web/`
@@ -36,6 +37,8 @@ export interface Status {
   startup: 'follow' | 'manual'
   health?: ServiceHealth
   error_detail?: string | null
+  /** 引擎进程运行指标；后端未提供时为 null。 */
+  metrics?: RuntimeMetrics | null
 }
 
 export interface WebAccess {
@@ -356,7 +359,7 @@ export async function saveWebAccess(value: { enabled: boolean; port: number; aut
 
 export async function getStatus(): Promise<Status> {
   const { body, headers } = await request('/status')
-  const { owner, current_user, authenticated, service, project, projects, kimi_version, engine_installed, error, native_web = false, web_source = null, workspace_available, workspace_message, setup_completed, startup = 'follow', health, error_detail = null } = object(body)
+  const { owner, current_user, authenticated, service, project, projects, kimi_version, engine_installed, error, native_web = false, web_source = null, workspace_available, workspace_message, setup_completed, startup = 'follow', health, error_detail = null, metrics = null } = object(body)
   if (startup !== 'manual' && startup !== 'follow') throw new Error('无法读取启动方式，请刷新管理页。')
   if ((owner !== null && !isAccount(owner)) || typeof authenticated !== 'boolean' || !serviceStates.includes(service)
     || (project !== null && !isProject(project)) || !Array.isArray(projects) || !projects.every(isProject) || typeof kimi_version !== 'string' || typeof engine_installed !== 'boolean' || (error !== null && typeof error !== 'string')
@@ -367,7 +370,7 @@ export async function getStatus(): Promise<Status> {
   const username = headers.get('X-Trim-Username')
   const uid = headers.get('X-Trim-Userid')
   const account = isAccount(current_user) ? current_user : uid && username ? { uid, username: decodeHeader(username) } : undefined
-  return { owner, current_user: account, authenticated, service: service as ServiceState, project, projects, kimi_version, engine_installed, error, native_web, web_source, workspace_available, workspace_message, setup_completed: setup_completed === true, startup, health: parseServiceHealth(health), error_detail: typeof error_detail === 'string' ? error_detail : null }
+  return { owner, current_user: account, authenticated, service: service as ServiceState, project, projects, kimi_version, engine_installed, error, native_web, web_source, workspace_available, workspace_message, setup_completed: setup_completed === true, startup, health: parseServiceHealth(health), error_detail: typeof error_detail === 'string' ? error_detail : null, metrics: parseRuntimeMetrics(metrics) }
 }
 
 export async function setStartup(startup: Status['startup']): Promise<void> {

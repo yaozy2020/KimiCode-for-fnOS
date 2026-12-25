@@ -54,7 +54,15 @@ def check(fpk):
             print('PASS both packaged wizards accept no-input upgrades; stale install fields ignored')
             assert not (share / '.private').exists(), 'new private files must never be placed in data-share'
             hook('main', 'status', expected=3)
-            hook('main', 'start')
+            for invalid in ('/tmp', '/var/tmp', str(share), str(data)):
+                hook('main', 'start', expected=1, extra={'TRIM_PKGTMP': invalid})
+            (root / 'tmp').symlink_to(share)
+            hook('main', 'start', expected=1)
+            (root / 'tmp').unlink()
+            hook('main', 'start', extra={'TRIM_PKGTMP': str(root / 'tmp')})
+            scratch = root / 'tmp/sandbox'
+            assert scratch.is_dir() and scratch.stat().st_mode & 0o777 == 0o700
+            assert not (share / 'sandbox').exists()
             hook('main', 'start')
             hook('main', 'status')
             hook('main', 'invalid', expected=1)
@@ -136,6 +144,9 @@ def check(fpk):
             staged.mkdir(parents=True)
             staged.chmod(0o700)
             (staged / 'sentinel').write_text('selected home')
+            staged_config = staged / 'config.toml'
+            staged_config.write_text('# selected home config')
+            staged_config.chmod(0o600)
             state_file.write_text(json.dumps({'engine': selected, 'startup': 'manual'}))
             state_file.chmod(0o600)
             hook('upgrade_init')
@@ -144,14 +155,32 @@ def check(fpk):
             with tarfile.open(complete) as snapshot:
                 assert snapshot.extractfile('private/kimi/sentinel').read() == b'keep account and session data'
                 assert snapshot.extractfile(f'private/engine-homes/{selected}/sentinel').read() == b'selected home'
+                assert snapshot.extractfile('private/kimi/config.toml').read() == b'# keep config'
+                assert snapshot.extractfile(f'private/engine-homes/{selected}/config.toml').read() == b'# selected home config'
             hook('upgrade_callback')
             hook('main', 'start')
             hook('main', 'stop')
             assert marker.read_text() == 'selected home' and not staged.exists()
             assert (data / 'private/kimi-backup-1/sentinel').read_text() == 'keep account and session data'
+            assert config.read_text() == '# selected home config' and config.stat().st_mode & 0o777 == 0o600
+            assert (data / 'private/kimi-backup-1/config.toml').read_text() == '# keep config'
             hook('upgrade_init')
             new_settings, = set((data / 'snapshots').iterdir()) - set(snapshots) - {complete}
             assert new_settings.name.endswith('.config.tar.gz') and complete.is_file() and manual.is_file()
+            for o2_engine in ('2.11.0-o2-node', '2.11.0-o2-node-basic'):
+                assert not (data / 'private/engine-homes' / o2_engine).exists()
+                state_file.write_text(json.dumps({'engine': o2_engine, 'startup': 'manual'}))
+                before_o2 = set((data / 'snapshots').iterdir())
+                hook('upgrade_init')
+                added = set((data / 'snapshots').iterdir()) - before_o2
+                o2_snapshot, = added
+                assert o2_snapshot.name.endswith('.config.tar.gz'), o2_snapshot.name
+                with tarfile.open(o2_snapshot) as backup:
+                    assert 'private/kimi/config.toml' in backup.getnames()
+                    assert 'private/kimi/sentinel' not in backup.getnames()
+                    assert backup.extractfile('private/kimi/config.toml').read() == b'# selected home config'
+                o2_snapshot.unlink()
+            state_file.write_text(json.dumps({'engine': selected, 'startup': 'manual'}))
             # Restore the original fixture and continue exercising uninstall.
             marker.parent.rename(staged)
             (data / 'private/kimi-backup-1').rename(marker.parent)
@@ -159,6 +188,9 @@ def check(fpk):
                 state_file.unlink()
             else:
                 state_file.write_bytes(previous)
+            assert marker.read_text() == 'keep account and session data'
+            assert config.read_text() == '# keep config' and config.stat().st_mode & 0o777 == 0o600
+            assert not (data / 'private/kimi-backup-1').exists()
             print('PASS failed archive verification, full snapshot before migration, settings only after migration')
             hook('config_init')
             hook('config_callback')

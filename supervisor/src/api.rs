@@ -1154,8 +1154,13 @@ async fn gateway(State(app): State<App>, mut request: Request, next: Next) -> Re
     .await;
     let mut response = result.unwrap_or_else(IntoResponse::into_response);
     // 管理写操作失败时记下路由、状态和本程序自己的错误文案；上游输出与请求内容不进日志。
-    if write && path.starts_with("/api/") && response.status().is_client_error()
-        || write && path.starts_with("/api/") && response.status().is_server_error()
+    if write
+        && path.starts_with("/api/")
+        && (response.status().is_client_error() || response.status().is_server_error())
+        && response
+            .extensions()
+            .get::<DownloadFailureLogged>()
+            .is_none()
     {
         let status = response.status();
         let (parts, body) = response.into_parts();
@@ -1432,7 +1437,7 @@ async fn status(
     State(app): State<App>,
     Extension(caller): Extension<Account>,
 ) -> Result<Response, ApiError> {
-    let (saved, service, engine, health, exit_detail) = {
+    let (saved, service, engine, health, exit_detail, running) = {
         let state = app.state.lock().await;
         if state.saved.owner.is_some() {
             require_active(&state, &caller)?;
@@ -1445,12 +1450,17 @@ async fn status(
         } else {
             HealthWatch::default().snapshot(Instant::now())
         };
+        let running = state
+            .upstream
+            .clone()
+            .filter(|_| matches!(state.service, Service::Running));
         (
             state.saved.clone(),
             state.service,
             state.engine.clone(),
             health,
             state.exit_detail.clone(),
+            running,
         )
     };
     let mut projects = Vec::new();
@@ -1511,6 +1521,7 @@ async fn status(
         "workspace_available": workspace_available,
         "workspace_message": workspace_message,
         "setup_completed": saved.setup_completed,
+        "metrics": running.as_ref().filter(|u| !u.closed.is_cancelled()).and_then(Upstream::metrics),
     }))
     .into_response();
     if let Ok(value) = HeaderValue::from_str(&caller.username) {
@@ -1723,21 +1734,27 @@ async fn list_engines(
     Query(page): Query<PageQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (offset, limit) = page_params(page.offset.unwrap_or(0), page.limit.unwrap_or(10))?;
+    // Sample the task first. Once it disappears the published directory must
+    // already be visible to the following scan, even after a gateway timeout.
+    let (current, downloading) = {
+        let state = app.state.lock().await;
+        (
+            state
+                .engine
+                .as_ref()
+                .map(|engine| engine.release.id.clone()),
+            state.download.as_ref().map(|(id, _)| id.clone()),
+        )
+    };
     let installed = engines::installed(&app.config, app.bundled.as_ref())
         .map_err(|_| unavailable("读取已安装版本失败"))?;
-    let current = app
-        .state
-        .lock()
-        .await
-        .engine
-        .as_ref()
-        .map(|engine| engine.release.id.clone());
     let bundled = app.bundled.as_ref().map(|release| release.id.clone());
     let total = installed.len();
     let items = installed[page_window(total, offset, limit)].to_vec();
     Ok(Json(json!({
         "items": items,
         "current": current,
+        "downloading": downloading,
         "bundled": bundled,
         "total": total,
         "offset": offset,
@@ -1813,7 +1830,9 @@ impl EngineDownload {
     fn args(&self) -> Result<Vec<&str>, ApiError> {
         let source = self.download_source.as_deref();
         let valid = engines::valid_id(&self.id)
-            && if self.id.ends_with("-o1-node") {
+            && if self.id == "2.11.0-o2-node" {
+                matches!(source, None | Some("npmjs" | "npmmirror"))
+            } else if self.id.ends_with("-o1-node") {
                 matches!(source, None | Some("npmjs" | "npmmirror"))
             } else if self.id.ends_with("-o1-native") {
                 matches!(source, None | Some("official"))
@@ -1837,10 +1856,13 @@ async fn runtime_environment(State(app): State<App>) -> Result<Json<serde_json::
         .map_err(|error| unavailable(engines::helper_error_message(&error)))
 }
 
+#[derive(Clone, Copy)]
+struct DownloadFailureLogged;
+
 async fn download_engine(
     State(app): State<App>,
     Json(choice): Json<EngineDownload>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     choice.args()?;
     let install = app
         .install
@@ -1868,10 +1890,10 @@ async fn download_engine(
             cleanup_download_temps(&app.config);
             app.state.lock().await.download = None;
         }
-        result.map(Json).map_err(|error| {
+        let result = result.map(Json).map_err(|error| {
             // Only the validated choice and known installer labels reach the UI and log.
             let source = choice.download_source.as_deref().unwrap_or_else(|| {
-                if choice.id.ends_with("-o1-node") {
+                if choice.id.ends_with("-o1-node") || choice.id.ends_with("-o2-node") {
                     "npmjs"
                 } else if choice.id.ends_with("-o1-native") {
                     "official"
@@ -1891,7 +1913,27 @@ async fn download_engine(
                 message: message.into(),
                 detail: None,
             }
-        })
+        });
+        // A gateway timeout can drop the HTTP handler while the installer is
+        // still running. Record the outcome here, including detached failures.
+        match result {
+            Ok(data) => {
+                app.state
+                    .lock()
+                    .await
+                    .log(format!("服务版本下载校验完成：{}", choice.id));
+                Ok(data.into_response())
+            }
+            Err(error) => {
+                app.state.lock().await.log(format!(
+                    "管理操作失败：POST /api/engines/download（HTTP 503）{}",
+                    error.message
+                ));
+                let mut response = error.into_response();
+                response.extensions_mut().insert(DownloadFailureLogged);
+                Ok(response)
+            }
+        }
     })
     .await
     .map_err(|_| unavailable("安装任务异常结束"))?
@@ -2061,12 +2103,21 @@ async fn select_stopped(
             crate::compatibility::precheck(&upstream, probe.path(), &project, &app.config.kimi_home)
                 .await
         } else {
-            Err("目标工作台连接核验失败，已保留原版本")
+            Err((
+                "目标工作台连接核验失败，已保留原版本",
+                "工作台 WebSocket 核验失败".to_owned(),
+            ))
         };
         upstream.closed.cancel();
-        app.state.lock().await.group = Some(group);
+        {
+            let mut state = app.state.lock().await;
+            state.group = Some(group);
+            if let Err((_, reason)) = &checked {
+                state.log(format!("服务版本预检失败：{reason}"));
+            }
+        }
         app.stop(None).await?;
-        let affected = checked.map_err(unavailable)?;
+        let affected = checked.map_err(|(message, _)| unavailable(message))?;
         if !app.valid_projects(&project).await {
             return Err(unavailable("项目授权核验失败，已保留原版本"));
         }
@@ -3366,6 +3417,201 @@ mod tests {
         app.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn gateway_static_plugin_and_entry_responses_refresh_and_keep_access_checks() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        let www = root.path().join("www");
+        fs::create_dir_all(www.join("plugins/fnos")).unwrap();
+        fs::create_dir_all(www.join("assets")).unwrap();
+        config.static_root = Some(www.clone());
+        let plugin_files = [
+            ("client.js", "application/javascript; charset=utf-8"),
+            ("projects.js", "application/javascript; charset=utf-8"),
+            ("callback.js", "application/javascript; charset=utf-8"),
+            ("manifest.json", "application/json; charset=utf-8"),
+            ("callback.html", "text/html; charset=utf-8"),
+        ];
+        for (name, _) in plugin_files {
+            fs::write(www.join("plugins/fnos").join(name), b"v1").unwrap();
+        }
+        fs::write(www.join("index.html"), b"<head>v1</head>").unwrap();
+        fs::write(www.join("assets/index-AbCdEf12.js"), b"hashed-v1").unwrap();
+
+        let app = App::new(config).await.unwrap();
+        let router = router(app.clone());
+        let request = |path: &str, method: Method, identity: bool, admin: bool| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1");
+            if identity {
+                builder = builder
+                    .header("x-trim-userid", "1000")
+                    .header("x-trim-username", "admin")
+                    .header("x-trim-isadmin", if admin { "true" } else { "false" });
+            }
+            builder.body(axum::body::Body::empty()).unwrap()
+        };
+
+        for path in [
+            "/app/kimicode/plugins/fnos/client.js",
+            "/app/kimicode/plugins/fnos/projects.js",
+            "/app/kimicode/",
+        ] {
+            for (identity, admin) in [(false, false), (true, false)] {
+                let denied = router
+                    .clone()
+                    .oneshot(request(path, Method::GET, identity, admin))
+                    .await
+                    .unwrap();
+                assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{path}");
+            }
+        }
+
+        for (path, mime, initial_body) in [
+            (
+                "/app/kimicode/plugins/fnos/client.js",
+                plugin_files[0].1,
+                &b"v1"[..],
+            ),
+            (
+                "/app/kimicode/plugins/fnos/projects.js",
+                plugin_files[1].1,
+                &b"v1"[..],
+            ),
+            (
+                "/app/kimicode/plugins/fnos/callback.js",
+                plugin_files[2].1,
+                &b"v1"[..],
+            ),
+            (
+                "/app/kimicode/plugins/fnos/manifest.json",
+                plugin_files[3].1,
+                &b"v1"[..],
+            ),
+            (
+                "/app/kimicode/plugins/fnos/callback.html",
+                plugin_files[4].1,
+                &b"v1"[..],
+            ),
+            (
+                "/app/kimicode/",
+                "text/html; charset=utf-8",
+                &b"<head>v1</head>"[..],
+            ),
+            (
+                "/app/kimicode/index.html",
+                "text/html; charset=utf-8",
+                &b"<head>v1</head>"[..],
+            ),
+        ] {
+            for head in [false, true] {
+                let method = if head { Method::HEAD } else { Method::GET };
+                let response = router
+                    .clone()
+                    .oneshot(request(path, method.clone(), true, true))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                assert_eq!(response.headers()[header::CONTENT_TYPE], mime, "{path}");
+                let cache = response.headers()[header::CACHE_CONTROL]
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(
+                    cache.contains("no-cache") || cache.contains("no-store"),
+                    "{path} must not be reused from cache after upgrade: {cache}"
+                );
+                let length = response.headers()[header::CONTENT_LENGTH]
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                assert_eq!(length, initial_body.len().to_string());
+                let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap();
+                if head {
+                    assert!(bytes.is_empty());
+                } else {
+                    assert_eq!(bytes.as_ref(), initial_body, "{path}");
+                }
+            }
+        }
+
+        // Simulated package upgrade replacing fixed-name files with different lengths.
+        fs::write(www.join("index.html"), b"<head>v2-upgraded</head>").unwrap();
+        for (name, _) in plugin_files {
+            fs::write(
+                www.join("plugins/fnos").join(name),
+                b"window.__upgradeV2 = 'refreshed-body';",
+            )
+            .unwrap();
+        }
+        for (path, marker) in [
+            (
+                "/app/kimicode/plugins/fnos/client.js",
+                &b"window.__upgradeV2 = 'refreshed-body';"[..],
+            ),
+            (
+                "/app/kimicode/plugins/fnos/projects.js",
+                &b"window.__upgradeV2 = 'refreshed-body';"[..],
+            ),
+            (
+                "/app/kimicode/plugins/fnos/callback.js",
+                &b"window.__upgradeV2 = 'refreshed-body';"[..],
+            ),
+            (
+                "/app/kimicode/plugins/fnos/manifest.json",
+                &b"window.__upgradeV2 = 'refreshed-body';"[..],
+            ),
+            (
+                "/app/kimicode/plugins/fnos/callback.html",
+                &b"window.__upgradeV2 = 'refreshed-body';"[..],
+            ),
+            ("/app/kimicode/", &b"<head>v2-upgraded</head>"[..]),
+            ("/app/kimicode/index.html", &b"<head>v2-upgraded</head>"[..]),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(request(path, Method::GET, true, true))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers()[header::CONTENT_LENGTH],
+                marker.len().to_string()
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(bytes.as_ref(), marker, "{path}");
+        }
+
+        let hashed = router
+            .clone()
+            .oneshot(request(
+                "/app/kimicode/assets/index-AbCdEf12.js",
+                Method::GET,
+                true,
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(hashed.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(hashed.into_body(), 1024)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"hashed-v1"
+        );
+        app.shutdown().await;
+    }
+
     #[test]
     fn engine_log_redaction_masks_credentials() {
         let text = concat!(
@@ -3428,6 +3674,35 @@ mod tests {
             String::from_utf8(bytes.to_vec()).unwrap(),
             "complete diagnostic line\n"
         );
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn engine_list_reports_active_download_without_cancelling_it() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        let app = App::new(config).await.unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        app.state.lock().await.download = Some(("2.11.0-o2-node".into(), token.clone()));
+        let list = || {
+            list_engines(
+                State(app.clone()),
+                Query(PageQuery {
+                    offset: None,
+                    limit: None,
+                }),
+            )
+        };
+        let active = list().await.ok().unwrap().0;
+        assert_eq!(active["downloading"], "2.11.0-o2-node");
+        assert!(!token.is_cancelled());
+        app.state.lock().await.download = None;
+        let idle = list().await.ok().unwrap().0;
+        assert_eq!(idle.get("downloading"), Some(&serde_json::Value::Null));
+        assert_eq!(active["items"], idle["items"]);
         app.shutdown().await;
     }
 
@@ -3619,6 +3894,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn o2_remove_engine_guards_and_restart_selection_follow_digest() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut config = config();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
+        config.data = private_dir(&root.path().join("data")).unwrap();
+        config.kimi_home = private_dir(&config.data.join("kimi")).unwrap();
+        let caller = Account {
+            uid: "1000".into(),
+            username: "admin".into(),
+        };
+        let digest = "ab".repeat(32);
+        let write_install = |id: &str, binary_sha256: &str| {
+            let dir = crate::engines::root(&config).unwrap().join(id);
+            fs::create_dir_all(dir.join("package/dist")).unwrap();
+            fs::write(
+                dir.join("engine.json"),
+                json!({
+                    "id": id,
+                    "version": "2.11.0",
+                    "device_login": false,
+                    "source": "official",
+                    "runtime": "node",
+                    "binary_sha256": binary_sha256,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::write(dir.join("kimi"), b"kimi").unwrap();
+            fs::write(dir.join("package/dist/main.mjs"), b"main").unwrap();
+            dir
+        };
+        write_install("2.11.0-o1-node", &digest);
+        write_install("2.11.0-o2-node", &digest);
+
+        let app = App::new(config.clone()).await.unwrap();
+        {
+            let mut state = app.state.lock().await;
+            state.saved.engine = Some("2.11.0-o1-node".into());
+        }
+        let remove = |id: &str| {
+            let app = app.clone();
+            let caller = caller.clone();
+            let id = id.to_owned();
+            async move { remove_engine(State(app), Extension(caller), Json(EngineRemove { id })).await }
+        };
+        assert_eq!(
+            remove("2.11.0-o1-node")
+                .await
+                .err()
+                .map(|error| error.into_response().status()),
+            Some(StatusCode::CONFLICT)
+        );
+        assert_eq!(
+            remove("2.11.0-o2-node").await.ok(),
+            Some(StatusCode::NO_CONTENT)
+        );
+        write_install("2.11.0-o2-node", &digest);
+        {
+            let mut state = app.state.lock().await;
+            state.saved.engine = Some("2.11.0-o2-node".into());
+            state.saved.engine_sha256 = Some(digest.clone());
+            let saved = state.saved.clone();
+            save(&app, &mut state, saved).unwrap();
+        }
+        assert_eq!(
+            remove("2.11.0-o2-node")
+                .await
+                .err()
+                .map(|error| error.into_response().status()),
+            Some(StatusCode::CONFLICT)
+        );
+        assert_eq!(
+            remove("2.11.0-o1-node").await.ok(),
+            Some(StatusCode::NO_CONTENT)
+        );
+        assert_eq!(
+            remove("2.10.1-o2-node")
+                .await
+                .err()
+                .map(|error| error.into_response().status()),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            remove("2.11.0-o2")
+                .await
+                .err()
+                .map(|error| error.into_response().status()),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        app.shutdown().await;
+        drop(app);
+
+        let restarted = App::new(config.clone()).await.unwrap();
+        {
+            let state = restarted.state.lock().await;
+            assert_eq!(
+                state
+                    .engine
+                    .as_ref()
+                    .map(|engine| engine.release.id.as_str()),
+                Some("2.11.0-o2-node")
+            );
+            assert!(matches!(state.service, Service::Stopped));
+        }
+        restarted.shutdown().await;
+        drop(restarted);
+
+        let mismatch = App::new(config.clone()).await.unwrap();
+        {
+            let mut state = mismatch.state.lock().await;
+            let mut saved = state.saved.clone();
+            saved.engine_sha256 = Some("00".repeat(32));
+            save(&mismatch, &mut state, saved).unwrap();
+        }
+        mismatch.shutdown().await;
+        drop(mismatch);
+
+        let rejected = App::new(config).await.unwrap();
+        {
+            let state = rejected.state.lock().await;
+            assert!(state.engine.is_none());
+            assert!(matches!(
+                state.service,
+                Service::Error("上次使用的版本不可用，请重新选择")
+            ));
+        }
+        rejected.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn management_log_survives_restart() {
         let root = tempfile::TempDir::new().unwrap();
         let mut config = config();
@@ -3739,12 +4144,18 @@ mod tests {
             ("2.9.0-o1-node", Some("npmjs")),
             ("2.9.0-o1-node", Some("npmmirror")),
             ("2.9.0-o1-native", Some("official")),
+            ("2.11.0-o2-node", None),
+            ("2.11.0-o2-node", Some("npmjs")),
+            ("2.11.0-o2-node", Some("npmmirror")),
         ] {
             let choice = EngineDownload {
                 id: id.into(),
                 download_source: source.map(str::to_owned),
             };
-            assert!(choice.args().is_ok());
+            let args = choice
+                .args()
+                .unwrap_or_else(|_| panic!("unexpected reject: {id} {source:?}"));
+            assert_eq!(args.first().copied(), Some(id));
         }
         for (id, source) in [
             ("../../escape", None),
@@ -3753,13 +4164,41 @@ mod tests {
             ("2.9.0-o1-native", Some("npmmirror")),
             ("2.9.0-o1-node", Some("official")),
             ("2.9.0-r1", None),
+            ("2.11.0-o2-node", Some("official")),
+            ("2.11.0-o2-node", Some("https://example.org")),
+            ("2.11.0-o2-node-basic", None),
+            ("2.11.0-o2-node-basic", Some("npmjs")),
+            ("2.11.0-o2-native", None),
+            ("2.11.0-o2-native", Some("official")),
+            ("2.11.0-o2", None),
+            ("2.10.1-o2-node", None),
+            ("2.10.1-o2-node", Some("npmjs")),
+            ("2.12.0-o2-node", None),
         ] {
             let choice = EngineDownload {
                 id: id.into(),
                 download_source: source.map(str::to_owned),
             };
-            assert!(choice.args().is_err());
+            assert!(choice.args().is_err(), "unexpected allow: {id} {source:?}");
         }
+        assert_eq!(
+            EngineDownload {
+                id: "2.11.0-o2-node".into(),
+                download_source: None,
+            }
+            .args()
+            .unwrap(),
+            ["2.11.0-o2-node"]
+        );
+        assert_eq!(
+            EngineDownload {
+                id: "2.11.0-o2-node".into(),
+                download_source: Some("npmmirror".into()),
+            }
+            .args()
+            .unwrap(),
+            ["2.11.0-o2-node", "npmmirror"]
+        );
         assert!(
             serde_json::from_value::<EngineDownload>(
                 json!({"id":"2.9.0-o1-node", "url":"https://example.org"})
@@ -4845,6 +5284,34 @@ server.serve_forever()
             state.health.level.name(),
             state.health.duration_seconds(now),
         )
+    }
+
+    #[tokio::test]
+    async fn status_only_samples_the_current_running_engine() {
+        async fn read_metrics(app: &App) -> serde_json::Value {
+            let response = status(State(app.clone()), caller()).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            value.get_mut("metrics").unwrap().take()
+        }
+        let fixture = fake_engine_fixture(&["project"]).await;
+        let app = &fixture.app;
+        assert!(read_metrics(app).await.is_null());
+        let upstream = start_running(app).await;
+        let sample = read_metrics(app).await;
+        assert_eq!(sample.as_object().unwrap().len(), 5);
+        assert_ne!(sample["pid"], std::process::id());
+        assert!(sample["pid"].as_u64().unwrap() > 0);
+        assert!(sample["clk_tck"].as_u64().unwrap() > 0);
+        assert!(sample["mem_kb"].as_u64().unwrap() > 0);
+        assert!(sample["cpu_ticks"].is_u64() && sample["uptime_s"].is_u64());
+        upstream.closed.cancel();
+        assert!(read_metrics(app).await.is_null());
+        app.stop(None).await.unwrap();
+        assert!(read_metrics(app).await.is_null());
+        app.shutdown().await;
     }
 
     async fn status_health_json(app: &App) -> serde_json::Value {

@@ -1,6 +1,7 @@
 // Gateway-only adapter for the official npm Web project dialog. The client owns
 // its form, validation, ordering and submit action. Never inspect Vue internals.
 (() => {
+  if (document.querySelector('meta[name="fnos-entry"]')?.content === 'lan') return
   const bridge = window.kimiFnosProjects
   const instance = document.querySelector('meta[name="fnos-instance"]')
   if (!bridge || !instance || bridge.ready) return
@@ -18,6 +19,8 @@
   `
   document.head.append(style)
 
+  const resumeKey = 'kimicode.fnos-project-resume'
+
   function attach(panel) {
     const name = panel.querySelector('input')
     const host = panel.querySelector('.we-source-select')
@@ -32,6 +35,8 @@
     let projects = []
     let busy = false
     let submitting = false
+    let picking = false
+    let cancelPick = null
     const picker = document.createElement('div')
     picker.className = 'fnos-project-picker'
     const select = document.createElement('select')
@@ -44,7 +49,12 @@
     const button = document.createElement('button')
     button.type = 'button'
     button.textContent = '从飞牛新增授权'
-    picker.append(select, button, renew, progress, error)
+    const cancelButton = document.createElement('button')
+    cancelButton.type = 'button'
+    cancelButton.textContent = '取消选择'
+    cancelButton.hidden = true
+    cancelButton.onclick = () => cancelPick?.()
+    picker.append(select, button, cancelButton, renew, progress, error)
     header.after(picker)
 
     const rows = () => [...panel.querySelectorAll('.we-dir-row[data-dir-key]')]
@@ -52,7 +62,10 @@
     function update() {
       const local = host.textContent === localHost
       if (picker.hidden === local) picker.hidden = !local
-      for (const control of picker.querySelectorAll('button,select')) control.disabled = busy
+      for (const control of picker.querySelectorAll('button,select')) {
+        control.disabled = control === cancelButton ? !picking : busy
+      }
+      cancelButton.hidden = !picking
       for (const row of rows()) {
         const path = row.dataset.dirKey
         let status = row.querySelector('.fnos-dir-status')
@@ -108,18 +121,39 @@
       if (busy || signal.aborted) return
       busy = true
       error.textContent = ''
+      progress.textContent = ''
       update()
       try { await operation() }
-      catch (cause) { error.textContent = cause.message || '无法读取飞牛授权，请重试。' }
-      finally { busy = false; progress.textContent = ''; update() }
+      catch (cause) { if (!signal.aborted) error.textContent = cause?.message || '无法读取飞牛授权，请重试。' }
+      finally { busy = false; update() }
     }
     function pick(path) {
       return run(async () => {
-        const dirs = await bridge.pickDirectories(path, signal)
-        if (!dirs.length || signal.aborted) return
-        for (const directory of dirs) (path ? renewed : picked).add(directory)
-        await refresh()
-        append(dirs)
+        const attempt = new AbortController()
+        const onPanelAbort = () => attempt.abort()
+        signal.addEventListener('abort', onPanelAbort, { once: true })
+        cancelPick = () => attempt.abort()
+        picking = true
+        update()
+        try {
+          const dirs = await bridge.pickDirectories(path, attempt.signal)
+          if (signal.aborted || picker.hidden) return
+          if (!Array.isArray(dirs) || !dirs.length) {
+            progress.textContent = attempt.signal.aborted
+              ? '已取消飞牛目录授权，未添加目录；当前填写内容已保留。'
+              : '已取消或选择窗口已关闭，未添加目录；当前填写内容已保留。'
+            return
+          }
+          for (const directory of dirs) (path ? renewed : picked).add(directory)
+          await refresh()
+          if (signal.aborted || picker.hidden) return
+          append(dirs)
+          if (!signal.aborted && !picker.hidden) progress.textContent = '已加入当前表单目录，创建项目时将确认写入控制面板。'
+        } finally {
+          signal.removeEventListener('abort', onPanelAbort)
+          picking = false
+          cancelPick = null
+        }
       })
     }
     button.onclick = () => pick()
@@ -129,13 +163,34 @@
       if (path) void run(() => append([path]))
     }
     function beforeSubmit(event) {
-      if (submitting || picker.hidden || submit.disabled) return
+      if (submitting || picker.hidden || (submit.disabled && !busy)) return
       event.preventDefault()
       event.stopImmediatePropagation()
+      if (busy) {
+        progress.textContent = '正在处理飞牛目录授权，请稍候再点击创建。'
+        return
+      }
       void run(async () => {
+        await new Promise(resolve => setTimeout(resolve, 0))
+        if (signal.aborted || picker.hidden) return
         const draft = { name: name.value.trim(), dirs: paths() }
-        const ok = await bridge.prepareProject(draft, [...picked], [...renewed], text => { progress.textContent = text })
-        if (!ok || signal.aborted || picker.hidden || draft.name !== name.value.trim() || JSON.stringify(draft.dirs) !== JSON.stringify(paths())) return
+        const ok = await bridge.prepareProject(draft, [...picked], [...renewed], text => {
+          if (!signal.aborted) progress.textContent = text
+        })
+        if (!ok) {
+          if (!signal.aborted && !picker.hidden) progress.textContent = '已取消目录授权更新，未提交创建；当前填写内容已保留。'
+          return
+        }
+        if (signal.aborted || picker.hidden) return
+        if (draft.name !== name.value.trim() || JSON.stringify(draft.dirs) !== JSON.stringify(paths())) {
+          progress.textContent = '目录授权已处理，但表单内容在此期间有修改；请确认当前内容后再次点击创建。'
+          return
+        }
+        if (submit.disabled) {
+          progress.textContent = '目录授权已核对，请补齐名称或目录后再次点击创建。'
+          return
+        }
+        progress.textContent = ''
         submitting = true
         try { submit.click() } finally { submitting = false }
       })
@@ -154,7 +209,8 @@
   // draft against the new instance before the official client lists projects.
   let resumeId
   async function resume() {
-    const draft = bridge.takeProject()
+    let draft
+    try { draft = bridge.takeProject() } catch { return }
     if (!draft) return
     const [root, ...extra] = draft.dirs
     const endpoint = `/app/kimicode/web/instance/${instance.content}/api/v1/workspaces`
@@ -165,17 +221,29 @@
       if (!response.ok || result.code !== 0) throw new Error('workspace')
       return result.data
     }
-    const existing = (await request()).items.find(item => item.root === root && !item.host_id)
-    if (existing) {
-      const additional_dirs = [...new Set([...(existing.additional_dirs || []), ...extra])]
-      if (existing.name !== draft.name || extra.length) {
-        await request('/' + encodeURIComponent(existing.id), 'PATCH', { name: draft.name, additional_dirs })
+    async function apply() {
+      const existing = (await request()).items.find(item => item.root === root && !item.host_id)
+      if (existing) {
+        const additional_dirs = [...new Set([...(existing.additional_dirs || []), ...extra])]
+        if (existing.name !== draft.name || extra.length) {
+          await request('/' + encodeURIComponent(existing.id), 'PATCH', { name: draft.name, additional_dirs })
+        }
+        return existing.id
       }
-      resumeId = existing.id
-    } else {
       const created = await request('', 'POST', { root, name: draft.name, additional_dirs: extra })
-      resumeId = created.id
+      return created.id
     }
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (attempt) {
+        if (Date.now() - draft.time >= 180000) break
+        await new Promise(resolve => setTimeout(resolve, attempt * 400))
+      }
+      try { resumeId = await apply(); return } catch {}
+    }
+    try {
+      if (Date.now() - draft.time < 180000) sessionStorage.setItem(resumeKey, JSON.stringify(draft))
+    } catch {}
+    bridge.notify('授权已更新，项目未能自动恢复；草稿已保留，请稍后刷新工作台重试。')
   }
   bridge.ready = resume().catch(() => bridge.notify('授权已更新，项目未能自动恢复。请重新打开项目。'))
   let current, dispose

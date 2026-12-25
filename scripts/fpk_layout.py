@@ -33,7 +33,8 @@ INSTALL_FILES = {
 SOURCE_FILES = {
     **INSTALL_FILES,
     **{f'app/www/{name}': f'web/public/{name}' for name in (
-        'licenses/QwenPaw.txt', 'kimi-icon.png', 'plugins/fnos/client.js', 'plugins/fnos/projects.js', 'plugins/fnos/manifest.json')},
+        'licenses/QwenPaw.txt', 'kimi-icon.png', 'plugins/fnos/client.js', 'plugins/fnos/projects.js', 'plugins/fnos/manifest.json',
+        'plugins/fnos/callback.html', 'plugins/fnos/callback.js')},
 }
 # Exact Acorn dependency from web/package-lock.json, relative to node_modules/acorn.
 PARSER_FILES = {

@@ -23,6 +23,7 @@ import websocket
 
 HEADERS = {'X-Trim-Userid':'1000','X-Trim-Isadmin':'true','X-Trim-Username':'candidate'}
 HOLD_SECONDS = 40
+PLUGIN_VERSION = 'v' + json.loads((Path(__file__).resolve().parents[1] / 'web/public/plugins/fnos/manifest.json').read_text())['version']
 SCREENSHOTS = Path(os.environ.get('FPK_SCREENSHOTS', Path(__file__).resolve().parent / 'out/screenshots'))
 
 # The welcome-page hold mirrors the device-reported failure: after opening the
@@ -43,7 +44,15 @@ def launch_browser(playwright, **kwargs):
     # fresh contexts with an en-US default even when Chromium is launched with
     # --lang=zh-CN, so pin the context locale unless a test overrides it.
     args = kwargs.pop('args', ['--no-sandbox', '--lang=zh-CN'])
-    browser = playwright.chromium.launch(executable_path='/usr/bin/chromium', args=args, **kwargs)
+    executable = os.environ.get('CHROMIUM_BIN', '/usr/bin/chromium')
+    for attempt in range(3):
+        try:
+            browser = playwright.chromium.launch(executable_path=executable, args=args, **kwargs)
+            break
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(0.4)
     for method_name in ('new_page', 'new_context'):
         original = getattr(browser, method_name)
         def localized(*args, _original=original, **call_kwargs):
@@ -255,6 +264,28 @@ def accept_test_project(page):
     page.wait_for_function('el => !el.isConnected', arg=node, timeout=15000)
 
 
+NAS_MENU_ROW = '.add-menu:visible .fnos-nas-button, .msheet-add:visible .fnos-nas-button'
+NAS_MENU_ENTRY = '.add-menu:visible .fnos-nas-entry, .msheet-add:visible .fnos-nas-entry'
+
+
+def open_nas_menu(page):
+    button = page.locator(NAS_MENU_ROW).first
+    if not button.is_visible():
+        page.locator('.composer-attach:visible').first.click()
+        button.wait_for(state='visible', timeout=10000)
+    return button
+
+
+def close_nas_menu(page):
+    page.keyboard.press('Escape')
+    page.evaluate('''() => {
+      for (const menu of document.querySelectorAll('.add-menu, .msheet-add')) {
+        if (menu.getClientRects().length) menu.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}))
+      }
+    }''')
+    page.wait_for_function('''() => [...document.querySelectorAll('.add-menu, .msheet-add')].every(menu => !menu.getClientRects().length)''', timeout=8000)
+
+
 def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
     project=projects[0]
     sockets=[];api_failures=[];console_errors=[];file_responses=[]
@@ -308,19 +339,52 @@ def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
     assert workspace.locator('code').all_text_contents()==[str(item) for item in projects]
     for item in projects:
         page.get_by_text(item.name,exact=True).first.wait_for(state='visible',timeout=15000)
-    nas_button=page.get_by_role('button',name='从 NAS 选择',exact=True)
-    assert nas_button.is_visible(),'NAS upload entry must be visible'
-    assert nas_button.locator('svg[aria-hidden="true"]').count()==1, 'NAS action uses a decorative folder icon'
+    # NAS entry lives inside the native "+" menu right after the first row (文件), never in .toolbar-left.
+    # 2.11.0 mounts the onboarding wizard after (or behind) the trust dialog; dismiss both until quiet.
+    wizard_settle_deadline=time.monotonic()+20
+    wizard_quiet_until=time.monotonic()+1.0
+    while time.monotonic()<wizard_settle_deadline:
+        node=page.query_selector('.ui-dialog__overlay')
+        if node and node.is_visible():
+            accept_test_project(page)
+            wizard_quiet_until=time.monotonic()+1.0
+            continue
+        skip=page.get_by_role('button',name=re.compile('^(Skip|跳过)$'))
+        if skip.count() and skip.first.is_visible():
+            skip.first.click()
+            wizard_quiet_until=time.monotonic()+1.0
+            continue
+        if time.monotonic()>=wizard_quiet_until:
+            break
+        page.wait_for_timeout(100)
+    assert page.locator('.toolbar-left .fnos-nas-button').count()==0, 'NAS entry must not be injected into the composer toolbar'
+    open_nas_menu(page)
+    menu_row=page.locator(NAS_MENU_ENTRY).first
+    assert menu_row.evaluate("el => el.parentElement.children[1] === el && !!el.previousElementSibling.querySelector('.am-name')"), 'NAS row must sit immediately after the first native menu entry'
+    nas_button=menu_row.locator('button.am-row.fnos-nas-button')
+    assert nas_button.is_visible(),'NAS menu row must be visible inside the native + menu'
+    assert nas_button.locator('.am-icon svg[aria-hidden="true"]').count()==1, 'NAS menu row uses a decorative icon matching upstream'
+    assert menu_row.locator('.am-name').inner_text()=='从飞牛选择'
+    assert menu_row.locator('.am-desc').is_visible()
+    assert menu_row.locator('.am-shortcut, kbd').count()==0
+    first_row=page.locator('.add-menu:visible .am-entry:not(.fnos-nas-entry) .am-row, .msheet-add:visible .am-entry:not(.fnos-nas-entry) .am-row').first
+    first_row.focus()
+    page.keyboard.press('ArrowDown')
+    assert page.evaluate("document.activeElement && document.activeElement.classList.contains('fnos-nas-button')"), 'native ArrowDown menu navigation must include the NAS row'
     page.mouse.move(0, 0)
-    assert nas_button.evaluate('el => getComputedStyle(el).backgroundColor')=='rgba(0, 0, 0, 0)', 'NAS action should use the same quiet resting treatment as the composer tools'
     original_viewport=page.viewport_size
     if original_viewport and original_viewport['width']>720:
         for width in (320,390):
             page.set_viewport_size({'width':width,'height':844})
-            nas_button.wait_for(state='visible')
-            assert not nas_button.locator('.fnos-nas-button-label').is_visible()
-            assert nas_button.evaluate('el => { const b=el.getBoundingClientRect(), t=el.closest(".toolbar-left").getBoundingClientRect(); return b.left>=t.left-1 && b.right<=t.right+1 && b.right<=innerWidth+1; }'), 'NAS action must fit within the narrow composer toolbar'
+            page.wait_for_timeout(250)
+            open_nas_menu(page)
+            row=page.locator(NAS_MENU_ENTRY).first
+            row.wait_for(state='visible')
+            assert row.evaluate('el => { const b=el.getBoundingClientRect(), m=el.closest(".add-menu,.msheet-add,.sheet-panel").getBoundingClientRect(); return b.left>=0 && b.left>=m.left-1 && b.right<=m.right+1 && b.right<=innerWidth+1; }'), 'NAS menu row must fit within the narrow viewport menu'
+            close_nas_menu(page)
         page.set_viewport_size(original_viewport)
+        page.wait_for_timeout(250)
+        open_nas_menu(page)
     page.evaluate('''() => {
       window.__fnosStableButton = document.querySelector('.fnos-nas-button')
       const unrelated = document.createElement('div')
@@ -329,8 +393,10 @@ def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
       document.body.appendChild(unrelated)
     }''')
     page.wait_for_timeout(150)
-    assert page.evaluate("document.querySelector('.fnos-nas-button') === window.__fnosStableButton && window.__fnosStableButton.isConnected"),'NAS button must preserve node identity across unrelated DOM updates'
+    assert page.evaluate("document.querySelector('.fnos-nas-button') === window.__fnosStableButton && window.__fnosStableButton.isConnected"),'NAS menu row must preserve node identity across unrelated DOM updates'
     page.evaluate("document.getElementById('fnos-unrelated-mutation').remove()")
+    close_nas_menu(page)
+    assert page.locator('.add-menu .fnos-nas-button').count()==0, 'desktop NAS row must unmount together with the native menu'
     assert page.locator('input.file-input-hidden[type="file"]').count()==1,'native upload input must remain available'
     editor=page.locator('[contenteditable=true]').first
     # Trust prompts can mount after the composer or appear once per project.
@@ -420,6 +486,64 @@ def hold_welcome(page,proxy,projects,seconds=HOLD_SECONDS):
     print('Native picker and fnOS authorization callback both produced visible composer attachments with successful file uploads.',flush=True)
     print(f'Welcome page held {seconds}s through the loopback gateway: one persistent WebSocket, '
           f"{socket['pings']} pings at {socket['ping_seconds']}s answered with {socket['pongs']} pongs, no socket errors, closes, or warning toasts.",flush=True)
+
+def workbench_file_panel(origin, project, workspace_id):
+    # Native 2.11 Files panel on the welcome page (no active session) lists via
+    # workspace/fs:list and previews via fs:content. Upstream sends
+    # allow_external_symlinks=true, so this exercises the packaged bridge rewrite
+    # end to end while direct API true remains rejected by the caller.
+    with InjectProxy(urlsplit(origin).netloc) as proxy:
+        with sync_playwright() as tool:
+            browser = launch_browser(tool, args=['--no-sandbox', '--lang=zh-CN'])
+            context = browser.new_context(viewport={'width': 1440, 'height': 900})
+            context.add_init_script(f"localStorage.setItem('kimi-active-workspace', {json.dumps(workspace_id)});")
+            page = context.new_page()
+            fs_failures = []
+            def watch_fs(resp):
+                path = urlsplit(resp.url).path
+                if (path.endswith('/api/v1/workspace/fs:list') or path.endswith('/api/v1/fs:content')
+                        or re.search(r'/api/v1/sessions/[^/]+/fs:(list|read)$', path)) and resp.status >= 400:
+                    fs_failures.append((path, resp.status))
+            page.on('response', watch_fs)
+            overlay = page.locator('.ui-dialog__overlay')
+            page.add_locator_handler(overlay, lambda: accept_test_project(page), no_wait_after=True)
+            try:
+                with page.expect_response(lambda resp: '/instance/' in resp.url and '/api/v1/meta' in resp.url and resp.status == 200, timeout=15000):
+                    page.goto(proxy.origin() + '/app/kimicode/web/')
+                settle_test_dialogs(page)
+                panel = page.locator('.files-panel')
+                row = panel.locator('.file-tree .tree-row[data-file-kind="file"][data-file-path="native.txt"], .file-tree .tree-row[data-file-kind="file"][data-file-path$="/native.txt"]').first
+                if not panel.is_visible():
+                    with page.expect_response(lambda resp: urlsplit(resp.url).path.endswith('/api/v1/workspace/fs:list') and resp.request.method == 'POST', timeout=20000) as listed:
+                        page.keyboard.press('Control+Shift+E')
+                    response = listed.value
+                    assert response.status == 200, ('workspace/fs:list must pass policy through bridge', response.status)
+                    payload = json.loads(response.request.post_data or '{}')
+                    assert payload.get('workspace') == workspace_id, 'file panel listed an unexpected workspace'
+                    assert payload.get('allow_external_symlinks') is False, 'browser fs:list must send allow_external_symlinks:false'
+                    data = response.json()
+                    assert data['code'] == 0 and any(item.get('name') == 'native.txt' for item in data['data']['items']), data.get('code')
+                panel.wait_for(state='visible', timeout=15000)
+                row.wait_for(state='visible', timeout=20000)
+                assert panel.locator('.tree-row.is-error').count() == 0
+                with page.expect_response(lambda resp: urlsplit(resp.url).path.endswith('/api/v1/fs:content') and resp.request.method == 'GET', timeout=20000) as preview:
+                    row.click()
+                assert preview.value.status == 200, ('preview fs:content must return 200', preview.value.status)
+                assert parse_qs(urlsplit(preview.value.url).query).get('path') == [str(project / 'native.txt')]
+                fetched_preview = page.evaluate("(url) => fetch(url, {cache: 'no-store'}).then(async r => ({status: r.status, text: await r.text()}))", preview.value.url)
+                assert fetched_preview['status'] == 200 and fetched_preview['text'] == 'native picker', repr(fetched_preview)
+                preview_view = panel.locator('.file-preview').first
+                preview_view.filter(has_text='native picker').wait_for(state='visible', timeout=15000)
+                assert preview_view.locator('.fp-error').count() == 0
+                SCREENSHOTS.mkdir(parents=True, exist_ok=True)
+                page.screenshot(path=str(SCREENSHOTS / 'workbench-file-panel-preview.png'), full_page=True)
+                assert not fs_failures, fs_failures
+            finally:
+                page.remove_locator_handler(overlay)
+                browser.close()
+    print('Native Files panel listed and previewed native.txt through the bridge without fs 403; wire allow_external_symlinks was false.', flush=True)
+
+
 
 
 @contextmanager
@@ -708,8 +832,51 @@ def check_plugin_reconnect(page, plugin):
     print('Archived list retries once on 503, stops on abort, never replays writes. One offline notice clears on reconnect.', flush=True)
 
 
+def settle_test_dialogs(page, seconds=20):
+    deadline = time.monotonic() + seconds
+    quiet_until = time.monotonic() + 0.8
+    while time.monotonic() < deadline:
+        node = page.query_selector('.ui-dialog__overlay')
+        if node and node.is_visible():
+            accept_test_project(page)
+            quiet_until = time.monotonic() + 0.8
+            continue
+        skip = page.get_by_role('button', name=re.compile('^(Skip|跳过)$'))
+        if skip.count() and skip.first.is_visible():
+            try:
+                skip.first.click(timeout=3000)
+            except Exception:
+                pass
+            quiet_until = time.monotonic() + 0.8
+            continue
+        if time.monotonic() >= quiet_until:
+            break
+        page.wait_for_timeout(100)
+
+
 def check_plugin_entry(page, mobile):
+    settle_test_dialogs(page)
     if mobile:
+        page.wait_for_function("() => !!document.querySelector('.ms-avatar-btn, .ms-rail-avatar, .topbar > button:last-child, .side-footer-settings')", timeout=15000)
+        if page.locator('.ms-avatar-btn, .ms-rail-avatar').count():
+            # 2.11.0 MobileAppShell mounts MobileTopBar nowhere; settings is MobileSettingsSheet
+            # triggered by the (v-show mounted) avatar button, keeping the current session URL intact.
+            page.evaluate("() => (document.querySelector('.ms-avatar-btn') || document.querySelector('.ms-rail-avatar')).click()")
+            sheet = page.locator('.sheet-root:visible').filter(has=page.locator('.pref-home')).first
+            sheet.locator('.pref-home').wait_for(state='visible', timeout=10000)
+            body = sheet.locator('.sheet-body')
+            assert not body.locator('[class*="fnos-"]').count(), 'fnOS must not add controls to mobile settings'
+            assert not body.get_by_text('飞牛适配增强', exact=True).count()
+            sheet.locator('.pref-close').click()
+            sheet.wait_for(state='hidden', timeout=8000)
+            return
+        if not page.locator('.topbar > button:last-child:visible').count():
+            page.locator('.side-footer-settings:visible').first.click()
+            dialog = page.locator('[role="dialog"]:visible').last
+            dialog.wait_for(state='visible', timeout=10000)
+            page.keyboard.press('Escape')
+            dialog.wait_for(state='hidden', timeout=8000)
+            return
         page.locator('.topbar > button:last-child').click()
         sheet = page.locator('.sheet-body')
         sheet.locator('.srow.pref').first.wait_for()
@@ -728,11 +895,11 @@ def check_plugin_entry(page, mobile):
     installed = panel.get_by_role('tab', name=re.compile('^(My plugins|我的插件)$', re.I))
     installed.click()
     card.get_by_text('飞牛适配增强', exact=True).wait_for()
-    card.get_by_text('v0.2.0', exact=True).wait_for()
+    card.get_by_text(PLUGIN_VERSION, exact=True).wait_for()
     setting = card.get_by_role('combobox')
     assert setting.input_value() == 'collapsed'
     setting.select_option('hidden')
-    assert page.locator('.fnos-workspace').is_hidden() and page.locator('.fnos-nas-button').is_visible()
+    assert page.locator('.fnos-workspace').is_hidden() and not page.locator('.fnos-nas-button').is_visible()
     panel.get_by_role('tab', name=re.compile('^(Marketplace|Plugin marketplace|插件市场)$', re.I)).click()
     card.wait_for(state='detached')
     installed.click()
@@ -741,6 +908,11 @@ def check_plugin_entry(page, mobile):
     page.locator('.fnos-workspace summary').wait_for()
     page.keyboard.press('Escape')
     panel.wait_for(state='hidden')
+    assert page.locator('.toolbar-left .fnos-nas-button').count()==0
+    open_nas_menu(page)
+    row = page.locator(NAS_MENU_ENTRY).first
+    assert row.locator('.am-name').inner_text() == '从飞牛选择'
+    close_nas_menu(page)
 
 
 def check_mobile_resume(origin, project, sid, api, restart):
@@ -751,7 +923,8 @@ def check_mobile_resume(origin, project, sid, api, restart):
         desktop.set_default_timeout(12000)
         desktop_trust = desktop.get_by_role('dialog').filter(has_text=re.compile('Trust this project|信任此项目'))
         desktop.add_locator_handler(desktop_trust, lambda: accept_test_project(desktop))
-        phone = browser.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
+        phone = browser.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True,
+                                 user_agent='Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36')
         url = proxy.origin() + '/app/kimicode/web/sessions/' + sid
         marker = project / 'resume-test.txt'
         marker.write_text('original')
@@ -846,7 +1019,8 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
     projects=[project,second]
     (root/'outside.txt').write_text('outside')
     cache=root/'cache';cache.mkdir()
-    sandbox=subprocess.run([str(root/'cmd/kimi-code-sandbox'),'--project',str(project),'--project',str(second),'--','/bin/sh','-c',
+    scratch=root/'app-temp';scratch.mkdir(mode=0o700);scratch.chmod(0o700)
+    sandbox=subprocess.run([str(root/'cmd/kimi-code-sandbox'),'--tmp-root',scratch,'--project',str(project),'--project',str(second),'--','/bin/sh','-c',
         'test "$(cat "$1")" = untouched && test "$(cat "$2")" = "second workspace" && ! test -e "$3" && ! test -e "/proc/1/root$3" && ! test -e "/proc/self/root$3"','probe',str(project/'sentinel'),str(second/'sentinel-two'),str(root/'outside.txt')],
         env={'PATH':'/usr/bin:/bin','KIMI_CODE_CACHE_DIR':str(cache)},capture_output=True,text=True,timeout=20)
     assert sandbox.returncode==0,sandbox.stderr[:500]
@@ -890,6 +1064,26 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             assert request('/api/plugin/fnos/file',{'path':str(project/'sentinel')},raw=True)==b'untouched'
             assert request('/api/plugin/fnos/file',{'path':str(second/'sentinel-two')},raw=True)==b'second workspace'
             request('/api/plugin/fnos/file',{'path':str(project.parent/'outside.txt')},expected=403)
+            # Even inside an authorized root, symlink escapes and hidden paths never resolve.
+            link_escape=project/'outside-link'
+            link_escape.symlink_to(project.parent, target_is_directory=True)
+            try:
+                request('/api/plugin/fnos/file',{'path':str(link_escape/'outside.txt')},expected=404)
+            finally:
+                link_escape.unlink()
+            (project/'.hidden-probe').write_text('hidden')
+            try:
+                request('/api/plugin/fnos/file',{'path':str(project/'.hidden-probe')},expected=400)
+            finally:
+                (project/'.hidden-probe').unlink()
+            oversized=project/'oversized-probe.bin'
+            with open(oversized,'wb') as handle:
+                handle.truncate(16*1024*1024+1)
+            try:
+                reply=request('/api/plugin/fnos/file',{'path':str(oversized)},expected=413)
+                assert reply['error']=='NAS 文件超过 16 MiB 大小上限',reply
+            finally:
+                oversized.unlink()
             multipart_boundary='----kimicode-fnOS-file-test'
             multipart=(f'--{multipart_boundary}\r\nContent-Disposition: form-data; name="file"; filename="sentinel.txt"\r\n'
                        'Content-Type: text/plain\r\n\r\n').encode()+b'native attachment\r\n'+f'\r\n--{multipart_boundary}--\r\n'.encode()
@@ -977,6 +1171,13 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                         browser=launch_browser(tool,args=['--no-sandbox', '--lang=zh-CN'])
                         hold_welcome(browser.new_page(),proxy,projects)
                         browser.close()
+                workspace_list={'workspace':str(project),'path':'.','allow_external_symlinks':False}
+                allowed=request(api+'/workspace/fs:list',workspace_list)
+                assert allowed['code']==0 and any(item['name']=='native.txt' for item in allowed['data']['items']),allowed
+                request(api+'/workspace/fs:list',{**workspace_list,'allow_external_symlinks':True},expected=403)
+                workspaces=request(api+'/workspaces')['data']['items']
+                workspace_id=next(item['id'] for item in workspaces if item['root']==str(project))
+                workbench_file_panel(origin,project,workspace_id)
                 print('Writes and the live connection passed without Sec-Fetch metadata, using the CSRF token.',flush=True)
             return api
 
@@ -1030,8 +1231,15 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 else:
                     ws.close();raise AssertionError('LAN websocket accepted unauthenticated access')
             html,_=direct('/app/kimicode/web/')
-            assert b'fnos-instance' in html and b'/plugins/fnos/client.js' not in html
-            for path in ('/app/kimicode/','/app/kimicode/api/status','/app/kimicode/api/web-access','/app/kimicode/api/project'):
+            assert b'fnos-instance' in html and b'name="fnos-entry" content="lan"' in html
+            assert b'/app/kimicode/web/_plugins/fnos/client.js' in html
+            assert b'projects.js' not in html and b'name="kimi-csrf"' not in html
+            lan_client='/app/kimicode/web/_plugins/fnos/client.js'
+            body,_=direct(lan_client)
+            assert b'__kimiFnosPlugin' in body
+            for path in ('/app/kimicode/','/app/kimicode/api/status','/app/kimicode/api/csrf',
+                         '/app/kimicode/api/plugin/fnos/state','/app/kimicode/api/web-access','/app/kimicode/api/project',
+                         '/app/kimicode/plugins/fnos/client.js'):
                 direct(path,expected=404,headers=HEADERS)
             direct('/app/kimicode'+api+'/meta')
             boundary='fnos-lan-large-upload';payload=b'x'*(34*1024*1024)
@@ -1071,7 +1279,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             with sync_playwright() as tool:
                 browser=launch_browser(tool,args=['--no-sandbox', '--lang=zh-CN'])
                 visitor=browser.new_context(viewport={'width':390,'height':844})
-                workbench=visitor.new_page();sockets=[];failures=[]
+                workbench=visitor.new_page();sockets=[];failures=[];mgmt_calls=[]
                 def track(ws):
                     item={'closed':False,'received':0};sockets.append(item)
                     ws.on('close',lambda: item.update(closed=True))
@@ -1080,6 +1288,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 workbench.on('websocket',track)
                 workbench.on('response',lambda response: failures.append((urlsplit(response.url).path,response.status)) if response.status>=400 else None)
                 workbench.on('pageerror',lambda error: failures.append(sanitize(str(error))))
+                workbench.on('request',lambda r: mgmt_calls.append(r.url) if '/app/kimicode/api/' in r.url or '/app-auth/' in r.url else None)
                 workbench.goto(lan+'/app/kimicode/web/')
                 workbench.get_by_role('heading',name='登录 Kimi Web').wait_for()
                 assert workbench.evaluate('document.documentElement.scrollWidth <= innerWidth')
@@ -1099,11 +1308,98 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                     workbench.wait_for_timeout(200)
                 assert not sockets[0]['closed'] and sockets[0]['received']>0 and not failures,(sockets,failures)
                 assert workbench.locator('.fnos-nas-button').count()==0
+                assert workbench.evaluate('window.__kimiFnosPlugin === true && window.kimiFnosProjects === undefined')
+                assert workbench.locator('meta[name="fnos-entry"][content="lan"]').count()==1
+                assert workbench.locator('meta[name="kimi-csrf"]').count()==0
+                # LAN plugin stays read-only: sidebar roots come from the native filtered /workspaces API.
+                workbench.set_viewport_size({'width':1280,'height':900})
+                workbench.locator('.fnos-workspace code').filter(has_text=str(project)).first.wait_for(state='attached')
+                assert workbench.locator('.fnos-nas-button').count()==0
+                # A write on LAN must neither fetch a CSRF token nor attach a CSRF header.
+                seen_write=[]
+                def lan_write_probe(route):
+                    seen_write.append(route.request.headers)
+                    route.fulfill(status=200,content_type='application/json',body='{"code":0,"data":{}}')
+                workbench.route('**/api/v1/__lan_csrf_probe',lan_write_probe)
+                tag=workbench.locator('meta[name="fnos-instance"]').get_attribute('content')
+                status_code=workbench.evaluate(f"async () => (await fetch('/app/kimicode/web/instance/{tag}/api/v1/__lan_csrf_probe', {{method:'POST',body:'{{}}'}})).status")
+                assert status_code==200 and seen_write and 'x-kimicode-csrf' not in seen_write[0]
+                workbench.unroute('**/api/v1/__lan_csrf_probe',lan_write_probe)
+                # Restricted plugin card loads manifest through the LAN static route and keeps display preference.
+                workbench.locator('.side-footer-settings').click()
+                workbench.get_by_role('tab',name=re.compile('^(Plugins|插件)$')).click()
+                lpanel=workbench.locator('.plugins-panel')
+                lpanel.locator('.pp-toolbar').wait_for()
+                lcard=lpanel.locator('.fnos-plugin-card')
+                with workbench.expect_response(lambda r:r.url.endswith('/_plugins/fnos/manifest.json') and r.status==200,timeout=10000):
+                    lpanel.get_by_role('tab',name=re.compile('^(My plugins|我的插件)$',re.I)).click()
+                    lcard.get_by_text('飞牛适配增强',exact=True).wait_for()
+                lcard.get_by_text(PLUGIN_VERSION,exact=True).wait_for()
+                lcard.get_by_text('内网入口：只读展示',exact=False).wait_for()
+                assert not lcard.get_by_text('从飞牛新增授权',exact=True).count()
+                lsetting=lcard.get_by_role('combobox')
+                lsetting.select_option('hidden')
+                workbench.locator('.fnos-workspace').wait_for(state='hidden')
+                lsetting.select_option('collapsed')
+                workbench.locator('.fnos-workspace').wait_for(state='visible')
+                workbench.keyboard.press('Escape')
+                lpanel.wait_for(state='hidden')
+                assert not sockets[0]['closed'] and not failures and not mgmt_calls,(sockets,failures,mgmt_calls)
                 cookies=visitor.cookies(lan+'/app/kimicode/web/')
                 entry=next(item for item in cookies if item['name']=='kimicode_web_session')
                 assert entry['httpOnly'] is True and entry['sameSite']=='Strict'
                 cookie='kimicode_web_session='+entry['value']
                 direct('/app/kimicode'+api+'/meta',cookie=cookie)
+                # Even with a valid LAN session and forged fnOS headers, management/auth endpoints stay closed.
+                for admin_path in ('/app/kimicode/api/status','/app/kimicode/api/csrf','/app/kimicode/api/plugin/fnos/state'):
+                    direct(admin_path,cookie=cookie,expected=404,headers={'X-Trim-Isadmin':'true','X-Trim-Userid':'1000'})
+                direct('/app/kimicode/api/plugin/fnos/projects',body='{}',cookie=cookie,expected=404,
+                       headers={'X-Trim-Isadmin':'true','X-Trim-Userid':'1000'},content_type='application/json')
+                direct('/app/kimicode/api/plugin/fnos/file',body='{}',cookie=cookie,expected=404,content_type='application/json')
+                direct('/app/kimicode/web/api/plugin/fnos/pick-begin',body='{}',expected=401,content_type='application/json')
+                direct('/app/kimicode/web/api/plugin/fnos/auth-result',body=json.dumps({'state':'e'*64,'search':'?status=success'}),cookie=cookie,expected=404,content_type='application/json')
+                lan_file_dir=Path(tempfile.mkdtemp(prefix='lan-grant-'))
+                outside_file=lan_file_dir/'lan-outside.txt'
+                outside_file.write_text('outside')
+                direct('/app/kimicode/web/api/plugin/fnos/file',body=json.dumps({'path':str(outside_file)}),cookie=cookie,expected=403,content_type='application/json')
+
+                seen_picker_urls=[]
+                def mock_lan_picker(route):
+                    url=route.request.url
+                    seen_picker_urls.append(url)
+                    params=parse_qs(urlsplit(url).query)
+                    state=params['state'][0];redirect=params['redirectUri'][0]
+                    q=urlencode({'method':'pickUserFile','status':'success','appName':'kimicode','state':state,'path':json.dumps([str(outside_file)])})
+                    route.fulfill(status=302,headers={'Location':redirect+('?' if '?' not in redirect else '&')+q})
+                visitor.route('**/app-auth/pick-user-file?*',mock_lan_picker)
+                try:
+                    settle_test_dialogs(workbench)
+                    workbench.evaluate("localStorage.setItem('kimicode.fnos-auth-base','https://gateway-auth.invalid:5666')")
+                    workbench.evaluate("window.__lanPrevSet = new Set(document.querySelectorAll('[data-attachment-name], [data-media-att-id]'))")
+                    open_nas_menu(workbench)
+                    nas_row=workbench.get_by_role('menuitem',name='从飞牛选择',exact=True)
+                    assert nas_row.locator('.am-desc').inner_text()=='附件'
+                    start_lan_url=workbench.url
+                    with workbench.expect_popup(timeout=8000) as opened_lan:
+                        nas_row.click()
+                    popup_lan=opened_lan.value
+                    workbench.locator('.add-menu').wait_for(state='hidden')
+                    workbench.wait_for_function('''() => [...document.querySelectorAll('[data-attachment-name], [data-media-att-id]')].some(n => !window.__lanPrevSet.has(n) && n.getClientRects().length > 0)''',timeout=25000)
+                    workbench.locator('.fnos-notice').filter(has_text='已将 lan-outside.txt 添加到当前消息。').wait_for(state='visible',timeout=20000)
+                    assert workbench.url==start_lan_url and not mgmt_calls,(workbench.url,mgmt_calls)
+                    assert seen_picker_urls and urlsplit(seen_picker_urls[0]).netloc=='gateway-auth.invalid:5666',seen_picker_urls
+                    query=parse_qs(urlsplit(seen_picker_urls[0]).query)
+                    assert query['redirectUri'][0].endswith('/app/kimicode/web/_plugins/fnos/callback.html'),query
+                    assert all(g in query['sidebarGroup'][0] for g in ('myFiles','team','external','remote')),query
+                    deadline_close=time.monotonic()+8
+                    while time.monotonic()<deadline_close and not popup_lan.is_closed():
+                        workbench.wait_for_timeout(100)
+                    direct('/app/kimicode/web/api/plugin/fnos/file',body=json.dumps({'path':str(outside_file)}),cookie=cookie,expected=403,content_type='application/json')
+                    workbench.evaluate("localStorage.removeItem('kimicode.fnos-auth-base')")
+                finally:
+                    visitor.unroute('**/app-auth/pick-user-file?*',mock_lan_picker)
+                    shutil.rmtree(lan_file_dir,ignore_errors=True)
+
                 with closing(websocket.create_connection(lan.replace('http:','ws:')+'/app/kimicode'+api+'/ws',origin=lan,cookie=cookie,timeout=5)) as ws:
                     assert ws.getstatus()==101
                     direct('/app/kimicode/web/_logout','',cookie=cookie,expected=204)
@@ -1116,6 +1412,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             request('/api/service/stop',{},expected=204)
             request('/api/web-access',{'enabled':True,'port':5494,'auth_enabled':True,'password':'fnos-web-new-pass'},expected=204)
             api=start(version,hold=False)
+            direct(lan_client,expected=303)
             log_in('fnos-web-test-pass',expected=401)
             _,login_headers=log_in('fnos-web-new-pass')
             replacement=login_headers['set-cookie'].split(';')[0]
@@ -1368,8 +1665,8 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             with sync_playwright() as tool:
                 browser=launch_browser(tool,headless=True,args=['--no-sandbox', '--lang=zh-CN'])
                 page=browser.new_page()
-                html='<!doctype html><html><head><title>fnOS plugin focus probe</title></head><body><div class="sidebar-actions"></div><div class="toolbar-left"><input class="file-input-hidden" type="file"></div></body></html>'
-                page.route('**/__plugin-focus',lambda route:route.fulfill(status=200,content_type='text/html',body=html))
+                html='<!doctype html><html><head><title>fnOS plugin focus probe</title></head><body><div class="sidebar-actions"></div><div class=\"composer\"><div class=\"cin-wrap\"><button class=\"composer-attach\" type=\"button\" aria-haspopup=\"menu\" aria-expanded=\"false\">+</button><div class=\"add-menu\" style=\"display:none\"><div class=\"am-scroll\" role=\"menu\"><div class=\"am-entry\"><button type=\"button\" class=\"am-row\" role=\"menuitem\"><span class=\"am-icon\"><svg class=\"kw-icon\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m20 12-8-8-8 8\"/></svg></span><span class=\"am-name\">文件</span><span class=\"am-desc\">上传文件</span></button></div><div class=\"am-entry\"><button type=\"button\" class=\"am-row\" role=\"menuitem\"><span class=\"am-icon\"><svg class=\"kw-icon\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m20 12-8-8-8 8\"/></svg></span><span class=\"am-name\">目标</span><span class=\"am-desc\">设定目标并持续推进</span></button><kbd class=\"am-shortcut\">G</kbd></div></div></div></div><div class=\"toolbar-left\"><input class=\"file-input-hidden\" type=\"file\" multiple></div></div><script>const __attach=document.querySelector(\".composer-attach\"),__menu=document.querySelector(\".add-menu\");const __setMenu=open=>{__menu.style.display=open?\"\":\"none\";__attach.setAttribute(\"aria-expanded\",String(open));};__attach.addEventListener(\"click\",()=>__setMenu(__menu.style.display===\"none\"));__menu.addEventListener(\"keydown\",e=>{if(e.key===\"Escape\"){e.preventDefault();__setMenu(false);return;}if(e.key!==\"ArrowDown\"&&e.key!==\"ArrowUp\")return;e.preventDefault();const items=[...__menu.querySelectorAll(\"[role=menuitem]\")];const i=items.indexOf(document.activeElement);const next=e.key===\"ArrowDown\"?(i+1)%items.length:(i-1+items.length)%items.length;items[next].focus();});</script></body></html>'
+                page.route('**/__plugin-focus',lambda route:route.fulfill(status=200,content_type='text/html; charset=utf-8',body=html))
                 paths=['/示例/'+('长目录名'*16)+str(i) for i in range(7)]
                 page.route('**/api/plugin/fnos/state',lambda route:route.fulfill(json={'authorized':bool(paths),'paths':paths}))
                 page.route('**/api/csrf',lambda route:route.fulfill(json={'token':'probe-csrf-token','expires_in':1800}))
@@ -1389,9 +1686,20 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 assert captured[origin+'/app/kimicode/web/instance/probe/api/v1/__csrf-probe-wb'].get('x-kimicode-csrf')=='probe-csrf-token'
                 assert captured[origin+'/app/kimicode/api/plugin/fnos/__csrf-probe-plugin'].get('x-kimicode-csrf')=='probe-csrf-token'
                 page.unroute('**/__csrf-probe**',capture_csrf)
-                button=page.get_by_role('button',name='从 NAS 选择',exact=True)
+                assert page.locator('.toolbar-left .fnos-nas-button').count()==0
+                page.locator('.composer-attach').click()
+                button=page.get_by_role('menuitem',name='从飞牛选择',exact=True)
                 button.wait_for(state='visible');button.focus()
                 assert page.evaluate("document.activeElement === document.querySelector('.fnos-nas-button')")
+                assert page.locator('.am-scroll').evaluate("el => el.children.length === 3 && el.children[0].querySelector('.am-name').textContent === '文件' && el.children[1].classList.contains('fnos-nas-entry') && el.children[2].querySelector('.am-name').textContent === '目标'"), 'NAS row must be inserted after 文件 without clobbering native items'
+                assert page.locator('.fnos-nas-entry .am-shortcut, .fnos-nas-entry kbd').count()==0
+                assert button.locator('.am-desc').inner_text() == '附件'
+                page.locator('.am-entry:not(.fnos-nas-entry) .am-row').first.focus()
+                page.keyboard.press('ArrowDown')
+                assert page.evaluate("document.activeElement === document.querySelector('.fnos-nas-button')")
+                page.keyboard.press('ArrowDown')
+                assert page.evaluate("document.activeElement && document.activeElement.textContent.includes('目标')")
+                button.focus()
                 page.evaluate('''() => {
                   window.__pluginButton = document.querySelector('.fnos-nas-button')
                   const unrelated = document.createElement('span')
@@ -1421,10 +1729,315 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 page.evaluate("window.dispatchEvent(new Event('online'))")
                 summary.wait_for(state='detached')
                 assert not button.count() and not listing.count()
+                assert page.locator('.am-entry').count()==2, 'clearing authorizations must only remove the plugin row and leave native menu rows intact'
                 page.reload()
                 check_plugin_reconnect(page, target/'www/plugins/fnos/client.js')
                 browser.close()
             print('Packaged fnOS plugin preserves keyboard focus across unrelated DOM mutations.',flush=True)
+
+        def plugin_lan_mode_ui():
+            with sync_playwright() as tool:
+                browser=launch_browser(tool,headless=True,args=['--no-sandbox', '--lang=zh-CN'])
+                page=browser.new_page();page.set_default_timeout(8000)
+                html=('<!doctype html><html><head><meta name="fnos-entry" content="lan">'
+                      '<meta name="fnos-instance" content="abcd"><meta name="fnos-web" content="npm"></head><body>'
+                      '<div class="sidebar-actions"></div>'
+                      '<div class="app mobile"><div class="con mobile"><div class="composer"><div class="composer-card">'
+                      '<div class="add-menu" style="display:none"><div class="am-scroll" role="menu">'
+                      '<div class="am-entry"><button type="button" class="am-row" role="menuitem"><span class="am-name">文件</span></button></div>'
+                      '</div></div>'
+                      '<div class="toolbar-left"><button class="composer-attach" type="button">+</button>'
+                      '<input class="file-input-hidden" type="file"></div></div></div></div></div>'
+                      '<div class="plugins-panel"><div class="pp-toolbar">'
+                      '<button role="tab" aria-selected="false">市场</button><button role="tab" aria-selected="true">我的插件</button>'
+                      '</div><div class="pp-view"><div class="ui-empty">empty</div></div></div></body></html>')
+                page.route('**/__plugin-lan',lambda route:route.fulfill(status=200,content_type='text/html; charset=utf-8',body=html))
+                mgmt=[];manifest_hits=[];ws_mode={'status':200}
+                def on_request(route):
+                    url=route.request.url
+                    if '/app/kimicode/api/' in url or '/app-auth/' in url:
+                        mgmt.append(url);route.fulfill(status=418,body='unexpected management call');return
+                    route.fallback()
+                page.route('**/*',on_request)
+                def workspaces(route):
+                    if ws_mode['status']==200:
+                        route.fulfill(json={'code':0,'data':{'items':[
+                            {'id':'w1','root':'/vol1/a','additional_dirs':[]},
+                            {'id':'w2','root':'/vol1/b','host_id':'remote'},
+                            {'id':'w3','root':'/vol1/a','additional_dirs':[]},
+                        ]}})
+                    else:
+                        route.fulfill(status=409,json={'code':'conflict'})
+                page.route('**/instance/abcd/api/v1/workspaces',workspaces)
+                def manifest(route):
+                    manifest_hits.append(route.request.url)
+                    route.fulfill(json={'id':'fnos','name':'飞牛适配增强','version':'9.9.9','description':'probe'})
+                page.route('**/web/_plugins/fnos/manifest.json',manifest)
+                page.goto(origin+'/__plugin-lan')
+                page.add_script_tag(path=str(target/'www/plugins/fnos/client.js'))
+                page.locator('.fnos-workspace code').filter(has_text='/vol1/a').wait_for(state='attached')
+                page.locator('.fnos-plugin-card').get_by_text('v9.9.9',exact=True).wait_for()
+                page.locator('.fnos-plugin-card').get_by_text('内网入口：只读展示',exact=False).wait_for()
+                assert page.locator('.fnos-workspace code').all_text_contents()==['/vol1/a']
+                assert page.locator('.toolbar-left .fnos-nas-button').count()==0
+                assert page.locator('.fnos-nas-button').count()==1 and not page.locator('.fnos-nas-button').is_visible()
+                assert page.locator('.fnos-nas-button .am-name').inner_text()=='从飞牛选择'
+                assert page.locator('.fnos-nas-button .am-desc').inner_text()=='附件'
+                assert page.evaluate('window.__kimiFnosPlugin === true && window.kimiFnosProjects === undefined')
+                assert page.locator('.ui-empty').is_hidden() and len(manifest_hits)==1
+                page.evaluate("window.dispatchEvent(new Event('online'));document.dispatchEvent(new Event('visibilitychange'))")
+                page.wait_for_timeout(350)
+                assert not mgmt,mgmt
+                ws_mode['status']=409
+                page.evaluate("window.dispatchEvent(new Event('online'))")
+                page.locator('.fnos-notice-reopen').wait_for(state='visible')
+                assert page.evaluate("document.querySelector('meta[name=\"fnos-instance\"]').hasAttribute('data-expired')")
+                page.wait_for_function("document.querySelectorAll('.fnos-nas-button').length === 0")
+                assert not mgmt,mgmt
+                page.add_script_tag(path=str(target/'www/plugins/fnos/projects.js'))
+                page.wait_for_timeout(200)
+                assert page.locator('.fnos-project-picker').count()==0 and not mgmt,mgmt
+                browser.close()
+            print('LAN plugin mode serves filtered read-only roots, card manifest, 409 expiry, and zero management calls.',flush=True)
+
+        def plugin_fallback_reload_ui():
+            # 202 means the backend already finished the fallback restart synchronously.
+            with sync_playwright() as tool:
+                browser=launch_browser(tool,headless=True,args=['--no-sandbox', '--lang=zh-CN'])
+                page=browser.new_page();page.set_default_timeout(8000)
+                html=('<!doctype html><html><head><meta name="fnos-instance" content="old-inst">'
+                      '<meta name="kimi-csrf" content="probe-token"></head>'
+                      '<body><div class="sidebar-actions"></div></body></html>')
+                status_calls=[];auth_posts=[];events=[]
+                page.route('**/__plugin-202',lambda route:route.fulfill(status=200,content_type='text/html; charset=utf-8',body=html))
+                def on_status(route):
+                    status_calls.append(route.request.url);events.append('status')
+                    route.fulfill(json={'service':'running','projects':[]})
+                page.route('**/api/status',on_status)
+                def on_auth(route):
+                    auth_posts.append(route.request.post_data);events.append('projects')
+                    route.fulfill(status=202,body='')
+                page.route('**/api/plugin/fnos/projects',on_auth)
+                page.route('**/app/kimicode/web/',lambda route:route.fulfill(
+                    status=200,content_type='text/html',body='<html><body>reloaded-after-202</body></html>'))
+                page.on('dialog',lambda d:d.accept())
+                page.goto(origin+'/__plugin-202')
+                page.add_script_tag(path=str(target/'www/plugins/fnos/client.js'))
+                page.wait_for_function('!!window.kimiFnosProjects')
+                try:
+                    page.evaluate("window.kimiFnosProjects.prepareProject({name:'demo',dirs:['/vol1/new']},['/vol1/new'],[],()=>{})")
+                except Exception:
+                    pass  # Navigation to the reloaded page can tear down the evaluation context.
+                page.get_by_text('reloaded-after-202',exact=True).wait_for()
+                saved=page.evaluate("JSON.parse(sessionStorage.getItem('kimicode.fnos-project-resume')||'null')")
+                assert saved and saved['name']=='demo' and saved['dirs']==['/vol1/new'] and saved['roots']==['/vol1/new'],saved
+                assert saved['instance']=='old-inst' and len(auth_posts)==1 and events==['status','projects'],(saved,auth_posts,status_calls,events)
+                browser.close()
+            print('202 fallback restart reloads directly and preserves the draft for resume without status polling.',flush=True)
+
+        def plugin_picker_flow_ui():
+            from urllib.parse import urlencode as _urlencode
+            fixture=('<!doctype html><html><head><meta name="fnos-instance" content="abcd"></head><body>'
+                     '<div class="sidebar-actions"></div><input id="draft" value="draft-keep">'
+                     '<div class="composer"><div class="cin-wrap"><button class="composer-attach" type="button" aria-haspopup="menu" aria-expanded="false">+</button><div class="add-menu" style="display:none"><div class="am-scroll" role="menu"><div class="am-entry"><button type="button" class="am-row" role="menuitem"><span class="am-icon"><svg class="kw-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 12-8-8-8 8"/></svg></span><span class="am-name">文件</span><span class="am-desc">上传文件</span></button></div><div class="am-entry"><button type="button" class="am-row" role="menuitem"><span class="am-icon"><svg class="kw-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 12-8-8-8 8"/></svg></span><span class="am-name">目标</span><span class="am-desc">设定目标并持续推进</span></button><kbd class="am-shortcut">G</kbd></div></div></div></div><div class="toolbar-left"><input class="file-input-hidden" type="file" multiple></div></div>'
+                     + '<script>const __attach=document.querySelector(".composer-attach"),__menu=document.querySelector(".add-menu");const __setMenu=open=>{__menu.style.display=open?"":"none";__attach.setAttribute("aria-expanded",String(open));};__attach.addEventListener("click",()=>__setMenu(__menu.style.display==="none"));__menu.addEventListener("keydown",e=>{if(e.key==="Escape"){e.preventDefault();__setMenu(false);return;}if(e.key!=="ArrowDown"&&e.key!=="ArrowUp")return;e.preventDefault();const items=[...__menu.querySelectorAll("[role=menuitem]")];const i=items.indexOf(document.activeElement);const next=e.key==="ArrowDown"?(i+1)%items.length:(i-1+items.length)%items.length;items[next].focus();});</script>'
+                     + '<script>window.lastTypes=[];'
+                     'document.querySelector("input.file-input-hidden").addEventListener("change",e=>{'
+                     'for(const f of e.target.files){window.lastTypes.push(f.name+":"+f.type);'
+                     'const s=document.createElement("span");s.className="attachment-pill";'
+                     'if(/\\.(png|jpe?g|webp)$/i.test(f.name))s.setAttribute("data-media-att-id","m-"+f.name);'
+                     'else s.setAttribute("data-attachment-name",f.name);s.textContent=f.name;document.body.appendChild(s);}});</script>'
+                     '</body></html>')
+            pick_state={'paths':['/vol1/pics/a.jpg','/vol1/docs/b.pdf','/vol1/secret/denied.txt'],'mode':'success'}
+            def mock_picker(route):
+                if pick_state['mode']=='hold':
+                    route.fulfill(status=200,content_type='text/html',body='<title>picker-open</title><body>picker open</body>')
+                    return
+                params=parse_qs(urlsplit(route.request.url).query)
+                state=params['state'][0];redirect=params['redirectUri'][0]
+                q=_urlencode({'method':'pickUserFile','status':pick_state['mode'],'appName':'kimicode',
+                              'state':state,'path':json.dumps(pick_state['paths'])})
+                target=redirect+('&' if '?' in redirect else '?')+q
+                route.fulfill(status=302,headers={'Location':target})
+            def mock_files(route):
+                path=json.loads(route.request.post_data)['path']
+                if path.endswith('denied.txt'):
+                    route.fulfill(status=403,json={'error':'NAS 文件不在已授权工作区内'})
+                else:
+                    route.fulfill(status=200,body=('data:'+path).encode(),headers={'Content-Type':'application/octet-stream'})
+            with sync_playwright() as tool:
+                browser=launch_browser(tool,headless=True,args=['--no-sandbox', '--lang=zh-CN'])
+                context=browser.new_context(viewport={'width':1280,'height':900},extra_http_headers=HEADERS)
+                context.route('**/__plugin-pick',lambda route:route.fulfill(status=200,content_type='text/html; charset=utf-8',body=fixture))
+                context.route('**/api/plugin/fnos/state',lambda route:route.fulfill(json={'authorized':True,'paths':['/vol1/proj'],'instance':'abcd'}))
+                context.route('**/api/csrf',lambda route:route.fulfill(json={'token':'pick-csrf','expires_in':1800}))
+                context.route('**/app-auth/pick-user-file?*',mock_picker)
+                context.route('**/api/plugin/fnos/file',mock_files)
+                page=context.new_page();page.set_default_timeout(12000)
+                page.goto(origin+'/__plugin-pick')
+                page.add_script_tag(path=str(target/'www/plugins/fnos/client.js'))
+                button=page.locator('.fnos-nas-button').first
+                button.wait_for(state='attached')
+                assert not button.is_visible(), 'NAS entry must stay inside the closed native menu'
+                open_nas_menu(page)
+                assert button.is_visible()
+                assert button.evaluate("el => el.closest('.fnos-nas-entry').previousElementSibling.querySelector('.am-name').textContent === '文件'")
+                start_url=page.url
+                with page.expect_popup(timeout=5000) as opened:
+                    button.click()
+                popup=opened.value
+                page.locator('.add-menu').wait_for(state='hidden')
+                assert page.evaluate("document.querySelector('.composer-attach').getAttribute('aria-expanded')")=='false', 'picking must close the native + menu'
+                page.locator('.fnos-notice').filter(has_text='已添加 2 个文件').wait_for(state='visible',timeout=20000)
+                page.locator('.attachment-pill').first.wait_for(state='attached')
+                page.wait_for_function('window.lastTypes.length === 2')
+                assert page.url==start_url,'picker must not navigate the workbench page'
+                assert page.locator('#draft').input_value()=='draft-keep'
+                types=page.evaluate('window.lastTypes')
+                assert 'a.jpg:image/jpeg' in types,types
+                assert page.locator('[data-attachment-name="b.pdf"]').count()==1
+                assert page.locator('[data-attachment-name="denied.txt"]').count()==0
+                assert '1 个未添加' in page.locator('.fnos-notice').inner_text()
+                open_nas_menu(page)
+                assert button.is_visible() and not button.is_disabled()
+                assert popup.is_closed(),'callback must close the popup'
+                # Manual popup close cancels silently and re-enables the button for retry.
+                page.locator('.fnos-notice-close').click()
+                pick_state['mode']='hold'
+                open_nas_menu(page)
+                with page.expect_popup(timeout=5000) as opened2:
+                    button.click()
+                page.locator('.add-menu').wait_for(state='hidden')
+                popup2=opened2.value
+                popup2.close()
+                deadline=time.monotonic()+5
+                while time.monotonic()<deadline and button.is_disabled():page.wait_for_timeout(100)
+                assert not button.is_disabled(),'closing popup must re-enable the NAS button'
+                assert not page.locator('.fnos-notice[data-tone="error"]').count(),'manual cancel must not show error toast'
+
+                # fnOS App WebView uses an in-page iframe overlay, never window.open or full-page navigation.
+                appctx=browser.new_context(viewport={'width':390,'height':844},locale='zh-CN',has_touch=True,extra_http_headers=HEADERS,
+                    user_agent='Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 FNAppType/Android FNAppVer/1.38.0')
+                appctx.route('**/__plugin-pick',lambda route:route.fulfill(status=200,content_type='text/html; charset=utf-8',body=fixture))
+                appctx.route('**/api/plugin/fnos/state',lambda route:route.fulfill(json={'authorized':True,'paths':['/vol1/proj'],'instance':'abcd'}))
+                appctx.route('**/api/csrf',lambda route:route.fulfill(json={'token':'pick-csrf','expires_in':1800}))
+                appctx.route('**/api/plugin/fnos/file',mock_files)
+                apage=appctx.new_page();apage.set_default_timeout(12000)
+                apage.goto(origin+'/__plugin-pick')
+                apage.add_script_tag(path=str(target/'www/plugins/fnos/client.js'))
+                open_nas_menu(apage)
+                abutton=apage.locator('.fnos-nas-button').first
+                abutton.tap()
+                apage.locator('.add-menu').wait_for(state='hidden')
+                apage.locator('.fnos-pick-overlay iframe.fnos-pick-frame').wait_for(state='visible')
+                assert len(appctx.pages)==1,'App surface must not open a popup tab'
+                apage.wait_for_function("() => document.querySelector('.fnos-pick-frame')?.src.includes('/app-auth/pick-user-file')")
+                apage.evaluate('''() => {
+                    const f=document.querySelector('.fnos-pick-frame')
+                    const u=new URL(f.src)
+                    const state=u.searchParams.get('state')
+                    const redirect=u.searchParams.get('redirectUri')
+                    if (new URL(redirect).pathname !== '/app/kimicode/plugins/fnos/callback.html') throw new Error('unexpected callback uri '+redirect)
+                    for (const group of ['myFiles','team','external','remote']) {
+                        if (!u.searchParams.get('sidebarGroup').includes(group)) throw new Error('missing sidebar group '+group)
+                    }
+                    const q=new URLSearchParams({method:'pickUserFile',status:'success',appName:'kimicode',state,path:JSON.stringify(['/vol1/pics/a.jpg'])})
+                    f.src=redirect+'?'+q.toString()
+                }''')
+                apage.locator('.fnos-pick-overlay').wait_for(state='detached',timeout=10000)
+                apage.locator('[data-media-att-id]').first.wait_for(state='attached')
+                apage.locator('.fnos-notice').get_by_text('已将 a.jpg 添加到当前消息。',exact=True).wait_for()
+                assert apage.url.endswith('/__plugin-pick')
+                browser.close()
+            print('NAS picker popup/App iframe callbacks run under strict CSP without page reload, support multi-pick and partial failure.',flush=True)
+
+        def plugin_native_bridge_ui():
+            html=('<!doctype html><html><head><meta charset="utf-8"><meta name="fnos-instance" content="abcd">'
+                  '<meta name="kimi-csrf" content="bridge-csrf"></head><body>'
+                  '<div class="sidebar-actions"></div>'
+                  '<div class="composer"><div class="cin-wrap">'
+                  '<button class="composer-attach" type="button" aria-haspopup="menu" aria-expanded="false">+</button>'
+                  '<div class="add-menu" style="display:none"><div class="am-scroll" role="menu">'
+                  '<div class="am-entry"><button type="button" class="am-row" role="menuitem"><span class="am-icon">+</span><span class="am-name">文件</span><span class="am-desc">上传文件</span></button></div>'
+                  '<div class="am-entry"><button type="button" class="am-row" role="menuitem"><span class="am-icon">?</span><span class="am-name">目标</span><span class="am-desc">目标</span></button></div>'
+                  '</div></div></div><div class="toolbar-left"><input class="file-input-hidden" type="file" multiple></div></div>'
+                  '<script>window.lastTypes=[];'
+                  'document.querySelector("input.file-input-hidden").addEventListener("change",e=>{'
+                  'for(const f of e.target.files){window.lastTypes.push(f.name+":"+f.type);'
+                  'const s=document.createElement("span");s.className="attachment-pill";'
+                  'if(/\\.(png|jpe?g|webp)$/i.test(f.name))s.setAttribute("data-media-att-id","m-"+f.name);'
+                  'else s.setAttribute("data-attachment-name",f.name);s.textContent=f.name;document.body.appendChild(s);}});'
+                  'const __attach=document.querySelector(".composer-attach"),__menu=document.querySelector(".add-menu");'
+                  'const __setMenu=open=>{__menu.style.display=open?"":"none";__attach.setAttribute("aria-expanded",String(open));};'
+                  '__attach.addEventListener("click",()=>__setMenu(__menu.style.display==="none"));'
+                  '__menu.addEventListener("keydown",e=>{if(e.key==="Escape")__setMenu(false);});'
+                  '</script></body></html>')
+            with sync_playwright() as tool:
+                browser=launch_browser(tool,headless=True,args=['--no-sandbox', '--lang=zh-CN'])
+                context=browser.new_context(viewport={'width':390,'height':844},has_touch=True,locale='zh-CN',
+                    user_agent='Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 FNAppType/Android FNAppVer/1.38.0')
+                context.route('**/__plugin-native',lambda route:route.fulfill(status=200,content_type='text/html; charset=utf-8',body=html))
+                context.route('**/api/plugin/fnos/state',lambda route:route.fulfill(json={'authorized':True,'paths':['/vol1/proj'],'instance':'abcd'}))
+                context.route('**/api/csrf',lambda route:route.fulfill(json={'token':'bridge-csrf','expires_in':1800}))
+                file_posts=[];auth_pages=[]
+                def mock_file(route):
+                    file_posts.append(route.request.headers)
+                    body=b'png-native-bytes' if route.request.post_data and 'p1.png' in route.request.post_data else b'txt-native-bytes'
+                    route.fulfill(status=200,body=body,headers={'Content-Type':'application/octet-stream'})
+                context.route('**/api/plugin/fnos/file',mock_file)
+                page=context.new_page();page.set_default_timeout(12000)
+                page.on('request',lambda r:auth_pages.append(r.url) if '/app-auth/' in r.url else None)
+                page.goto(origin+'/__plugin-native')
+                page.evaluate('''() => {
+                    window.__bridgeCalls = [];
+                    window.__bridgeMode = 'paths';
+                    const wrap = obj => JSON.stringify({ result: JSON.stringify(obj) });
+                    window.flutter_inappwebview = {
+                        callHandler(method, ...args) {
+                            window.__bridgeCalls.push({ method, args });
+                            if (method === 'getAppMessage') return Promise.resolve(wrap({ appApi: 'v1.2', appVersion: '1.38.0' }));
+                            if (method === 'pickUserFile') {
+                                const mode = window.__bridgeMode;
+                                if (mode === 'paths') return Promise.resolve(wrap({ code: 0, msg: '', data: ['/vol1/pics/p1.png', '/vol2/docs/p2.txt'] }));
+                                if (mode === 'cancel1') return Promise.resolve(wrap({ code: 1, msg: 'Operation failed', data: [] }));
+                                if (mode === 'cancel0') return Promise.resolve(wrap({ code: 0, data: [] }));
+                            }
+                            return Promise.resolve(null);
+                        }
+                    };
+                }''')
+                page.add_script_tag(path=str(target/'www/plugins/fnos/client.js'))
+                page.wait_for_function("window.__bridgeCalls.some(c => c.method === 'getAppMessage')")
+                page.wait_for_timeout(120)
+                assert page.locator('.toolbar-left .fnos-nas-button').count()==0
+                open_nas_menu(page)
+                button=page.get_by_role('menuitem',name='从飞牛选择',exact=True)
+                button.tap()
+                page.locator('.fnos-notice').get_by_text('已将 2 个文件添加到当前消息。',exact=True).wait_for(timeout=15000)
+                page.wait_for_function('window.lastTypes.length === 2')
+                assert page.locator('.add-menu').is_hidden(), 'native menu must close on pick'
+                assert len(context.pages)==1 and page.locator('.fnos-pick-overlay').count()==0, 'native bridge must not open popup or iframe'
+                assert not auth_pages, f'native bridge must not open web /app-auth page: {auth_pages}'
+                params=page.evaluate("JSON.parse(window.__bridgeCalls.filter(c=>c.method==='pickUserFile').pop().args[0])")
+                assert params['directory'] is False and params['multiple'] is True
+                assert all(group in params['sidebarGroup'] for group in ('myFiles','team','external','remote','favorites')),params
+                assert len(file_posts)==2 and all(h.get('x-kimicode-csrf')=='bridge-csrf' for h in file_posts),file_posts
+                assert page.evaluate("document.querySelector('.fnos-nas-button .am-name').textContent")=='从飞牛选择'
+
+                page.locator('.fnos-notice-close').click()
+                for mode, expected_calls in (('cancel1', 2), ('cancel0', 3)):
+                    page.evaluate(f"window.__bridgeMode = '{mode}'")
+                    open_nas_menu(page)
+                    page.get_by_role('menuitem',name='从飞牛选择',exact=True).tap()
+                    page.wait_for_function(f"window.__bridgeCalls.filter(c => c.method === 'pickUserFile').length === {expected_calls}")
+                    page.wait_for_timeout(250)
+                    assert page.evaluate('window.lastTypes.length')==2 and len(file_posts)==2
+                    assert not auth_pages and page.locator('.fnos-pick-overlay').count()==0
+                    assert page.locator('.fnos-notice[data-tone="error"]').count()==0, mode
+                    assert page.evaluate("document.querySelector('.fnos-nas-button').disabled") is False
+                assert len(context.pages)==1
+                browser.close()
+            print('Native flutter_inappwebview pickUserFile bridge returns authorized paths with CSRF upload, and host cancel shapes stay silent.',flush=True)
 
         def provider_regression_ui(api):
             model_provider=ModelProvider()
@@ -1539,7 +2152,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
                 if stored is not None:break
                 time.sleep(.1)
             assert stored is not None,'prompt attachment did not persist across environment leases'
-            reader=subprocess.run([root/'cmd/kimi-code-sandbox','--shared-tmp',cache/'tmp'/'kimi-code',
+            reader=subprocess.run([root/'cmd/kimi-code-sandbox','--tmp-root',scratch,'--shared-tmp',cache/'tmp'/'kimi-code',
                 '--project',project,'--','/bin/sh','-c','cat "$1"','probe',f'/tmp/kimi-code/attachments/{stored.name}'],
                 env={'PATH':'/usr/bin:/bin','KIMI_CODE_CACHE_DIR':str(cache)},capture_output=True,timeout=20)
             assert reader.returncode==0 and reader.stdout==report,(reader.returncode,reader.stdout,reader.stderr)
@@ -1700,7 +2313,7 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             sid=create();detail=ready(sid);worktree=Path(detail['worktree']['path'])
             assert worktree!=project and worktree.is_dir(),worktree
             (worktree/'worktree-probe.txt').write_text('worktree-body')
-            reader=subprocess.run([root/'cmd/kimi-code-sandbox','--project',project,'--project',private/'kimi'/'worktrees',
+            reader=subprocess.run([root/'cmd/kimi-code-sandbox','--tmp-root',scratch,'--project',project,'--project',private/'kimi'/'worktrees',
                 '--','/bin/sh','-c','test "$(cat "$1")" = worktree-body','probe',worktree/'worktree-probe.txt'],
                 env={'PATH':'/usr/bin:/bin','KIMI_CODE_CACHE_DIR':str(cache)},capture_output=True,text=True,timeout=20)
             assert reader.returncode==0,reader.stderr
@@ -2013,10 +2626,16 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
         assert entry['device_login'] is False and 'verified' not in entry,entry
         request('/api/engines/catalog?runtime=unknown',expected=400)
         entry=request('/api/engines/catalog?runtime=node')['items'][0]
-        assert entry['id']==f"{entry['version']}-o1-node" and entry['runtime']=='node',entry
+        expected_node_id=f"{entry['version']}-o2-node" if entry['version']=='2.11.0' else f"{entry['version']}-o1-node"
+        assert entry['id']==expected_node_id and entry['runtime']=='node',entry
         for invalid in [
             {'id':entry['id'],'download_source':'https://example.org'},
             {'id':f"{entry['version']}-o1-native",'download_source':'npmmirror'},
+            {'id':'2.11.0-o2-node','download_source':'official'},
+            {'id':'2.11.0-o2-node-basic'},
+            {'id':'2.11.0-o2-node-basic','download_source':'npmjs'},
+            {'id':'2.11.0-o2'},
+            {'id':'2.11.0-o2-native'},
         ]:
             request('/api/engines/download',invalid,expected=400)
         shots=SCREENSHOTS
@@ -2196,6 +2815,10 @@ def official_flow(root, target, probe=False, a2a_url=None, a2a_prompt_key=False,
             page.screenshot(path=str(shots/'workspaces-0.5.0.png'),full_page=True)
             browser.close()
         plugin_focus_ui()
+        plugin_lan_mode_ui()
+        plugin_fallback_reload_ui()
+        plugin_picker_flow_ui()
+        plugin_native_bridge_ui()
         api=start(entry['version'])
         api=web_access_roundtrip(api,entry['version'])
         dark_theme_roundtrip()

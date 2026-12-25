@@ -1112,6 +1112,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lan_fixed_plugin_assets_revalidate_refresh_and_keep_grant_boundary() {
+        let (_root, app) = app(Settings {
+            enabled: true,
+            ..Settings::default()
+        })
+        .await;
+        let www = app.config.static_root.clone().unwrap();
+        let router = router(app.clone());
+
+        // Handler-level cache policy and Grant check, independent of outer gate headers.
+        let bare = request(PLUGIN_CLIENT_URL, None);
+        let unauthenticated = plugin_asset(&app, &bare, "plugins/fnos/client.js");
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
+        let mut authorized = request(PLUGIN_CLIENT_URL, None);
+        authorized.extensions_mut().insert(Grant {
+            closed: tokio_util::sync::CancellationToken::new(),
+            expires: None,
+        });
+        let direct = plugin_asset(&app, &authorized, "plugins/fnos/client.js");
+        assert_eq!(direct.status(), StatusCode::OK);
+        assert_eq!(direct.headers()[header::CACHE_CONTROL], "no-cache");
+
+        for path in [
+            PLUGIN_CLIENT_URL,
+            PLUGIN_MANIFEST_URL,
+            PLUGIN_CALLBACK_HTML_URL,
+            PLUGIN_CALLBACK_JS_URL,
+        ] {
+            let response = router.clone().oneshot(request(path, None)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+
+        // Upgrade replaces fixed-name plugin bytes on disk; LAN must serve the new bytes.
+        fs::write(
+            www.join("plugins/fnos/client.js"),
+            b"window.__lanPluginV2 = 'new-client-bytes';",
+        )
+        .unwrap();
+        fs::write(
+            www.join("plugins/fnos/callback.js"),
+            b"window.__lanCallbackV2 = 'new-callback-bytes';",
+        )
+        .unwrap();
+        fs::write(
+            www.join("plugins/fnos/callback.html"),
+            b"<script src=\"callback.js?v=2\"></script>",
+        )
+        .unwrap();
+        for (path, marker) in [
+            (PLUGIN_CLIENT_URL, "new-client-bytes"),
+            (PLUGIN_CALLBACK_JS_URL, "new-callback-bytes"),
+            (PLUGIN_CALLBACK_HTML_URL, "callback.js?v=2"),
+        ] {
+            let response = router.clone().oneshot(request(path, None)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert!(String::from_utf8_lossy(&body).contains(marker), "{path}");
+        }
+
+        // Restricted sibling and management plugin routes remain closed on LAN.
+        for path in [
+            "/app/kimicode/web/_plugins/fnos/projects.js",
+            "/app/kimicode/plugins/fnos/client.js",
+            "/app/kimicode/plugins/fnos/projects.js",
+        ] {
+            let response = router.clone().oneshot(request(path, None)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn lan_proxy_never_exposes_management_even_with_forged_gateway_headers() {
         let (_root, app) = app(Settings {
             enabled: true,

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>飞牛文件选择</title>
+  <style>
+    :root { color-scheme: light dark; }
+    html, body { height: 100%; margin: 0; }
+    body { display: grid; place-items: center; font: 15px/1.6 system-ui, sans-serif; background: Canvas; color: CanvasText; }
+    main { max-width: 360px; padding: 24px; text-align: center; }
+    button { min-height: 40px; padding: 0 16px; border: 1px solid GrayText; border-radius: 8px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <main>
+    <p id="fnos-pick-status" role="status">正在返回工作台…</p>
+    <button id="fnos-pick-close" type="button" hidden>关闭窗口</button>
+  </main>
+  <script src="callback.js"></script>
+</body>
+</html>
