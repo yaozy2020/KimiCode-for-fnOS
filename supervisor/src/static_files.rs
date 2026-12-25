@@ -37,6 +37,42 @@ pub fn serve(root: &Path, relative: &str, head: bool) -> Result<Response, ApiErr
     response(relative, body, head)
 }
 
+pub(crate) fn serve_absolute(path: &Path, head: bool) -> Result<Response, ApiError> {
+    let relative = path
+        .strip_prefix("/")
+        .ok()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "静态资源路径无效"))?;
+    validate_relative(relative)?;
+    let root = open_root(Path::new("/")).map_err(resource_response)?;
+    let file = open_resource(&root, relative).map_err(resource_response)?;
+    let metadata = file
+        .metadata()
+        .map_err(resource_error)
+        .map_err(resource_response)?;
+    if !metadata.is_file() {
+        return Err(not_found());
+    }
+    if metadata.len() > MAX_STATIC_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "文件超过大小上限",
+        ));
+    }
+    let mut body = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_STATIC_BYTES + 1)
+        .read_to_end(&mut body)
+        .map_err(resource_error)
+        .map_err(resource_response)?;
+    if body.len() as u64 > MAX_STATIC_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "文件超过大小上限",
+        ));
+    }
+    response(relative, body, head)
+}
+
 pub(crate) fn read(root: &Path, relative: &str, limit: u64) -> Result<Vec<u8>, ApiError> {
     let limit = limit.min(MAX_STATIC_BYTES);
     validate_relative(relative)?;
@@ -89,7 +125,20 @@ pub(crate) fn response(relative: &str, body: Vec<u8>, head: bool) -> Result<Resp
             HeaderValue::from_static("same-origin"),
         );
     }
+    if revalidate_asset(relative) {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
     Ok(response)
+}
+
+fn revalidate_asset(relative: &str) -> bool {
+    !relative.starts_with("assets/")
+        && matches!(
+            relative.rsplit_once('.').map(|(_, extension)| extension),
+            Some("html" | "htm" | "js")
+        )
 }
 
 pub(crate) fn protect_page(response: &mut Response) {
@@ -180,6 +229,12 @@ fn mime_type(path: &str) -> &'static str {
         Some("js") => "application/javascript; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
         Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("pdf") => "application/pdf",
+        Some("zip") => "application/zip",
+        Some("txt") => "text/plain; charset=utf-8",
         Some("gif") => "image/gif",
         Some("svg") => "image/svg+xml",
         Some("webp") => "image/webp",
@@ -194,6 +249,40 @@ fn mime_type(path: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn serve_absolute_rejects_symlinks_hidden_dot_segments_and_parent_traversal() {
+        let root = tempfile::Builder::new()
+            .prefix("serve-abs-")
+            .tempdir()
+            .unwrap();
+        let sub = root.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = sub.join("photo.jpg");
+        std::fs::write(&file, b"jpeg-bytes").unwrap();
+        std::fs::write(sub.join(".secret"), b"secret").unwrap();
+        let link = sub.join("link.jpg");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let parent_link = root.path().join("dirlink");
+        std::os::unix::fs::symlink(&sub, &parent_link).unwrap();
+
+        let ok = serve_absolute(&file, false).unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(
+            axum::body::to_bytes(ok.into_body(), 1024)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"jpeg-bytes"
+        );
+
+        assert!(serve_absolute(&sub.join(".secret"), false).is_err());
+        assert!(serve_absolute(&link, false).is_err());
+        assert!(serve_absolute(&parent_link.join("photo.jpg"), false).is_err());
+        assert!(serve_absolute(&sub, false).is_err());
+        assert!(serve_absolute(&root.path().join("sub/../sub/photo.jpg"), false).is_err());
+    }
 
     #[test]
     fn html_has_csp_but_other_assets_do_not() {
@@ -222,5 +311,68 @@ mod tests {
                 .headers()
                 .contains_key(header::CONTENT_SECURITY_POLICY)
         );
+    }
+
+    #[tokio::test]
+    async fn fixed_pages_and_scripts_revalidate_while_hashed_assets_keep_cache_policy() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("plugins/fnos")).unwrap();
+        std::fs::create_dir_all(root.path().join("assets")).unwrap();
+        for relative in [
+            "index.html",
+            "plugins/fnos/callback.html",
+            "plugins/fnos/client.js",
+            "plugins/fnos/projects.js",
+            "plugins/fnos/callback.js",
+            "boot.js",
+        ] {
+            let path = root.path().join(relative);
+            std::fs::write(&path, b"v1").unwrap();
+            let response = serve(root.path(), relative, false).unwrap();
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL),
+                Some(&HeaderValue::from_static("no-cache")),
+                "{relative} must revalidate instead of heuristically caching"
+            );
+            std::fs::write(&path, b"v2-longer").unwrap();
+            let refreshed = serve(root.path(), relative, false).unwrap();
+            assert_eq!(
+                axum::body::to_bytes(refreshed.into_body(), 64)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"v2-longer",
+                "{relative} must serve upgraded bytes"
+            );
+
+            let head = serve(root.path(), relative, true).unwrap();
+            assert_eq!(
+                head.headers().get(header::CACHE_CONTROL),
+                Some(&HeaderValue::from_static("no-cache"))
+            );
+            assert_eq!(head.headers()[header::CONTENT_LENGTH], "9");
+            assert!(
+                axum::body::to_bytes(head.into_body(), 64)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        let bridge = response("_fnos.js", b"bridge".to_vec(), false).unwrap();
+        assert_eq!(
+            bridge.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-cache"))
+        );
+
+        for relative in ["assets/index-AbCdEf12.js", "assets/index-AbCdEf12.css"] {
+            let path = root.path().join(relative);
+            std::fs::write(&path, b"hashed").unwrap();
+            let asset = serve(root.path(), relative, false).unwrap();
+            assert!(
+                !asset.headers().contains_key(header::CACHE_CONTROL),
+                "hashed asset {relative} must keep its existing cache policy"
+            );
+        }
     }
 }
