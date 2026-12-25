@@ -41,7 +41,7 @@ fi
 [[ -n ${CC_x86_64_unknown_linux_musl:-} ]] ||
     fail '缺少 musl C 编译器（x86_64-linux-musl-gcc 或 musl-gcc），无法编译 ring。'
 cp -- "$project/supervisor/"{Cargo.toml,Cargo.lock} "$work/"
-cp -a -- "$project/supervisor/src" "$work/src"
+cp -a --no-preserve=ownership -- "$project/supervisor/src" "$work/src"
 CARGO_TARGET_DIR="$work/target" cargo build --manifest-path "$work/Cargo.toml" --locked --release \
     --target x86_64-unknown-linux-musl || fail 'supervisor 构建失败。'
 rust_binary="$work/target/x86_64-unknown-linux-musl/release/kimicode-supervisor"
@@ -57,9 +57,9 @@ app_version=$(awk -F= '$1 ~ /^version[[:blank:]]*$/ { gsub(/[[:blank:]]/, "", $2
 [[ $app_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || fail 'app/manifest 缺少合法的 version。'
 export VITE_APP_VERSION=$app_version
 cp -- "$project/web/"{package.json,package-lock.json,index.html,tsconfig.json,vite.config.ts} "$work/web/"
-cp -a -- "$project/web/src" "$work/web/src"
+cp -a --no-preserve=ownership -- "$project/web/src" "$work/web/src"
 if [[ -d $project/web/public ]]; then
-    cp -a -- "$project/web/public" "$work/web/public"
+    cp -a --no-preserve=ownership -- "$project/web/public" "$work/web/public"
 fi
 (
     cd -- "$work/web"

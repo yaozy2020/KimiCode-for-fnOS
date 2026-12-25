@@ -165,8 +165,8 @@ def check_sources():
     require(json.loads((ROOT / "app/config/privilege").read_bytes()) == {"defaults": {"run-as": "package"}},
             "FPK 必须使用默认的低权限包账号")
     resource = json.loads((ROOT / "app/config/resource").read_bytes())
-    require(resource.get("api-scope") == ["trim.file.sharedAccess", "trim.file.userAccess"],
-            "共享目录与用户文件授权资源配置不符")
+    require(resource.get("api-scope") == ["trim.file.sharedAccess", "trim.file.userAccess", "trim.file.userAcl"],
+            "共享目录、用户文件授权与文件权限检查资源配置不符")
     require(resource.get("data-share") == {"shares": [{"name": "kimicode"}]},
             "应用文件共享目录必须与包标识一致")
     for size in (64, 256):
