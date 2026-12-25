@@ -7,7 +7,7 @@ use std::{
 
 use axum::{
     Form, Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Extension, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -20,10 +20,17 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     api::{ApiError, App, unavailable, unique},
     config::parse_origin,
-    proxy,
+    proxy, static_files,
 };
 
 const PREFIX: &str = "/app/kimicode/web";
+pub(crate) const PLUGIN_CLIENT_URL: &str = "/app/kimicode/web/_plugins/fnos/client.js";
+const PLUGIN_MANIFEST_URL: &str = "/app/kimicode/web/_plugins/fnos/manifest.json";
+const PLUGIN_CALLBACK_HTML_URL: &str = "/app/kimicode/web/_plugins/fnos/callback.html";
+const PLUGIN_CALLBACK_JS_URL: &str = "/app/kimicode/web/_plugins/fnos/callback.js";
+const LAN_PICK_BEGIN_URL: &str = "/app/kimicode/web/api/plugin/fnos/pick-begin";
+const LAN_AUTH_RESULT_URL: &str = "/app/kimicode/web/api/plugin/fnos/auth-result";
+const LAN_PLUGIN_FILE_URL: &str = "/app/kimicode/web/api/plugin/fnos/file";
 const LOGIN: &str = "/app/kimicode/web/_login";
 const COOKIE: &str = "kimicode_web_session";
 const SESSION_TTL: Duration = Duration::from_secs(4 * 60 * 60);
@@ -329,6 +336,26 @@ pub fn router(app: App) -> Router {
         )
         .route(LOGIN, get(login_page).post(login))
         .route("/app/kimicode/web/_logout", post(logout))
+        .route(PLUGIN_CLIENT_URL, get(plugin_client))
+        .route(PLUGIN_MANIFEST_URL, get(plugin_manifest))
+        .route(PLUGIN_CALLBACK_HTML_URL, get(plugin_callback_html))
+        .route(PLUGIN_CALLBACK_JS_URL, get(plugin_callback_js))
+        .route(LAN_PICK_BEGIN_URL, post(crate::api::plugin_pick_begin))
+        .route(
+            LAN_AUTH_RESULT_URL,
+            post(crate::api::plugin_auth_result_post)
+                .get(crate::api::plugin_auth_result_get)
+                .layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(LAN_PLUGIN_FILE_URL, post(lan_plugin_file))
+        .route(
+            "/app/kimicode/web/_plugins",
+            get(|| async { StatusCode::NOT_FOUND }),
+        )
+        .route(
+            "/app/kimicode/web/_plugins/{*path}",
+            get(|| async { StatusCode::NOT_FOUND }),
+        )
         .route("/app/kimicode/web/", any(proxy::handle))
         .route("/app/kimicode/web/{*path}", any(proxy::handle))
         .fallback(|| async { StatusCode::NOT_FOUND })
@@ -745,6 +772,43 @@ async fn login(
     Ok(response)
 }
 
+async fn plugin_client(State(app): State<App>, request: Request) -> Response {
+    plugin_asset(&app, &request, "plugins/fnos/client.js")
+}
+
+async fn plugin_manifest(State(app): State<App>, request: Request) -> Response {
+    plugin_asset(&app, &request, "plugins/fnos/manifest.json")
+}
+
+async fn plugin_callback_html(State(app): State<App>, request: Request) -> Response {
+    plugin_asset(&app, &request, "plugins/fnos/callback.html")
+}
+
+async fn plugin_callback_js(State(app): State<App>, request: Request) -> Response {
+    plugin_asset(&app, &request, "plugins/fnos/callback.js")
+}
+
+async fn lan_plugin_file(
+    State(app): State<App>,
+    Extension(_grant): Extension<Grant>,
+    Json(input): Json<crate::api::PluginFile>,
+) -> Result<Response, ApiError> {
+    crate::api::plugin_file_core(&app, None, input).await
+}
+
+fn plugin_asset(app: &App, request: &Request, relative: &str) -> Response {
+    // Plugin scripts live under the cookie path and pass the LAN gate, never
+    // expose management or authorization endpoints on the TCP listener.
+    if request.extensions().get::<Grant>().is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(root) = app.config.static_root.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let head = request.method() == Method::HEAD;
+    static_files::serve(root, relative, head).unwrap_or_else(|error| error.into_response())
+}
+
 async fn logout(State(app): State<App>, headers: HeaderMap) -> Response {
     let mut state = app.web_access.0.lock().await;
     if let Some(grant) = session_cookie(&headers).and_then(|token| state.sessions.remove(token)) {
@@ -786,6 +850,33 @@ mod tests {
         let path = data.join("state.json");
         fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        let www = root.path().join("www");
+        fs::create_dir_all(www.join("plugins/fnos")).unwrap();
+        fs::write(
+            www.join("plugins/fnos/client.js"),
+            b"window.__kimiFnosPlugin = true;",
+        )
+        .unwrap();
+        fs::write(
+            www.join("plugins/fnos/manifest.json"),
+            b"{\"id\": \"fnos\", \"version\": \"0.2.0\"}",
+        )
+        .unwrap();
+        fs::write(
+            www.join("plugins/fnos/projects.js"),
+            b"window.__fnosProjectsMarker = true;",
+        )
+        .unwrap();
+        fs::write(
+            www.join("plugins/fnos/callback.html"),
+            b"<script src=\"callback.js\"></script>",
+        )
+        .unwrap();
+        fs::write(
+            www.join("plugins/fnos/callback.js"),
+            b"window.__fnosCallbackMarker = 'kimicode:fnos-pick-result';",
+        )
+        .unwrap();
         let config = Config {
             listen: Listen::Development("127.0.0.1:0".parse().unwrap()),
             web_listen: Some("127.0.0.1:0".parse().unwrap()),
@@ -793,7 +884,7 @@ mod tests {
             kimi_home,
             binary: None,
             binary_sha256: None,
-            static_root: None,
+            static_root: Some(www),
             workspace_root: None,
             sandbox: None,
             executor: None,
@@ -1021,6 +1112,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lan_fixed_plugin_assets_revalidate_refresh_and_keep_grant_boundary() {
+        let (_root, app) = app(Settings {
+            enabled: true,
+            ..Settings::default()
+        })
+        .await;
+        let www = app.config.static_root.clone().unwrap();
+        let router = router(app.clone());
+
+        // Handler-level cache policy and Grant check, independent of outer gate headers.
+        let bare = request(PLUGIN_CLIENT_URL, None);
+        let unauthenticated = plugin_asset(&app, &bare, "plugins/fnos/client.js");
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
+        let mut authorized = request(PLUGIN_CLIENT_URL, None);
+        authorized.extensions_mut().insert(Grant {
+            closed: tokio_util::sync::CancellationToken::new(),
+            expires: None,
+        });
+        let direct = plugin_asset(&app, &authorized, "plugins/fnos/client.js");
+        assert_eq!(direct.status(), StatusCode::OK);
+        assert_eq!(direct.headers()[header::CACHE_CONTROL], "no-cache");
+
+        for path in [
+            PLUGIN_CLIENT_URL,
+            PLUGIN_MANIFEST_URL,
+            PLUGIN_CALLBACK_HTML_URL,
+            PLUGIN_CALLBACK_JS_URL,
+        ] {
+            let response = router.clone().oneshot(request(path, None)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+
+        // Upgrade replaces fixed-name plugin bytes on disk; LAN must serve the new bytes.
+        fs::write(
+            www.join("plugins/fnos/client.js"),
+            b"window.__lanPluginV2 = 'new-client-bytes';",
+        )
+        .unwrap();
+        fs::write(
+            www.join("plugins/fnos/callback.js"),
+            b"window.__lanCallbackV2 = 'new-callback-bytes';",
+        )
+        .unwrap();
+        fs::write(
+            www.join("plugins/fnos/callback.html"),
+            b"<script src=\"callback.js?v=2\"></script>",
+        )
+        .unwrap();
+        for (path, marker) in [
+            (PLUGIN_CLIENT_URL, "new-client-bytes"),
+            (PLUGIN_CALLBACK_JS_URL, "new-callback-bytes"),
+            (PLUGIN_CALLBACK_HTML_URL, "callback.js?v=2"),
+        ] {
+            let response = router.clone().oneshot(request(path, None)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert!(String::from_utf8_lossy(&body).contains(marker), "{path}");
+        }
+
+        // Restricted sibling and management plugin routes remain closed on LAN.
+        for path in [
+            "/app/kimicode/web/_plugins/fnos/projects.js",
+            "/app/kimicode/plugins/fnos/client.js",
+            "/app/kimicode/plugins/fnos/projects.js",
+        ] {
+            let response = router.clone().oneshot(request(path, None)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn lan_proxy_never_exposes_management_even_with_forged_gateway_headers() {
         let (_root, app) = app(Settings {
             enabled: true,
@@ -1031,9 +1196,15 @@ mod tests {
         for path in [
             "/app/kimicode/",
             "/app/kimicode/api/status",
+            "/app/kimicode/api/csrf",
+            "/app/kimicode/api/plugin/fnos/state",
+            "/app/kimicode/api/plugin/fnos/file",
             "/app/kimicode/api/web-access",
             "/app/kimicode/api/project",
             "/app/kimicode/plugins/fnos/client.js",
+            "/app/kimicode/web/_plugins/fnos/projects.js",
+            "/app/kimicode/web/_plugins/fnos/other.js",
+            "/app/kimicode/web/_plugins/fnos",
             "/api/status",
         ] {
             let mut request = request(path, None);
@@ -1056,6 +1227,378 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn lan_plugin_assets_are_grant_scoped_and_never_open_management_routes() {
+        let (_root, open_app) = app(Settings {
+            enabled: true,
+            ..Settings::default()
+        })
+        .await;
+        let open_router = router(open_app);
+        for (path, mime, marker) in [
+            (
+                PLUGIN_CLIENT_URL,
+                "application/javascript; charset=utf-8",
+                "__kimiFnosPlugin",
+            ),
+            (
+                PLUGIN_MANIFEST_URL,
+                "application/json; charset=utf-8",
+                "\"id\": \"fnos\"",
+            ),
+            (
+                PLUGIN_CALLBACK_HTML_URL,
+                "text/html; charset=utf-8",
+                "callback.js",
+            ),
+            (
+                PLUGIN_CALLBACK_JS_URL,
+                "application/javascript; charset=utf-8",
+                "kimicode:fnos-pick-result",
+            ),
+        ] {
+            let response = open_router
+                .clone()
+                .oneshot(request(path, None))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
+            assert_eq!(
+                response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff"
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let length = response.headers()[header::CONTENT_LENGTH]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            assert_eq!(length, bytes.len().to_string());
+            assert!(String::from_utf8_lossy(&bytes).contains(marker));
+
+            let mut head_req = request(path, None);
+            *head_req.method_mut() = Method::HEAD;
+            let head = open_router.clone().oneshot(head_req).await.unwrap();
+            assert_eq!(head.status(), StatusCode::OK);
+            assert_eq!(head.headers()[header::CONTENT_LENGTH], length);
+            assert!(to_bytes(head.into_body(), 64).await.unwrap().is_empty());
+
+            let mut post = request(path, None);
+            *post.method_mut() = Method::POST;
+            let posted = open_router.clone().oneshot(post).await.unwrap();
+            assert_eq!(posted.status(), StatusCode::METHOD_NOT_ALLOWED);
+        }
+
+        let (_root, secured_app) = app(secured()).await;
+        let secured_router = router(secured_app);
+        for path in [
+            PLUGIN_CLIENT_URL,
+            PLUGIN_MANIFEST_URL,
+            PLUGIN_CALLBACK_HTML_URL,
+            PLUGIN_CALLBACK_JS_URL,
+        ] {
+            let unauthenticated = secured_router
+                .clone()
+                .oneshot(request(path, None))
+                .await
+                .unwrap();
+            assert_eq!(unauthenticated.status(), StatusCode::SEE_OTHER, "{path}");
+            assert!(
+                unauthenticated.headers()[header::LOCATION]
+                    .to_str()
+                    .unwrap()
+                    .starts_with(LOGIN)
+            );
+        }
+        let login = secured_router
+            .clone()
+            .oneshot(login_request(&secured_router, "fnos-test-pass", PLUGIN_CLIENT_URL).await)
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::SEE_OTHER);
+        assert_eq!(login.headers()[header::LOCATION], PLUGIN_CLIENT_URL);
+        let set_cookie = login.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(set_cookie.contains("Path=/app/kimicode/web/"));
+        let cookie = set_cookie.split(';').next().unwrap().to_owned();
+
+        let mut cross_site = request(PLUGIN_CLIENT_URL, Some(&cookie));
+        cross_site
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert_eq!(
+            secured_router
+                .clone()
+                .oneshot(cross_site)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let allowed = secured_router
+            .clone()
+            .oneshot(request(PLUGIN_CLIENT_URL, Some(&cookie)))
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+
+        for admin_path in [
+            "/app/kimicode/api/status",
+            "/app/kimicode/api/csrf",
+            "/app/kimicode/api/plugin/fnos/state",
+        ] {
+            let mut forged = request(admin_path, Some(&cookie));
+            forged
+                .headers_mut()
+                .insert("x-trim-isadmin", HeaderValue::from_static("true"));
+            forged
+                .headers_mut()
+                .insert("x-trim-userid", HeaderValue::from_static("1000"));
+            assert_eq!(
+                secured_router
+                    .clone()
+                    .oneshot(forged)
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND,
+                "内网 Cookie 或伪造飞牛身份头均不得开放管理接口 {admin_path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lan_picker_bridge_binds_grants_to_server_states() {
+        let (_root, open_app) = app(Settings {
+            enabled: true,
+            ..Settings::default()
+        })
+        .await;
+        let outside_root = tempfile::Builder::new()
+            .prefix("lan-pick-")
+            .tempdir()
+            .unwrap();
+        let root_dir = outside_root.path().join("files");
+        fs::create_dir_all(&root_dir).unwrap();
+        let outside = root_dir.join("photo.txt");
+        fs::write(&outside, b"fnos-lan-granted-bytes").unwrap();
+        let hidden = root_dir.join(".hidden.txt");
+        fs::write(&hidden, b"secret").unwrap();
+        let link = root_dir.join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let open_router = router(open_app);
+        let post_json = |path: &str, body: String, cookie: Option<&str>| {
+            let mut req = request(path, cookie);
+            *req.method_mut() = Method::POST;
+            req.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            *req.body_mut() = Body::from(body);
+            req
+        };
+
+        // Reading an outside-workspace file without a picker grant is denied even inside a project-less LAN session.
+        let denied = open_router
+            .clone()
+            .oneshot(post_json(
+                LAN_PLUGIN_FILE_URL,
+                serde_json::json!({ "path": outside }).to_string(),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        // Cross-origin write attempts are rejected by the gate.
+        let mut cross = post_json(LAN_PICK_BEGIN_URL, "{}".into(), None);
+        cross
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert_eq!(
+            open_router.clone().oneshot(cross).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Directly posting a fabricated result without a server-issued state fails and grants nothing.
+        let forged_state = "b".repeat(64);
+        let forged_query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("status", "success")
+            .append_pair("appName", "kimicode")
+            .append_pair("method", "pickUserFile")
+            .append_pair("state", &forged_state)
+            .append_pair("path", &serde_json::json!([outside]).to_string())
+            .finish();
+        let forged = open_router
+            .clone()
+            .oneshot(post_json(
+                LAN_AUTH_RESULT_URL,
+                serde_json::json!({ "state": forged_state, "search": format!("?{forged_query}") })
+                    .to_string(),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(forged.status(), StatusCode::NOT_FOUND);
+        let still_denied = open_router
+            .clone()
+            .oneshot(post_json(
+                LAN_PLUGIN_FILE_URL,
+                serde_json::json!({ "path": outside }).to_string(),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(still_denied.status(), StatusCode::FORBIDDEN);
+
+        // Real begin -> gateway-shaped callback -> mailbox + one-time path grants.
+        let begin = open_router
+            .clone()
+            .oneshot(post_json(LAN_PICK_BEGIN_URL, "{}".into(), None))
+            .await
+            .unwrap();
+        assert_eq!(begin.status(), StatusCode::OK);
+        let body = to_bytes(begin.into_body(), 4096).await.unwrap();
+        let begin_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let state = begin_json["state"].as_str().unwrap().to_owned();
+        assert!(state.len() >= 32);
+
+        let pad = "x".repeat(6000);
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("status", "success")
+            .append_pair("method", "pickUserFile")
+            .append_pair("appName", "kimicode")
+            .append_pair("state", &state)
+            .append_pair(
+                "path",
+                &serde_json::json!([
+                    outside.to_str().unwrap(),
+                    hidden.to_str().unwrap(),
+                    link.to_str().unwrap(),
+                ])
+                .to_string(),
+            )
+            .append_pair("pad", &pad)
+            .finish();
+        let published = open_router
+            .clone()
+            .oneshot(post_json(
+                LAN_AUTH_RESULT_URL,
+                serde_json::json!({ "state": state, "search": format!("?{query}") }).to_string(),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            published.status(),
+            StatusCode::OK,
+            ">4KiB callback body must pass"
+        );
+
+        let result_url = format!("{LAN_AUTH_RESULT_URL}?state={state}");
+        let first_read = open_router
+            .clone()
+            .oneshot(request(&result_url, None))
+            .await
+            .unwrap();
+        assert_eq!(first_read.status(), StatusCode::OK);
+        let read_body = to_bytes(first_read.into_body(), 64 * 1024).await.unwrap();
+        let read_json: serde_json::Value = serde_json::from_slice(&read_body).unwrap();
+        assert_eq!(read_json["ok"], true);
+        assert_eq!(read_json["state"], state);
+        let second_read = open_router
+            .clone()
+            .oneshot(request(&result_url, None))
+            .await
+            .unwrap();
+        assert_eq!(second_read.status(), StatusCode::OK);
+        let second_body = to_bytes(second_read.into_body(), 4096).await.unwrap();
+        let second_json: serde_json::Value = serde_json::from_slice(&second_body).unwrap();
+        assert_eq!(second_json["ok"], false);
+
+        for (path, expected_status) in [
+            (hidden.to_str().unwrap(), StatusCode::FORBIDDEN),
+            (link.to_str().unwrap(), StatusCode::FORBIDDEN),
+        ] {
+            let response = open_router
+                .clone()
+                .oneshot(post_json(
+                    LAN_PLUGIN_FILE_URL,
+                    serde_json::json!({ "path": path }).to_string(),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected_status, "{path}");
+        }
+
+        let ok_file = open_router
+            .clone()
+            .oneshot(post_json(
+                LAN_PLUGIN_FILE_URL,
+                serde_json::json!({ "path": outside }).to_string(),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ok_file.status(), StatusCode::OK);
+        let bytes = to_bytes(ok_file.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(&bytes[..], b"fnos-lan-granted-bytes");
+
+        // One-time grant consumed: replaying the path is now rejected.
+        let replay = open_router
+            .clone()
+            .oneshot(post_json(
+                LAN_PLUGIN_FILE_URL,
+                serde_json::json!({ "path": outside }).to_string(),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+
+        // Management and callback-token endpoints remain closed on the old management namespace.
+        assert_eq!(
+            open_router
+                .clone()
+                .oneshot(post_json(
+                    "/app/kimicode/api/plugin/fnos/file",
+                    "{}".into(),
+                    None
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Authenticated LAN also rejects unauthenticated picker calls with 401 rather than HTML login.
+        let (_root2, secured_app) = app(secured()).await;
+        let secured_router = router(secured_app);
+        for (method, path, body) in [
+            (Method::POST, LAN_PICK_BEGIN_URL, Some("{}")),
+            (Method::GET, LAN_AUTH_RESULT_URL, None),
+            (Method::POST, LAN_PLUGIN_FILE_URL, Some("{}")),
+        ] {
+            let mut req = request(path, None);
+            *req.method_mut() = method;
+            if let Some(body) = body {
+                req.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                *req.body_mut() = Body::from(body.to_owned());
+            }
+            assert_eq!(
+                secured_router.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} must return 401 without Grant"
+            );
+        }
     }
 
     #[tokio::test]
