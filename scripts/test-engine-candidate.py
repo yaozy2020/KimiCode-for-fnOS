@@ -546,7 +546,6 @@ def workbench_file_panel(origin, project, workspace_id):
 
 
 
-
 @contextmanager
 def server(root, target, *, data_root=None):
     cmd = root/'cmd'
