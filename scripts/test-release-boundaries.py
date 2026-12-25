@@ -374,6 +374,30 @@ def check(root, target, scenario):
                     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
                 finally:
                     browser.close()
+            request('/api/engines/download', {'id':'2.11.0-o2-node','download_source':'official'}, 400)
+            request('/api/engines/download', {'id':'2.11.0-o2-node-basic'}, 400)
+            result = json.loads(request('/api/engines/download', {'id':'2.11.0-o2-node'}, 503))
+            reason = result['error']
+            assert all(part in reason for part in ['2.11.0-o2-node', 'npmjs', 'npm 元数据', '[metadata_network]']), reason
+            helper.write_text('import json,sys\n' +
+                              'if sys.argv[1] == "catalog":\n' +
+                              '    print(json.dumps([{"id":"2.11.0-o2-node","version":"2.11.0","runtime":"node","device_login":False,"source":"official"}]))\n' +
+                              'else:\n' +
+                              '    print(json.dumps({"error":{"code":"network_error","stage":"metadata"}}))\n' +
+                              '    sys.exit(1)\n')
+            with candidate.sync_playwright() as playwright:
+                browser = candidate.launch_browser(playwright,args=['--no-sandbox', '--lang=zh-CN'], headless=True)
+                try:
+                    page = browser.new_page(viewport={'width':390, 'height':844}, extra_http_headers=candidate.HEADERS)
+                    page.goto(origin + '/app/kimicode/#configuration')
+                    page.get_by_role('button', name='检查官方更新').last.click()
+                    page.get_by_role('button', name='下载 2.11.0-o2-node', exact=True).click()
+                    alert = page.get_by_role('alert').filter(has_text='[metadata_network]')
+                    alert.wait_for(timeout=5000)
+                    assert '2.11.0-o2-node · npmjs · npm 元数据' in alert.inner_text()
+                    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
+                finally:
+                    browser.close()
             print('PASS actual FPK: download version, source, safe stage and reason in API, mobile UI and logs')
             return
 
