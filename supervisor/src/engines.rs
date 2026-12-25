@@ -1101,7 +1101,7 @@ else:
             let dir = install_entry(
                 &config,
                 &id,
-                &format!(r#",\"source\":\"official\",\"runtime\":\"{runtime}\""#),
+                &format!(r#","source":"official","runtime":"{runtime}""#),
             )?;
             assert!(valid_id(&id));
             assert_eq!(release(&dir, &id)?.runtime.as_deref(), Some(runtime));
@@ -1111,7 +1111,7 @@ else:
                     &id,
                     "2.9.0",
                     false,
-                    r#",\"source\":\"official\",\"runtime\":\"other\""#,
+                    r#","source":"official","runtime":"other""#,
                 ),
             );
             assert!(release(&dir, &id).is_err());
@@ -1121,7 +1121,7 @@ else:
                     &id,
                     "2.9.0",
                     false,
-                    &format!(r#",\"source\":\"official\",\"runtime\":\"{runtime}\""#),
+                    &format!(r#","source":"official","runtime":"{runtime}""#),
                 ),
             );
         }
@@ -1132,10 +1132,10 @@ else:
     #[test]
     fn basic_npm_is_distinct_and_cannot_claim_worktree_support() -> io::Result<()> {
         let (_root, config) = fixture()?;
-        let node = r#",\"source\":\"official\",\"runtime\":\"node\""#;
+        let node = r#","source":"official","runtime":"node""#;
         let basic = "2.10.0-o1-node-basic";
         let complete = "2.10.0-o1-node";
-        let marked = format!(r#"{node},\"adaptation\":\"fnos-worktree-v1\""#);
+        let marked = format!(r#"{node},"adaptation":"fnos-worktree-v1""#);
         let dir = install_entry(&config, basic, node)?;
         install_entry(&config, complete, &marked)?;
         assert_eq!(installed(&config, None)?.len(), 2);
@@ -1147,7 +1147,7 @@ else:
         );
         for extra in [
             marked.as_str(),
-            r#",\"source\":\"official\",\"runtime\":\"native\""#,
+            r#","source":"official","runtime":"native""#,
         ] {
             write(
                 &dir.join("engine.json"),
@@ -1201,7 +1201,7 @@ else:
         let o1 = "2.11.0-o1-node";
         let o2 = "2.11.0-o2-node";
         let basic = "2.11.0-o2-node-basic";
-        let node = r#",\"source\":\"official\",\"runtime\":\"node\""#;
+        let node = r#","source":"official","runtime":"node""#;
         let sha256 = |path: &Path| {
             let output = std::process::Command::new("/usr/bin/sha256sum")
                 .arg(path)
@@ -1226,10 +1226,10 @@ else:
         let basic_hash = sha256(&basic_dir.join("package/dist/main.mjs"))?;
 
         let o1_full =
-            format!(r#"{node},\"adaptation\":\"fnos-worktree-v1\",\"binary_sha256\":\"{o1_hash}\""#);
+            format!(r#"{node},"adaptation":"fnos-worktree-v1","binary_sha256":"{o1_hash}""#);
         let o2_full =
-            format!(r#"{node},\"adaptation\":\"fnos-worktree-v1\",\"binary_sha256\":\"{o2_hash}\""#);
-        let basic_meta = format!(r#"{node},\"binary_sha256\":\"{basic_hash}\""#);
+            format!(r#"{node},"adaptation":"fnos-worktree-v1","binary_sha256":"{o2_hash}""#);
+        let basic_meta = format!(r#"{node},"binary_sha256":"{basic_hash}""#);
         write(
             &o1_dir.join("engine.json"),
             &release_json(o1, "2.11.0", false, &o1_full),
@@ -1263,8 +1263,8 @@ else:
         assert!(verify_binary(&swapped).is_err());
 
         for bad_extra in [
-            r#",\"source\":\"official\",\"runtime\":\"native\""#,
-            r#",\"source\":\"official\""#,
+            r#","source":"official","runtime":"native""#,
+            r#","source":"official""#,
         ] {
             write(
                 &o2_dir.join("engine.json"),
@@ -1274,7 +1274,7 @@ else:
         }
         for bad_extra in [
             o2_full.as_str(),
-            r#",\"source\":\"official\",\"runtime\":\"native\""#,
+            r#","source":"official","runtime":"native""#,
         ] {
             write(
                 &basic_dir.join("engine.json"),
@@ -1308,9 +1308,9 @@ else:
         let legacy = install_entry(
             &config,
             "2.8.1-o1",
-            r#",\"source\":\"official\",\"verified\":false"#,
+            r#","source":"official","verified":false"#,
         )?;
-        let current = install_entry(&config, "2.8.2-o1", r#",\"source\":\"official\""#)?;
+        let current = install_entry(&config, "2.8.2-o1", r#","source":"official""#)?;
 
         let item = release(&legacy, "2.8.1-o1")?;
         let other = release(&current, "2.8.2-o1")?;
@@ -1326,10 +1326,10 @@ else:
         let (_root, config) = fixture()?;
         let cases = [
             // An official directory that claims device login or another channel.
-            ("2.8.1-o1", r#",\"source\":\"official\""#, true),
-            ("2.8.1-o1", r#",\"source\":\"release\""#, false),
+            ("2.8.1-o1", r#","source":"official""#, true),
+            ("2.8.1-o1", r#","source":"release""#, false),
             // A release directory must not claim the official channel.
-            ("2.8.1-r1", r#",\"source\":\"official\""#, false),
+            ("2.8.1-r1", r#","source":"official""#, false),
         ];
         for (id, extra, device_login) in cases {
             let dir = root(&config)?.join(id);
@@ -1347,9 +1347,9 @@ else:
     #[test]
     fn installed_lists_official_and_legacy_entries_sorted() -> io::Result<()> {
         let (_root, config) = fixture()?;
-        install_entry(&config, "2.8.1-o1", r#",\"source\":\"official\""#)?;
+        install_entry(&config, "2.8.1-o1", r#","source":"official""#)?;
         install_entry(&config, "2.7.3-r1", "")?;
-        install_entry(&config, "2.10.0-o1", r#",\"source\":\"official\""#)?;
+        install_entry(&config, "2.10.0-o1", r#","source":"official""#)?;
         install_entry(&config, "2.9.11-r1", "")?;
         install_entry(&config, "2.9.2-r1", "")?;
 
@@ -1370,7 +1370,7 @@ else:
     #[test]
     fn resolve_official_installs_use_the_installed_web_root() -> io::Result<()> {
         let (_root, config) = fixture()?;
-        let dir = install_entry(&config, "2.8.1-o1", r#",\"source\":\"official\""#)?;
+        let dir = install_entry(&config, "2.8.1-o1", r#","source":"official""#)?;
 
         let engine = resolve(&config, None, "2.8.1-o1")?;
 
