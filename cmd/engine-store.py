@@ -24,8 +24,11 @@ OFFICIAL_HOSTS = {'code.kimi.com', 'cdn.kimi.com'}
 MAX_DOWNLOAD = 160 * 1024 * 1024
 MAX_MANIFEST = 128 * 1024
 MAX_BINARY = 360 * 1024 * 1024
+DOWNLOAD_TIMEOUT = 30
+SYNTAX_MATCH_TIMEOUT = 180
+RUN_VERSION_TIMEOUT = 60
 STABLE = re.compile(r'[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}')
-OFFICIAL_ID = re.compile(r'(' + STABLE.pattern + r')-o1(?:-(node|native))?')
+OFFICIAL_ID = re.compile(r'(' + STABLE.pattern + r')-o(?:1|2)(?:-(node|native))?')
 NPM_HOSTS = {'registry.npmjs.org'}
 MIRROR_HOSTS = {'registry.npmmirror.com', 'cdn.npmmirror.com'}
 HEX = re.compile(r'[a-f0-9]{64}')
@@ -304,6 +307,12 @@ WORKTREE_MAILBOX_2101_REPLACEMENTS = [
     for kind, old, new in WORKTREE_MAILBOX_REPLACEMENTS
 ]
 
+EXEC_SERVER_TIMEOUT_2110 = (
+    'block',
+    'const timeoutMs = options.initializeTimeoutMs ?? 1e4;',
+    'const timeoutMs = options.initializeTimeoutMs ?? 6e4;',
+)
+
 
 def syntax_matches(source, rules, node):
     helper = Path(__file__).resolve().with_name('worktree-match.cjs')
@@ -311,7 +320,7 @@ def syntax_matches(source, rules, node):
     result = subprocess.run([
         node, '--max-old-space-size=192', '--permission', '--allow-fs-read=' + str(helper),
         '--allow-fs-read=' + str(ACORN), helper, ACORN, templates,
-    ], input=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=45,
+    ], input=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=SYNTAX_MATCH_TIMEOUT,
         env={'PATH': '/usr/bin:/bin'})
     if result.returncode != 0:
         raise ValueError('JavaScript parser failed')
@@ -364,7 +373,15 @@ def prepare_npm_source(source, version, engine_id, node):
             raise ValueError('environment adaptation anchor is missing or ambiguous')
         check_disjoint(matches)
         source = apply_replacements(source, ENVIRONMENT_BINDINGS_2101, matches)
-    return prepare_worktree_source(source, version, engine_id, node)
+    source, adaptation, engine_id = prepare_worktree_source(source, version, engine_id, node)
+    if version == '2.11.0' and engine_id.startswith(version + '-o2-node'):
+        rules = [EXEC_SERVER_TIMEOUT_2110]
+        matches = syntax_matches(source, rules, node)
+        if not all(matches):
+            raise ValueError('exec-server timeout adaptation anchor is missing or ambiguous')
+        check_disjoint(matches)
+        source = apply_replacements(source, rules, matches)
+    return source, adaptation, engine_id
 
 
 def check_disjoint(matches):
@@ -388,7 +405,7 @@ def prepare_worktree_source(source, version, engine_id, node):
     optional = matches[len(core):]
     check_disjoint(optional)
     if not all(optional):
-        if engine_id != version + '-o1-node':
+        if engine_id not in (version + '-o1-node', version + '-o2-node'):
             raise ValueError('worktree adaptation anchor is missing or ambiguous')
         return source, None, engine_id + '-basic'
     return apply_replacements(source, rules, optional), 'fnos-worktree-v1', engine_id
@@ -463,7 +480,7 @@ class DownloadRedirectHandler(urllib.request.HTTPRedirectHandler):
 def download(url, output, limit, hosts):
     validate_download_url(url, hosts)
     opener = urllib.request.build_opener(DownloadRedirectHandler(hosts))
-    with opener.open(url, timeout=30) as response, output.open('wb') as dest:
+    with opener.open(url, timeout=DOWNLOAD_TIMEOUT) as response, output.open('wb') as dest:
         validate_download_url(response.geturl(), hosts)
         while chunk := response.read(1024 * 1024):
             if dest.tell() + len(chunk) > limit:
@@ -557,7 +574,10 @@ def catalog(temp, runtime=None):
     except Exception:
         # 老版本目录取不到时退回最新稳定版，稍后可重新获取目录。
         history = []
-    return [entry] + history
+    items = [entry] + history
+    if runtime == 'node':
+        items = [dict(item, id='2.11.0-o2-node') if item['version'] == '2.11.0' else item for item in items]
+    return items
 
 
 def official_entry(temp):
@@ -668,7 +688,7 @@ def node_program():
 def run_version(binary, temp):
     set_phase('version')
     with tempfile.TemporaryDirectory(dir=temp) as home:
-        return subprocess.check_output([binary, '--version'], env={'PATH':'/usr/bin:/bin','HOME':home,'KIMI_CODE_HOME':home,'KIMI_CODE_NO_AUTO_UPDATE':'1'}, timeout=10).decode().strip()
+        return subprocess.check_output([binary, '--version'], env={'PATH':'/usr/bin:/bin','HOME':home,'KIMI_CODE_HOME':home,'KIMI_CODE_NO_AUTO_UPDATE':'1'}, timeout=RUN_VERSION_TIMEOUT).decode().strip()
 
 
 def baseline_root():
@@ -827,6 +847,8 @@ def install_official(engine_id, root, temp, source=None):
     if not match:
         raise ValueError('invalid official engine identity')
     version, runtime = match.groups()
+    if '-o2' in engine_id and (version != '2.11.0' or runtime != 'node'):
+        raise ValueError('unsupported adaptation revision for this runtime')
     allowed = {'node': (None, 'npmjs', 'npmmirror'), 'native': (None, 'official'), None: (None,)}
     if source not in allowed[runtime]:
         raise ValueError('download source does not match runtime')
