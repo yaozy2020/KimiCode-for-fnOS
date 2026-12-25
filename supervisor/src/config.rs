@@ -136,6 +136,24 @@ impl Config {
         self.isolated() && env::var("KIMICODE_WORKSPACE_CANDIDATE").is_ok_and(|value| value == "1")
     }
 
+    pub fn sandbox_tmp(&self) -> io::Result<PathBuf> {
+        // lifecycle validates the fnOS app volume. Standalone development
+        // instances have no TRIM paths and keep scratch under their own data.
+        let path = match env_path(&["KIMICODE_SANDBOX_TMP"])? {
+            Some(path) => path,
+            None if self.development() => self.data.join("sandbox-tmp"),
+            None => return Err(invalid("missing application temporary directory")),
+        };
+        if path.parent().is_none() || path == Path::new("/tmp") || path == Path::new("/var/tmp") {
+            return Err(invalid("invalid application temporary directory"));
+        }
+        let real = crate::storage::private_dir(&path)?;
+        if real != path {
+            return Err(invalid("application temporary directory changed"));
+        }
+        Ok(real)
+    }
+
     pub fn command(&self) -> io::Result<Command> {
         let binary = self
             .binary
@@ -143,10 +161,13 @@ impl Config {
             .ok_or_else(|| invalid("no Kimi engine is selected"))?;
         crate::engines::verify_binary(self)?;
         let mut command = Command::new(binary);
-        command.env_clear();
+        let tmp = self.sandbox_tmp()?;
+        command
+            .env_clear()
+            .env("TMPDIR", &tmp)
+            .env("KIMICODE_SANDBOX_TMP", &tmp);
         if let Some(cache) = env::var_os("KIMI_CODE_CACHE_DIR") {
             command
-                .env("TMPDIR", Path::new(&cache).join("tmp"))
                 .env("XDG_CACHE_HOME", &cache)
                 .env("KIMI_CODE_CACHE_DIR", cache);
         }
