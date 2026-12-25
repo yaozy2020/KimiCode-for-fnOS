@@ -150,6 +150,83 @@ class WorktreePatchTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'anchor'):
                     self.prepare(changed, '2.10.1', '-o1')
 
+    def test_2110_exec_server_timeout_anchor_is_exact_and_version_scoped(self):
+        old = engine_store.EXEC_SERVER_TIMEOUT_2110[1]
+        new = engine_store.EXEC_SERVER_TIMEOUT_2110[2]
+        base = js_fixture(local_only=True)
+        with_anchor = base + f'\nasync function execServerInit(options) {{\n{old}\nreturn timeoutMs;\n}}\n'
+
+        patched, marker, identity = self.prepare(with_anchor, '2.11.0', '-o2-node')
+        self.assertEqual((marker, identity), ('fnos-worktree-v1', '2.11.0-o2-node'))
+        subprocess.run([self.node, '--input-type=module', '--check'], input=patched, check=True, timeout=10)
+        self.assertEqual(patched.count(new.encode()), 1)
+        self.assertNotIn(old.encode(), patched)
+        self.assertIn(b'FNOS_WORKTREE_ADAPTATION', patched)
+        self.assertIn(b'environmentId: body.environment_id', patched)
+        evaluated = subprocess.check_output([self.node, '-e', '''
+            const fn = (options) => { const timeoutMs = options.initializeTimeoutMs ?? 6e4; return timeoutMs; };
+            process.stdout.write(JSON.stringify([fn({}), fn({initializeTimeoutMs: 1234})]));
+        '''], timeout=10)
+        self.assertEqual(json.loads(evaluated), [60000, 1234])
+
+        for suffix, expected_id in [('-o1-node', '2.11.0-o1-node'), ('-o1', '2.11.0-o1')]:
+            with self.subTest(legacy_suffix=suffix):
+                legacy, leg_marker, leg_id = self.prepare(with_anchor, '2.11.0', suffix)
+                self.assertEqual((leg_marker, leg_id), ('fnos-worktree-v1', expected_id))
+                self.assertIn(old.encode(), legacy)
+                self.assertNotIn(new.encode(), legacy)
+                self.assertEqual(patched, legacy.replace(old.encode(), new.encode(), 1))
+
+        legacy_basic, lb_marker, lb_id = self.prepare(
+            with_anchor.replace('this.suspensionBarriers', 'other'), '2.11.0', '-o1-node')
+        self.assertEqual((lb_marker, lb_id), (None, '2.11.0-o1-node-basic'))
+        self.assertIn(old.encode(), legacy_basic)
+        self.assertNotIn(new.encode(), legacy_basic)
+
+        basic, basic_marker, basic_identity = self.prepare(
+            with_anchor.replace('this.suspensionBarriers', 'other'), '2.11.0', '-o2-node')
+        self.assertEqual((basic_marker, basic_identity), (None, '2.11.0-o2-node-basic'))
+        self.assertIn(new.encode(), basic)
+        self.assertNotIn(old.encode(), basic)
+        self.assertNotIn(engine_store.WORKTREE_MARKER.encode(), basic)
+
+        for version in ['2.10.1', '2.11.1']:
+            for req_suffix in ['-o1-node', '-o2-node']:
+                for candidate in (base, with_anchor):
+                    with self.subTest(version=version, req_suffix=req_suffix, anchored=candidate is with_anchor):
+                        other, other_marker, other_identity = self.prepare(candidate, version, req_suffix)
+                        self.assertEqual((other_marker, other_identity), ('fnos-worktree-v1', version + req_suffix))
+                        self.assertEqual(old.encode() in other, candidate is with_anchor)
+                        self.assertNotIn(new.encode(), other)
+
+        for suffix in ['\n// ' + old, '\nvoid ' + json.dumps(old)]:
+            decorated, dec_marker, dec_identity = self.prepare(with_anchor + suffix, '2.11.0', '-o2-node')
+            self.assertEqual((dec_marker, dec_identity), ('fnos-worktree-v1', '2.11.0-o2-node'))
+            self.assertEqual(decorated.decode(), patched.decode() + suffix)
+            self.assertEqual(decorated.count(new.encode()), 1)
+
+        duplicate_fn = with_anchor + f'\nasync function otherInit(options) {{\n{old}\nreturn timeoutMs;\n}}\n'
+        duplicate_top = with_anchor + '\n{\n' + old + '\n}\n'
+        missing_or_altered = [
+            base,
+            '// ' + old + '\n' + base,
+            with_anchor.replace('1e4', '10000'),
+            with_anchor.replace('1e4', '2e4'),
+            with_anchor.replace('const timeoutMs', 'let timeoutMs'),
+            with_anchor.replace('options.initializeTimeoutMs', 'opts.initializeTimeoutMs'),
+            duplicate_fn,
+            duplicate_top,
+        ]
+        for bad in missing_or_altered:
+            with self.subTest(bad=bad[-60:]):
+                with self.assertRaisesRegex(ValueError, 'anchor') as caught:
+                    self.prepare(bad, '2.11.0', '-o2-node')
+                self.assertEqual(engine_store.failure_payload(caught.exception)['error']['code'],
+                                 'adaptation_unsupported')
+        legacy_only_base, leg_marker, leg_id = self.prepare(base, '2.11.0', '-o1-node')
+        self.assertEqual((leg_marker, leg_id), ('fnos-worktree-v1', '2.11.0-o1-node'))
+        self.assertNotIn(new.encode(), legacy_only_base)
+
     def test_mailbox_worktree_preserves_native_reminder_flush(self):
         patched = self.full_patch(js_fixture())
         self.assertIn('environmentId: body.environment_id', patched)
@@ -341,6 +418,142 @@ class InstallSourceTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 engine_store.install_official('2.9.0-o1-node', Path('/root'), Path('/tmp'), 'npmjs')
         native.assert_not_called()
+
+    def test_o2_revision_is_limited_to_2110_node_and_rejected_before_network(self):
+        bad = [
+            ('2.10.1-o2-node', 'npmjs'),
+            ('2.11.1-o2-node', 'npmmirror'),
+            ('2.11.0-o2-native', 'official'),
+            ('2.11.0-o2', None),
+            ('2.11.0-o2-node-basic', 'npmjs'),
+            ('2.11.0-o2-node', 'official'),
+            ('2.11.0-o2-node', 'https://example.org'),
+        ]
+        for engine_id, source in bad:
+            with self.subTest(engine_id=engine_id, source=source), \
+                 mock.patch.object(engine_store, 'download') as download, \
+                 mock.patch.object(engine_store, 'install_native') as native, \
+                 mock.patch.object(engine_store, 'node_program') as node:
+                with self.assertRaises(ValueError) as caught:
+                    engine_store.install_official(engine_id, Path('/unused'), Path('/unused'), source)
+                self.assertEqual(engine_store.failure_payload(caught.exception)['error']['code'],
+                                 'invalid_artifact')
+                download.assert_not_called()
+                native.assert_not_called()
+                node.assert_not_called()
+
+        for source in [None, 'npmjs', 'npmmirror']:
+            def stop_at_download(url, output, limit, hosts):
+                raise RuntimeError('reached download')
+            with self.subTest(valid_source=source), \
+                 mock.patch.object(engine_store, 'baseline_root'), \
+                 mock.patch.object(engine_store, 'node_program', return_value=Path('/usr/bin/node')), \
+                 mock.patch.object(engine_store, 'download', side_effect=stop_at_download) as download:
+                with self.assertRaisesRegex(RuntimeError, 'reached download'):
+                    engine_store.install_official('2.11.0-o2-node', Path('/unused'), Path('/unused'), source)
+                self.assertEqual(download.call_count, 1)
+                self.assertEqual(download.call_args.args[0],
+                                 'https://registry.npmjs.org/@moonshot-ai/kimi-code/2.11.0')
+
+    def test_catalog_2110_uses_o2_node_only_for_node_catalog(self):
+        entry = {'id': '2.11.0-o1', 'version': '2.11.0', 'device_login': False, 'source': 'official'}
+        packument = {
+            'versions': {'2.11.0': {}, '2.10.1': {}},
+            'dist-tags': {'latest': '2.11.0'},
+        }
+        with mock.patch.object(engine_store, 'official_entry', return_value=entry), \
+             mock.patch.object(engine_store, 'download') as download:
+            download.side_effect = lambda url, path, *args: Path(path).write_text(json.dumps(packument))
+            node = engine_store.catalog(Path('/tmp'), 'node')
+            self.assertEqual([item['id'] for item in node], ['2.11.0-o2-node', '2.10.1-o1-node'])
+            self.assertTrue(all(item['runtime'] == 'node' for item in node))
+            native = engine_store.catalog(Path('/tmp'), 'native')
+            self.assertEqual([item['id'] for item in native], ['2.11.0-o1-native', '2.10.1-o1-native'])
+            legacy = engine_store.catalog(Path('/tmp'))
+            self.assertEqual([item['id'] for item in legacy], ['2.11.0-o1', '2.10.1-o1'])
+
+        later = {'id': '2.11.1-o1', 'version': '2.11.1', 'device_login': False, 'source': 'official'}
+        packument2 = {
+            'versions': {'2.11.1': {}, '2.11.0': {}, '2.10.1': {}},
+            'dist-tags': {'latest': '2.11.1'},
+        }
+        with mock.patch.object(engine_store, 'official_entry', return_value=later), \
+             mock.patch.object(engine_store, 'download') as download:
+            download.side_effect = lambda url, path, *args: Path(path).write_text(json.dumps(packument2))
+            node = engine_store.catalog(Path('/tmp'), 'node')
+            self.assertEqual([item['id'] for item in node],
+                             ['2.11.1-o1-node', '2.11.0-o2-node', '2.10.1-o1-node'])
+
+    def test_o2_and_legacy_2110_coexist_reinstall_idempotent_and_reject_conflicts(self):
+        old = engine_store.EXEC_SERVER_TIMEOUT_2110[1]
+        new = engine_store.EXEC_SERVER_TIMEOUT_2110[2]
+        source = (js_fixture(local_only=True) +
+                  f'\nasync function execServerInit(options) {{\n{old}\nreturn timeoutMs;\n}}\n').encode()
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode='w:gz') as archive:
+            info = tarfile.TarInfo('package/dist/main.mjs')
+            info.size = len(source)
+            archive.addfile(info, io.BytesIO(source))
+        payload = stream.getvalue()
+        integrity = 'sha512-' + base64.b64encode(hashlib.sha512(payload).digest()).decode()
+
+        def download(url, output, limit, hosts):
+            if url == 'https://registry.npmjs.org/@moonshot-ai/kimi-code/2.11.0':
+                output.write_text(json.dumps({'version': '2.11.0', 'dist': {
+                    'integrity': integrity,
+                    'tarball': 'https://registry.npmjs.org/@moonshot-ai/kimi-code/-/kimi-code-2.11.0.tgz'}}))
+            else:
+                output.write_bytes(payload)
+
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(engine_store, 'baseline_root'), \
+             mock.patch.object(engine_store, 'copy_baseline_web'), \
+             mock.patch.object(engine_store, 'run_version', return_value='2.11.0'), \
+             mock.patch.object(engine_store, 'download', side_effect=download):
+            root = Path(directory)
+            with tempfile.TemporaryDirectory(dir=root) as temporary:
+                legacy = engine_store.install_official('2.11.0-o1-node', root, Path(temporary), 'npmmirror')
+            legacy_dir = root / '2.11.0-o1-node'
+            legacy_json = (legacy_dir / 'engine.json').read_bytes()
+            legacy_main = (legacy_dir / 'package/dist/main.mjs').read_bytes()
+            self.assertEqual(legacy['id'], '2.11.0-o1-node')
+            self.assertEqual(legacy['download_source'], 'npmmirror')
+            self.assertEqual(legacy['binary_sha256'], hashlib.sha256(legacy_main).hexdigest())
+            self.assertIn(old.encode(), legacy_main)
+            self.assertNotIn(new.encode(), legacy_main)
+
+            with tempfile.TemporaryDirectory(dir=root) as temporary:
+                again = engine_store.install_official('2.11.0-o1-node', root, Path(temporary), 'npmjs')
+            self.assertEqual(again, legacy)
+            self.assertEqual((legacy_dir / 'engine.json').read_bytes(), legacy_json)
+            self.assertEqual((legacy_dir / 'package/dist/main.mjs').read_bytes(), legacy_main)
+
+            with tempfile.TemporaryDirectory(dir=root) as temporary:
+                adapted = engine_store.install_official('2.11.0-o2-node', root, Path(temporary), 'npmjs')
+            o2_dir = root / '2.11.0-o2-node'
+            o2_main = (o2_dir / 'package/dist/main.mjs').read_bytes()
+            self.assertEqual(adapted['id'], '2.11.0-o2-node')
+            self.assertEqual(adapted['runtime'], 'node')
+            self.assertEqual(adapted['adaptation'], 'fnos-worktree-v1')
+            self.assertEqual(adapted['package_integrity'], legacy['package_integrity'])
+            self.assertEqual(adapted['binary_sha256'], hashlib.sha256(o2_main).hexdigest())
+            self.assertNotEqual(adapted['binary_sha256'], legacy['binary_sha256'])
+            self.assertIn(new.encode(), o2_main)
+            self.assertNotIn(old.encode(), o2_main)
+            self.assertEqual((legacy_dir / 'engine.json').read_bytes(), legacy_json)
+            self.assertEqual((legacy_dir / 'package/dist/main.mjs').read_bytes(), legacy_main)
+
+            with tempfile.TemporaryDirectory(dir=root) as stage_parent:
+                stage = Path(stage_parent) / 'engine'
+                stage.mkdir()
+                bad_meta = dict(adapted, binary_sha256='0' * 64)
+                (stage / 'engine.json').write_text(json.dumps(bad_meta, sort_keys=True))
+                with self.assertRaisesRegex(ValueError, 'another identity') as caught:
+                    engine_store.publish(stage, root, bad_meta)
+                self.assertEqual(engine_store.failure_payload(caught.exception)['error']['code'],
+                                 'installed_conflict')
+            self.assertEqual(json.loads((o2_dir / 'engine.json').read_text())['binary_sha256'],
+                             adapted['binary_sha256'])
 
     def test_invalid_source_or_runtime_pair_is_rejected_before_network(self):
         for engine_id, source in [('2.9.0-o1-native', 'npmmirror'), ('2.9.0-o1-node', 'official'),
@@ -544,6 +757,67 @@ class DownloadTest(unittest.TestCase):
             'https://cdn.kimi.com/artifact',
         )
         self.assertEqual(redirected.full_url, 'https://cdn.kimi.com/artifact')
+
+
+class TimeoutBudgetTest(unittest.TestCase):
+    def test_syntax_match_timeout_is_180_without_waiting(self):
+        self.assertEqual(engine_store.SYNTAX_MATCH_TIMEOUT, 180)
+
+        def fake_run(argv, **kwargs):
+            rules = json.loads(argv[-1])
+            payload = json.dumps([[[0, 1]] for _ in rules]).encode()
+            return subprocess.CompletedProcess(argv, 0, stdout=payload)
+
+        with mock.patch.object(engine_store.subprocess, 'run', side_effect=fake_run) as run:
+            for _ in range(2):
+                matches = engine_store.syntax_matches('x', [('props', 'x', 'y')], '/fake/node')
+                self.assertEqual(matches, [[[0, 1]]])
+            self.assertEqual(run.call_count, 2)
+            for call in run.call_args_list:
+                self.assertEqual(call.kwargs['timeout'], 180)
+                self.assertEqual(call.kwargs['timeout'], engine_store.SYNTAX_MATCH_TIMEOUT)
+
+        expired = subprocess.TimeoutExpired(['node'], 180)
+        with mock.patch.object(engine_store.subprocess, 'run', side_effect=expired):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                engine_store.syntax_matches('x', [('props', 'x', 'y')], '/fake/node')
+        payload = engine_store.failure_payload(expired)
+        self.assertEqual(payload['error']['code'], 'operation_timeout')
+        self.assertNotIn('node', json.dumps(payload))
+
+    def test_run_version_timeout_is_60_without_waiting(self):
+        self.assertEqual(engine_store.RUN_VERSION_TIMEOUT, 60)
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch.object(engine_store.subprocess, 'check_output', return_value=b'2.10.1\n') as check:
+            self.assertEqual(engine_store.run_version('/fake/kimi', temp), '2.10.1')
+            self.assertEqual(check.call_count, 1)
+            self.assertEqual(check.call_args.kwargs['timeout'], 60)
+            self.assertEqual(check.call_args.kwargs['env']['KIMI_CODE_NO_AUTO_UPDATE'], '1')
+
+        expired = subprocess.TimeoutExpired(['/fake/kimi', '--version'], 60)
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch.object(engine_store.subprocess, 'check_output', side_effect=expired):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                engine_store.run_version('/fake/kimi', temp)
+        payload = engine_store.failure_payload(expired)
+        self.assertEqual(payload['error']['code'], 'operation_timeout')
+        self.assertNotIn('/fake/kimi', json.dumps(payload))
+
+    def test_download_timeout_stays_30(self):
+        self.assertEqual(engine_store.DOWNLOAD_TIMEOUT, 30)
+        seen = []
+
+        class RecordingOpener:
+            def open(self, url, timeout):
+                seen.append(timeout)
+                return Response(url, b'payload')
+
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch.object(engine_store.urllib.request, 'build_opener', return_value=RecordingOpener()):
+            output = Path(temp) / 'artifact'
+            engine_store.download('https://code.kimi.com/artifact', output, 1024, engine_store.OFFICIAL_HOSTS)
+            self.assertEqual(output.read_bytes(), b'payload')
+        self.assertEqual(seen, [30])
 
 
 if __name__ == '__main__':
