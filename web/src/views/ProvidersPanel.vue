@@ -578,14 +578,14 @@ onMounted(load)
             <span><strong>{{ choice.label }}</strong><small>{{ choice.description }}</small></span>
           </label>
         </fieldset>
-        <fieldset class="theme-options">
+        <fieldset class="theme-options theme-options-two">
           <legend>{{ t('appearance.style.legend') }}</legend>
           <label v-for="choice in styleChoices" :key="choice.value" class="theme-option" :class="{ 'is-selected': uiStyle === choice.value }">
             <input type="radio" name="ui-style" :value="choice.value" :checked="uiStyle === choice.value" @change="chooseStyle(choice.value)" />
             <span><strong>{{ choice.label }}</strong><small>{{ choice.description }}</small></span>
           </label>
         </fieldset>
-        <fieldset class="theme-options">
+        <fieldset class="theme-options theme-options-two">
           <legend>{{ t('appearance.lang.legend') }}</legend>
           <label v-for="choice in localeChoices" :key="choice.value" class="theme-option" :class="{ 'is-selected': currentLocale === choice.value }">
             <input type="radio" name="ui-locale" :value="choice.value" :checked="currentLocale === choice.value" @change="chooseLocale(choice.value)" />
@@ -972,6 +972,7 @@ onMounted(load)
 @media (max-width: 768px) {
   .providers-panel { gap: 10px; }
   .theme-options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .theme-options-two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .theme-options > legend, .theme-option small { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
   .theme-option { position: relative; align-items: center; justify-content: center; text-align: center; }
   .theme-option strong { color: inherit; font-weight: inherit; }
