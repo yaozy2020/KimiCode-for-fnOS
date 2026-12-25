@@ -12,6 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{config::Config, storage::private_dir};
 
+const INSTALLER_HELPER_TIMEOUT: Duration = Duration::from_secs(600);
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
@@ -73,13 +75,15 @@ fn numeric(value: &str) -> bool {
 
 // Engine ids are `<numeric version>-r<revision>` for legacy entries, including
 // engines preserved from earlier bundled candidates. Official entries use
-// -o1-node, -o1-node-basic or -o1-native. Legacy -o1 remains valid.
+// -o1-node, -o1-node-basic or -o1-native. Legacy -o1 remains valid. Only 2.11.0
+// also has -o2-node and -o2-node-basic for the 60s executor handshake build.
 // The basic identity is an installer result, never a download request.
 fn split_id(id: &str) -> Option<(&str, Kind)> {
     let (version, suffix) = id.split_once('-')?;
     let kind = match suffix.strip_prefix('r') {
         Some(revision) if numeric(revision) && !revision.starts_with('0') => Kind::Release,
         _ if matches!(suffix, "o1" | "o1-node" | "o1-node-basic" | "o1-native") => Kind::Official,
+        _ if version == "2.11.0" && matches!(suffix, "o2-node" | "o2-node-basic") => Kind::Official,
         _ => return None,
     };
     (version.split('.').count() == 3 && version.split('.').all(numeric)).then_some((version, kind))
@@ -130,6 +134,9 @@ pub(crate) fn release(dir: &Path, id: &str) -> io::Result<Release> {
         || (id.ends_with("-o1-node-basic")
             && (item.runtime.as_deref() != Some("node") || item.adaptation.is_some()))
         || (id.ends_with("-o1-native") && item.runtime.as_deref() != Some("native"))
+        || (id.ends_with("-o2-node") && item.runtime.as_deref() != Some("node"))
+        || (id.ends_with("-o2-node-basic")
+            && (item.runtime.as_deref() != Some("node") || item.adaptation.is_some()))
     {
         return Err(io::Error::other("invalid installed release"));
     }
@@ -462,7 +469,7 @@ fn installer_failure(bytes: &[u8]) -> io::Error {
         "installed_conflict" => {
             "已安装的同版本与下载制品身份不同，原目录已保留，请先切换到其他版本再删除重装 [installed_conflict]"
         }
-        "operation_timeout" => "下载或版本预检超时，请稍后重试 [operation_timeout]",
+        "operation_timeout" => "下载、适配或版本核验超时，请稍后重试 [operation_timeout]",
         "version_check_failed" => {
             "下载后的服务无法通过启动版本检查，请检查运行时兼容性 [version_check_failed]"
         }
@@ -533,11 +540,14 @@ pub async fn helper_cancellable(
     // package. The path always comes from this process's own configuration,
     // never from the caller's environment.
     let baseline = base.package_root.as_ref().map(|root| root.join("kimi-web"));
+    let tmp = base.sandbox_tmp()?;
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", &tmp)
+        .env("KIMICODE_SANDBOX_TMP", &tmp)
         .envs(baseline.map(|path| ("KIMICODE_BASELINE_WEB", path)))
         .envs(base.sandbox.as_ref().map(|path| ("KIMICODE_SANDBOX", path)));
-    run_helper(&mut cmd, cancel, Duration::from_secs(240)).await
+    run_helper(&mut cmd, cancel, INSTALLER_HELPER_TIMEOUT).await
 }
 
 async fn run_helper(
@@ -668,8 +678,29 @@ mod tests {
     }
 
     #[test]
+    fn installer_timeout_budget_and_operation_timeout_message_cover_adaptation() {
+        assert_eq!(INSTALLER_HELPER_TIMEOUT, Duration::from_secs(600));
+        let error = installer_failure(
+            br#"{"error":{"code":"operation_timeout","message":"secret-audit-sentinel"}}"#,
+        );
+        let message = helper_error_message(&error);
+        assert!(message.contains("[operation_timeout]"));
+        for part in ["下载", "适配", "版本核验"] {
+            assert!(message.contains(part), "{message}");
+        }
+        assert!(!message.contains("secret-audit-sentinel"));
+        assert_eq!(download_stage(&error), "安装器");
+        let helper_timeout = helper_error_message(&io::Error::new(
+            io::ErrorKind::TimedOut,
+            "engine installer timed out",
+        ));
+        assert!(helper_timeout.contains("[installer_timeout]"));
+    }
+
+    #[test]
     fn verify_binary_rejects_tampered_npm_and_native_entries() {
         let (_root, mut config) = fixture().unwrap();
+        config.listen = Listen::Development("127.0.0.1:0".parse().unwrap());
         let sha256 = |path: &Path| {
             let output = std::process::Command::new("/usr/bin/sha256sum")
                 .arg(path)
@@ -1070,7 +1101,7 @@ else:
             let dir = install_entry(
                 &config,
                 &id,
-                &format!(r#","source":"official","runtime":"{runtime}""#),
+                &format!(r#", "source":"official","runtime":"{runtime}""#).replace(", ", ","),
             )?;
             assert!(valid_id(&id));
             assert_eq!(release(&dir, &id)?.runtime.as_deref(), Some(runtime));
@@ -1080,7 +1111,7 @@ else:
                     &id,
                     "2.9.0",
                     false,
-                    r#","source":"official","runtime":"other""#,
+                    r#", "source":"official","runtime":"other""#.replace(", ", ",").as_str(),
                 ),
             );
             assert!(release(&dir, &id).is_err());
@@ -1090,7 +1121,7 @@ else:
                     &id,
                     "2.9.0",
                     false,
-                    &format!(r#","source":"official","runtime":"{runtime}""#),
+                    &format!(r#", "source":"official","runtime":"{runtime}""#).replace(", ", ","),
                 ),
             );
         }
@@ -1130,7 +1161,14 @@ else:
 
     #[test]
     fn valid_ids_cover_release_and_official_suffixes() {
-        for id in ["2.7.3-r1", "2.8.1-r12", "10.20.30-r999", "2.8.1-o1"] {
+        for id in [
+            "2.7.3-r1",
+            "2.8.1-r12",
+            "10.20.30-r999",
+            "2.8.1-o1",
+            "2.11.0-o2-node",
+            "2.11.0-o2-node-basic",
+        ] {
             assert!(valid_id(id), "{id}");
         }
         for id in [
@@ -1147,9 +1185,107 @@ else:
             "2.8.1-x1",
             "2.8.1-or1",
             "v2.8.1-r1",
+            "2.8.1-o2-node",
+            "2.10.1-o2-node",
+            "2.11.0-o2",
+            "2.11.0-o2-native",
+            "2.11.0-o2-node-basic-basic",
         ] {
             assert!(!valid_id(id), "{id}");
         }
+    }
+
+    #[test]
+    fn o2_npm_installs_coexist_and_enforce_metadata_and_checksums() -> io::Result<()> {
+        let (_root, config) = fixture()?;
+        let o1 = "2.11.0-o1-node";
+        let o2 = "2.11.0-o2-node";
+        let basic = "2.11.0-o2-node-basic";
+        let node = r#", "source":"official","runtime":"node""#;
+        let sha256 = |path: &Path| {
+            let output = std::process::Command::new("/usr/bin/sha256sum")
+                .arg(path)
+                .output()?;
+            assert!(output.status.success());
+            Ok::<String, io::Error>(
+                String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .to_owned(),
+            )
+        };
+        let o1_dir = install_entry(&config, o1, node)?;
+        let o2_dir = install_entry(&config, o2, node)?;
+        let basic_dir = install_entry(&config, basic, node)?;
+        write(&o1_dir.join("package/dist/main.mjs"), "old-10s-handshake\n");
+        write(&o2_dir.join("package/dist/main.mjs"), "new-60s-handshake\n");
+        write(&basic_dir.join("package/dist/main.mjs"), "new-60s-basic\n");
+        let o1_hash = sha256(&o1_dir.join("package/dist/main.mjs"))?;
+        let o2_hash = sha256(&o2_dir.join("package/dist/main.mjs"))?;
+        let basic_hash = sha256(&basic_dir.join("package/dist/main.mjs"))?;
+
+        let o1_full =
+            format!(r#"{node},"adaptation":"fnos-worktree-v1","binary_sha256":"{o1_hash}""#).replace(", ", ",");
+        let o2_full =
+            format!(r#"{node},"adaptation":"fnos-worktree-v1","binary_sha256":"{o2_hash}""#).replace(", ", ",");
+        let basic_meta = format!(r#"{node},"binary_sha256":"{basic_hash}""#).replace(", ", ",");
+        write(
+            &o1_dir.join("engine.json"),
+            &release_json(o1, "2.11.0", false, &o1_full),
+        );
+        write(
+            &o2_dir.join("engine.json"),
+            &release_json(o2, "2.11.0", false, &o2_full),
+        );
+        write(
+            &basic_dir.join("engine.json"),
+            &release_json(basic, "2.11.0", false, &basic_meta),
+        );
+
+        let items = installed(&config, None)?;
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["2.11.0-o1-node", "2.11.0-o2-node", "2.11.0-o2-node-basic"]
+        );
+        for id in [o1, o2, basic] {
+            let engine = resolve(&config, None, id)?;
+            verify_binary(&engine.config)?;
+        }
+        assert!(resolve(&config, None, o2)?.release.worktrees_supported());
+        assert!(!resolve(&config, None, basic)?.release.worktrees_supported());
+
+        let mut swapped = resolve(&config, None, o2)?.config;
+        swapped.binary_sha256 = Some(o1_hash);
+        assert!(verify_binary(&swapped).is_err());
+
+        for bad_extra in [
+            r#", "source":"official","runtime":"native""#,
+            r#", "source":"official""#,
+        ] {
+            write(
+                &o2_dir.join("engine.json"),
+                &release_json(o2, "2.11.0", false, bad_extra),
+            );
+            assert!(release(&o2_dir, o2).is_err(), "{bad_extra}");
+        }
+        for bad_extra in [
+            o2_full.as_str(),
+            r#", "source":"official","runtime":"native""#,
+        ] {
+            write(
+                &basic_dir.join("engine.json"),
+                &release_json(basic, "2.11.0", false, bad_extra),
+            );
+            assert!(release(&basic_dir, basic).is_err(), "{bad_extra}");
+        }
+        let other = install_entry(&config, "2.10.1-o2-node", &o2_full)?;
+        assert!(!valid_id("2.10.1-o2-node"));
+        assert!(release(&other, "2.10.1-o2-node").is_err());
+        Ok(())
     }
 
     #[test]
@@ -1172,9 +1308,9 @@ else:
         let legacy = install_entry(
             &config,
             "2.8.1-o1",
-            r#","source":"official","verified":false"#,
+            r#", "source":"official","verified":false"#,
         )?;
-        let current = install_entry(&config, "2.8.2-o1", r#","source":"official""#)?;
+        let current = install_entry(&config, "2.8.2-o1", r#", "source":"official""#)?;
 
         let item = release(&legacy, "2.8.1-o1")?;
         let other = release(&current, "2.8.2-o1")?;
@@ -1190,10 +1326,10 @@ else:
         let (_root, config) = fixture()?;
         let cases = [
             // An official directory that claims device login or another channel.
-            ("2.8.1-o1", r#","source":"official""#, true),
-            ("2.8.1-o1", r#","source":"release""#, false),
+            ("2.8.1-o1", r#", "source":"official""#, true),
+            ("2.8.1-o1", r#", "source":"release""#, false),
             // A release directory must not claim the official channel.
-            ("2.8.1-r1", r#","source":"official""#, false),
+            ("2.8.1-r1", r#", "source":"official""#, false),
         ];
         for (id, extra, device_login) in cases {
             let dir = root(&config)?.join(id);
@@ -1211,9 +1347,9 @@ else:
     #[test]
     fn installed_lists_official_and_legacy_entries_sorted() -> io::Result<()> {
         let (_root, config) = fixture()?;
-        install_entry(&config, "2.8.1-o1", r#","source":"official""#)?;
+        install_entry(&config, "2.8.1-o1", r#", "source":"official""#)?;
         install_entry(&config, "2.7.3-r1", "")?;
-        install_entry(&config, "2.10.0-o1", r#","source":"official""#)?;
+        install_entry(&config, "2.10.0-o1", r#", "source":"official""#)?;
         install_entry(&config, "2.9.11-r1", "")?;
         install_entry(&config, "2.9.2-r1", "")?;
 
@@ -1234,7 +1370,7 @@ else:
     #[test]
     fn resolve_official_installs_use_the_installed_web_root() -> io::Result<()> {
         let (_root, config) = fixture()?;
-        let dir = install_entry(&config, "2.8.1-o1", r#","source":"official""#)?;
+        let dir = install_entry(&config, "2.8.1-o1", r#", "source":"official""#)?;
 
         let engine = resolve(&config, None, "2.8.1-o1")?;
 
