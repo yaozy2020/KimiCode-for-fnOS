@@ -1550,7 +1550,13 @@ async fn wrap_mcp_stdio(app: &App, object: &mut Map<String, Value>) -> Result<()
         .unwrap_or_else(|| app.config.data.join("cache"));
     let temp = crate::storage::private_dir(&cache.join("tmp")).map_err(|_| denied())?;
     let shared = crate::storage::private_dir(&temp.join("kimi-code")).map_err(|_| denied())?;
-    let mut args = vec![json!("--shared-tmp"), json!(shared)];
+    let tmp = app.config.sandbox_tmp().map_err(|_| denied())?;
+    let mut args = vec![
+        json!("--tmp-root"),
+        json!(tmp),
+        json!("--shared-tmp"),
+        json!(shared),
+    ];
     for project in app.projects().await? {
         args.push(json!("--project"));
         args.push(json!(project.path));
@@ -1558,15 +1564,22 @@ async fn wrap_mcp_stdio(app: &App, object: &mut Map<String, Value>) -> Result<()
     args.push(json!("--"));
     args.push(json!("/usr/bin/env"));
     if command == sandbox.to_string_lossy() {
-        if !original_args.starts_with(&args)
-            || original_args
-                .get(args.len())
-                .and_then(Value::as_str)
-                .is_none_or(|command| command.is_empty() || command == sandbox.to_string_lossy())
+        // Accept a saved pre-1.3.3 wrapper only if the entire former prefix
+        // still matches today's cache, project list and command separator.
+        let prefix_len = if original_args.starts_with(&args) {
+            args.len()
+        } else if original_args.starts_with(&args[2..]) {
+            args.len() - 2
+        } else {
+            return Err(denied());
+        };
+        if original_args
+            .get(prefix_len)
+            .and_then(Value::as_str)
+            .is_none_or(|command| command.is_empty() || command == sandbox.to_string_lossy())
         {
             return Err(denied());
         }
-        let prefix_len = args.len();
         let command_start = original_args[prefix_len..]
             .iter()
             .position(|argument| !argument.as_str().unwrap().contains('='))
@@ -2979,7 +2992,22 @@ mod tests {
         let body: Value =
             serde_json::from_slice(&to_bytes(request.into_body(), 1024 * 1024).await.unwrap())
                 .unwrap();
-        assert_eq!(body, server);
+        let mut updated = server.clone();
+        updated["args"].as_array_mut().unwrap().splice(
+            0..0,
+            [
+                json!("--tmp-root"),
+                json!(app.config.sandbox_tmp().unwrap()),
+            ],
+        );
+        assert_eq!(body, updated);
+        let mut invalid = updated;
+        invalid["args"][1] = json!("/var/tmp");
+        assert!(
+            prepare_json(&app, &upstream, "/api/v1/mcp/servers", invalid)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
