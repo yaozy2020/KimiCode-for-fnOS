@@ -286,7 +286,7 @@ start_supervisor() {
             read -r -a fields <<< "${stat##*) }"
             [[ ${fields[2]} == "$$" && ${fields[3]} == "$$" ]] || exit 1
             printf "%s %s %s %s\n" "$1" "$$" "${fields[19]}" "$2" > "$3" || exit 1
-            chmod '\''=0600'\'' -- "$3" || exit 1
+            chmod '=0600' -- "$3" || exit 1
             mv -T -- "$3" "$4" || exit 1
             exec "$5"
         ' kimicode-session "$boot_id" "$executable" "$temp" "$pid_file" "$supervisor"
