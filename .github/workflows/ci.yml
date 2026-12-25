@@ -33,7 +33,7 @@ jobs:
           docker run --rm --privileged \
             --volume "$PWD:/src:ro" --workdir /work \
             node:24.24.0-bookworm \
-            bash -lc 'apt-get update -qq && apt-get install -y -qq python3 && cp -a /src/. /work/ && chmod 755 cmd/kimi-code-sandbox && python3 -B scripts/test-sandbox.py && python3 -B scripts/test-runtime-environment.py'
+            bash -lc 'apt-get update -qq && apt-get install -y -qq python3 busybox && cp -a /src/. /work/ && chmod 755 cmd/kimi-code-sandbox && python3 -B scripts/test-sandbox.py && python3 -B scripts/test-runtime-environment.py'
       - name: Run project checks
         run: bash scripts/validate.sh
         env:
