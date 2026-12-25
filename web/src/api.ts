@@ -547,7 +547,7 @@ function providerModel(value: unknown): ProviderModel {
     max_context_size: result.max_context_size,
     ...(typeof result.display_name === 'string' ? { display_name: result.display_name } : {}),
     ...(capabilities ? { capabilities } : {}),
-    ...(supportEfforts ? { support_efforts } : {}),
+    ...(supportEfforts ? { support_efforts: supportEfforts } : {}),
     ...(typeof result.default_effort === 'string' ? { default_effort: result.default_effort } : {}),
     ...(typeof result.max_output_size === 'number' ? { max_output_size: result.max_output_size } : {}),
     ...(typeof result.adaptive_thinking === 'boolean' ? { adaptive_thinking: result.adaptive_thinking } : {}),
