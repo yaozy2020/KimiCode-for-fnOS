@@ -167,7 +167,7 @@ function parseCompound(compound) {
   let tag = null
   if (tagMatch) { tag = tagMatch[1].toLowerCase(); rest = rest.slice(tagMatch[0].length) }
   const checks = []
-  const re = /(\u005c.([\u005cw-]+)|#([\u005cw-]+)|\u005c[([^\u005c]=~\u005cs]+)(?:=("[^"]*"|'[^']*'|[^\u005c]]*))?\u005c])/g
+  const re = /(\.([\w-]+)|#([\w-]+)|\[([^\]=~\s]+)(?:=("[^"]*"|'[^']*'|[^\]]*))?\])/g
   let match
   let last = 0
   while ((match = re.exec(rest))) {
