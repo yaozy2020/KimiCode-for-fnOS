@@ -929,7 +929,7 @@ test('prepareProject 失败与面板关闭后的延迟结果不丢草稿、不�
       if (postMode === 'fail') {
         return Promise.resolve({ ok: false, status: 500, json: async () => ({ error: '未能保存授权，请检查控制面板。' }) })
       }
-      return new Promise(resolve => { releasePost = () => resolve({ ok: true, status: 204, json: async () => ({}) }) }
+      return new Promise(resolve => { releasePost = () => resolve({ ok: true, status: 204, json: async () => ({}) }) })
     },
   })
   t.after(() => h.cleanup())
